@@ -35,6 +35,8 @@ pub enum Event {
     Heard {
         epoch: u64,
         line: String,
+        continuation: bool,
+        ended: Instant,
         decode: Duration,
         reused: bool,
         decision: Option<Box<crate::intent::Prediction>>,
@@ -107,6 +109,7 @@ struct Piece {
     when: Instant,
 }
 struct Utterance {
+    capture: crate::commands::Captured,
     samples: Vec<f32>,
     epoch: u64,
     overlap: bool,
@@ -173,6 +176,7 @@ impl Voice {
             let router = crate::intent::Router::installed(&model_dir);
             let _ = tx.send(Event::Loaded(start.elapsed()));
             let mut prepared = None::<Prepared>;
+            let mut name = crate::commands::NameWindow::default();
             loop {
                 // Expire an abandoned preview even when the input device is closed.
                 let message = if prepared.is_some() {
@@ -234,9 +238,25 @@ impl Voice {
                 if epoch != meters.epoch.load(Acquire) {
                     continue;
                 }
+                let continuation = if audio.options.require_name
+                    && !audio.options.dictating
+                    && !audio.options.muted
+                    && !audio.overlap
+                    && let Ok(line) = &result
+                {
+                    name.follows(
+                        &crate::tools::normal(line),
+                        audio.options.wake.as_deref(),
+                        audio.capture,
+                    )
+                } else {
+                    name.clear();
+                    false
+                };
                 let event = match result {
                     Ok(line)
                         if !audio.options.dictating
+                            && !continuation
                             && !crate::commands::accepts_turn(
                                 &crate::tools::normal(&line),
                                 audio.options.wake.as_deref(),
@@ -260,11 +280,17 @@ impl Voice {
                             .as_ref()
                             .filter(|_| !audio.options.dictating && !audio.options.muted)
                             .and_then(|m| {
-                                m.speech(&line, audio.options.wake.as_deref(), audio.options.awake)
+                                m.speech(
+                                    &line,
+                                    audio.options.wake.as_deref(),
+                                    continuation || audio.options.awake,
+                                )
                             })
                             .map(Box::new),
                         epoch,
                         line,
+                        continuation,
+                        ended: audio.capture.ended,
                         decode: start.elapsed(),
                         reused,
                     },
@@ -382,6 +408,7 @@ impl Voice {
                 }
                 if let Some(utterance) = speech {
                     if utterances.try_send(Decode::Final(utterance)).is_err() {
+                        buffer.reset();
                         let _ = tx.send(Event::AudioDrop);
                     }
                 } else if !buffer.overlap
@@ -392,6 +419,7 @@ impl Voice {
                 {
                     preparing.store(true, Release);
                     let preview = Utterance {
+                        capture: buffer.capture(Instant::now()),
                         samples,
                         epoch: buffer.epoch,
                         overlap: false,
@@ -534,6 +562,8 @@ fn push(out: &SyncSender<Piece>, m: &Levels, input_id: u64, data: &[f32], rate: 
     }
 }
 struct Buffer {
+    started: Instant,
+    stream: u64,
     filter: echo::Canceller,
     interrupted: bool,
     isolated: bool,
@@ -545,6 +575,8 @@ impl Buffer {
     fn new(vad: vad::VoiceDetector) -> Self {
         Self {
             vad,
+            started: Instant::now(),
+            stream: 0,
             filter: echo::Canceller::default(),
             interrupted: false,
             isolated: false,
@@ -552,7 +584,15 @@ impl Buffer {
             overlap: false,
         }
     }
+    fn capture(&self, end: Instant) -> crate::commands::Captured {
+        crate::commands::Captured {
+            started: self.started,
+            ended: end.checked_sub(self.vad.trailing_quiet()).unwrap_or(end),
+            stream: self.stream,
+        }
+    }
     fn reset(&mut self) {
+        self.stream = self.stream.wrapping_add(1);
         self.vad.reset();
         self.filter.reset();
         self.interrupted = false;
@@ -578,6 +618,7 @@ impl Buffer {
         let filtered = self.filter.clean(&mut frame, piece.render, reference);
         let active = self.vad.active();
         if !active {
+            self.started = piece.when;
             self.isolated = false;
             self.overlap = piece.overlap
         }
@@ -597,6 +638,7 @@ impl Buffer {
         }
         let samples = samples?;
         Some(Utterance {
+            capture: self.capture(piece.when),
             samples,
             epoch: piece.epoch,
             overlap: self.overlap,
@@ -611,6 +653,11 @@ mod tests {
     #[test]
     fn only_the_identical_final_utterance_can_reuse_a_preview() {
         let spoken = || Utterance {
+            capture: crate::commands::Captured {
+                started: Instant::now(),
+                ended: Instant::now(),
+                stream: 0,
+            },
             samples: vec![0.0, 1., 0.02],
             epoch: 7,
             overlap: false,

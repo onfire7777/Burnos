@@ -75,6 +75,46 @@ impl Running {
     }
 }
 
+/// A launch callback may arrive before the foreground changes. Never
+/// reactivate the app or follow whatever happens to be in front. Only a
+/// fresh observation of the returned identity can settle a launch task.
+pub(super) fn verify_launch(
+    label: String,
+    started: Option<Running>,
+    stop: &AtomicBool,
+    mut foreground: impl FnMut() -> Option<Running>,
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<Outcome> {
+    let Some(expected) = started else {
+        return Ok(Outcome::Unconfirmed(label, None));
+    };
+    let start = std::time::Instant::now();
+    for delay in [0, 24, 60, 150, 360] {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if delay > 0 {
+            wait(std::time::Duration::from_millis(delay));
+        }
+        if stop.load(Ordering::Acquire) || start.elapsed() >= std::time::Duration::from_millis(750)
+        {
+            break;
+        }
+        if let Some(front) = foreground()
+            && front.pid == expected.pid
+            && front.pid > 1
+            && expected.born != 0
+            && expected.born == front.born
+            && (expected.image.is_empty() || expected.image == front.image)
+            && front.matches(&label)
+            && !stop.load(Ordering::Acquire)
+        {
+            return Ok(Outcome::Opened(label, Some(front)));
+        }
+    }
+    Ok(Outcome::Unconfirmed(label, Some(expected.pid)))
+}
+
 pub(super) const CHANGED: &str = "The app changed. I didn't send a close request.";
 pub(super) const UNCERTAIN: &str =
     "I asked the app to close, but couldn't confirm it. Check for a save prompt.";
@@ -106,6 +146,84 @@ pub(super) fn guarded_close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn launch_acceptance_does_not_imply_the_intended_app_has_focus() -> Result<()> {
+        let app = Running {
+            label: "Calculator".into(),
+            image: "calc".into(),
+            pid: 321,
+            born: 2,
+            #[cfg(windows)]
+            window: 55,
+        };
+        let other = Running {
+            pid: 58,
+            label: "Chat".into(),
+            ..app.clone()
+        };
+        let replaced = Running {
+            born: 3,
+            ..app.clone()
+        };
+        let stop = AtomicBool::new(false);
+        let mut reads = 0;
+        let late = verify_launch(
+            "Calculator".into(),
+            Some(app.clone()),
+            &stop,
+            || {
+                reads += 1;
+                Some(if reads < 3 {
+                    other.clone()
+                } else {
+                    app.clone()
+                })
+            },
+            |_| {},
+        )?;
+        assert!(matches!(late,Outcome::Opened(_,Some(r)) if r==app) && reads == 3);
+        let mut reads = 0;
+        let wrong = verify_launch(
+            "Calculator".into(),
+            Some(app.clone()),
+            &stop,
+            || {
+                reads += 1;
+                Some(replaced.clone())
+            },
+            |_| {},
+        )?;
+        assert!(matches!(wrong, Outcome::Unconfirmed(_, Some(321))) && reads == 5);
+        let pid_only = verify_launch(
+            "Calculator".into(),
+            Some(Running::inspection_only(app.pid)),
+            &stop,
+            || Some(app.clone()),
+            |_| {},
+        )?;
+        assert!(matches!(pid_only, Outcome::Unconfirmed(_, _)));
+        let unbound = verify_launch(
+            "Calculator".into(),
+            None,
+            &stop,
+            || panic!("no process"),
+            |_| {},
+        )?;
+        assert!(matches!(unbound, Outcome::Unconfirmed(_, None)));
+        let stale = verify_launch(
+            "Calculator".into(),
+            Some(app.clone()),
+            &stop,
+            || {
+                stop.store(true, Ordering::Release);
+                Some(app.clone())
+            },
+            |_| panic!("stop takes priority"),
+        )?;
+        assert!(matches!(stale, Outcome::Unconfirmed(_, Some(321))));
+        Ok(())
+    }
+
     #[test]
     fn a_reused_pid_or_a_cancelled_turn_cannot_close_another_app() {
         let original = Running {

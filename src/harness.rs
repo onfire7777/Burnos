@@ -1,4 +1,5 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
+mod answers;
 mod applications;
 mod browser;
 mod clarify;
@@ -10,6 +11,7 @@ mod foreground;
 mod interruption;
 mod lifecycle;
 mod model_picker;
+mod named_input;
 mod personal;
 mod plan;
 mod processes;
@@ -166,6 +168,10 @@ enum Action {
     Team(Box<decision::Team>),
     Capture(crate::desktop::Target),
     Desktop(crate::desktop::Proposal, Option<controls::Inspect>),
+    NamedEntry(
+        crate::platform::applications::Running,
+        crate::desktop::Proposal,
+    ),
 }
 // A single launch can use exactly one of these sources. Hosted
 // requests cannot be combined with local skills or private evidence.
@@ -218,6 +224,9 @@ pub struct Harness {
     // Audio turns already carry a prediction from the speech worker.
     // A text replay loads these same weights only on its first turn.
     replay_models: PathBuf,
+    replay_name: commands::NameWindow,
+    name_until: Option<Instant>,
+    next_word: Option<answers::NextWord>,
     replay_router: std::cell::OnceCell<Option<crate::intent::Router>>,
     picker: model_picker::Picker,
     providers: providers::Providers,
@@ -264,6 +273,9 @@ impl Harness {
             muted: store.data.input_off || store.data.muted,
             store,
             replay_models,
+            replay_name: Default::default(),
+            name_until: None,
+            next_word: None,
             replay_router: Default::default(),
             model: brain::start(library.clone()),
             picker: model_picker::Picker::new(library),
@@ -333,6 +345,9 @@ impl Harness {
         &mut self.store.data
     }
     fn bump_speech(&mut self) {
+        self.replay_name.clear();
+        self.name_until = None;
+        self.next_word = None;
         self.question.take();
         self.speech_epoch += 1;
     }
@@ -1404,6 +1419,7 @@ impl Harness {
             Action::FocusApp(app, check) => self.focus_for_task(app, check),
             Action::Capture(target) => self.desktop.capture(&target, "").map(controls::display),
             Action::Desktop(proposal, inspect) => self.dispatch_desktop(proposal, inspect),
+            Action::NamedEntry(front, proposal) => self.perform_named_entry(front, proposal),
         }
     }
     fn cwd(&self) -> PathBuf {
@@ -1577,6 +1593,43 @@ impl Harness {
             spoken: speaker::CONFIRM.into(),
         }))
     }
+    /// User gesture for recovery when the microphone or name is unreliable.
+    /// Never unmute, grant a pending proposal or open a closed input stream.
+    pub(crate) fn open_conversation(&mut self) -> Result<Reply> {
+        if !self.profile().require_name {
+            return Ok(Reply::silent(
+                Card::Settings,
+                "Open conversation is already on.",
+            ));
+        }
+        if self.has_pending() || self.dictating || self.providers.connecting() {
+            return Ok(Reply::silent(
+                Card::Settings,
+                "Finish or dismiss the current request first.",
+            ));
+        }
+        self.data().require_name = false;
+        if let Err(error) = self.store.save() {
+            self.data().require_name = true;
+            return Err(error);
+        }
+        self.replay_name.clear();
+        self.name_until = None;
+        if self.input_off || self.muted {
+            return Ok(Reply::silent(
+                Card::Settings,
+                "Name-only mode is off. Your microphone is still muted.",
+            ));
+        }
+        self.awake = true;
+        let text = if let Some(name) = &self.profile().wake {
+            format!("Back to conversation. Say “{name}” after a pause.")
+        } else {
+            "Open conversation is on.".into()
+        };
+        Ok(Reply::new(Card::Settings, text))
+    }
+
     fn settings(&mut self, line: &str) -> Result<Option<Reply>> {
         use crate::store::Presentation;
         let settings = |s: String| Some(Reply::new(Card::Settings, s));
@@ -1736,21 +1789,25 @@ impl Harness {
             | "require the wake word every time" => {
                 self.data().require_name = true;
                 self.store.save()?;
+                if self.profile().wake.is_none() {
+                    return Ok(settings("I’ll wait for “BurnOS” or “Hey BurnOS”. To switch back, say “BurnOS, listen normally”.".into()));
+                }
                 let name = self.profile().wake.as_deref().unwrap_or("Hey BurnOS");
                 return Ok(settings(format!(
                     "Start each request with “{name}”. To switch back, say “{name}, listen normally”."
                 )));
             }
-            "listen normally" | "resume open conversation" | "stop requiring my name"
+            "listen normally"
+            | "resume open conversation"
+            | "stop requiring my name"
+            | "stop requiring your name"
+            | "stop requiring the wake word"
+            | "use open conversation"
+            | "turn off name only mode"
+            | "let me talk without saying your name"
                 if self.profile().require_name =>
             {
-                self.data().require_name = false;
-                self.store.save()?;
-                return Ok(settings(if let Some(name) = &self.profile().wake {
-                    format!("Back to conversation. Say “{name}” after a pause.")
-                } else {
-                    "Open conversation is on.".into()
-                }));
+                return self.open_conversation().map(Some);
             }
             "disable wake word" | "turn off wake word" => {
                 self.data().wake = None;
@@ -2019,8 +2076,28 @@ impl Harness {
         }
         Ok(None)
     }
+    pub(crate) fn expecting_request(&self) -> bool {
+        self.name_until.is_some_and(|until| Instant::now() <= until)
+    }
     pub fn hear(&mut self, raw: &str) -> Reply {
+        let now = Instant::now();
+        let continuation =
+            if self.profile().require_name && !self.dictating && !self.muted && !self.input_off {
+                self.replay_name.follows(
+                    &normal(raw),
+                    self.store.data.wake.as_deref(),
+                    commands::Captured {
+                        started: now,
+                        ended: now,
+                        stream: self.epoch,
+                    },
+                )
+            } else {
+                self.replay_name.clear();
+                false
+            };
         if !self.dictating
+            && !continuation
             && !commands::accepts_turn(
                 &normal(raw),
                 self.profile().wake.as_deref(),
@@ -2035,21 +2112,42 @@ impl Harness {
             .as_ref()
             .filter(|_| !self.dictating && !self.input_off && !self.muted)
             .and_then(|m| m.speech(raw, self.profile().wake.as_deref(), self.awake));
-        self.recognized(raw, decision.as_ref())
+        self.recognized(raw, decision.as_ref(), continuation, now)
     }
     pub(crate) fn recognized(
         &mut self,
         raw: &str,
         decision: Option<&crate::intent::Prediction>,
+        continuation: bool,
+        ended: Instant,
     ) -> Reply {
         let line = normal(raw);
-        if !self.dictating
-            && !commands::accepts_turn(
-                &line,
-                self.profile().wake.as_deref(),
-                self.profile().require_name,
-            )
+        let addressed = self.name_until.take().is_some();
+        // Never join across a state change, a protected prompt, or a review.
+        // The decoder checks the onset time, independent of when the UI polls.
+        if continuation
+            && (!addressed
+                || !self.profile().require_name
+                || self.muted
+                || self.input_off
+                || self.dictating
+                || self.has_pending()
+                || self.providers.connecting())
         {
+            return Reply::quiet();
+        }
+        let wake = self.profile().wake.as_deref();
+        if !self.dictating
+            && !commands::accepts_turn(&line, wake, self.profile().require_name && !continuation)
+        {
+            return Reply::quiet();
+        }
+        if !self.dictating && commands::address(&line, wake) == Some("") {
+            if !self.muted && !self.input_off {
+                self.awake = true;
+                self.name_until = Some(ended + commands::NAME_PAUSE);
+            }
+            // Leave the card, question, dictation and active work alone.
             return Reply::quiet();
         }
         if !line.is_empty() {
@@ -2226,16 +2324,6 @@ impl Harness {
         }
         if prefix.is_some() {
             self.awake = true;
-            if control.is_empty() {
-                return Ok(Reply::new(
-                    Card::Voice,
-                    if self.profile().require_name {
-                        "Say my name and your request together."
-                    } else {
-                        "Listening."
-                    },
-                ));
-            }
             line = control;
         }
         if wake.is_some() && !self.awake {
@@ -2439,6 +2527,9 @@ impl Harness {
         if let Some(reply) = self.voice_preference(line, raw)? {
             return Ok(reply);
         }
+        if let Some(answer) = self.instant_answer(line) {
+            return Ok(answer);
+        }
         if let Some(answer) = self.topic_follow_up(line) {
             return Ok(answer);
         }
@@ -2470,6 +2561,18 @@ impl Harness {
                 | "clear the screen labels"
         ) {
             return Ok(Reply::quiet());
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(
+            commands::polite(line),
+            "check accessibility"
+                | "accessibility status"
+                | "check accessibility permission"
+                | "check accessibility permissions"
+                | "do you have accessibility access"
+                | "can you control my mac"
+        ) {
+            return Ok(answers::accessibility_status());
         }
         if let Some(r) = self.settings(line)? {
             return Ok(r);
@@ -2523,6 +2626,9 @@ impl Harness {
         }
         if let Some(r) = self.tasks(task_line, raw)? {
             return Ok(r);
+        }
+        if let Some(reply) = self.named_entry(line, raw)? {
+            return Ok(reply);
         }
         if let Some(r) = self.app_scope(line)? {
             return Ok(r);
@@ -3053,6 +3159,194 @@ mod tests {
     }
 
     #[test]
+    fn short_address_pause_is_quiet_and_consumed_once() {
+        run(|h, _| {
+            h.hear("Only respond when I say your name");
+            for name in ["BurnOS.", "Burn OS!", "Hey BurnOS,", "Hey Burn OS."] {
+                let cue = h.hear(name);
+                assert!(cue.text.is_empty() && cue.spoken.is_empty() && h.expecting_request());
+                let ack = h.hear("Only respond when I say your name.");
+                assert_eq!(ack.card, Card::Settings, "{name} {ack:?}");
+                assert!(h.profile().require_name && !h.expecting_request());
+                assert!(h.hear("open settings").text.is_empty());
+            }
+            assert_eq!(h.hear("BurnOS, open settings").card, Card::Settings);
+            assert!(h.hear("BurnOSTest, open settings").text.is_empty());
+            h.hear("BurnOS");
+            assert_eq!(h.hear("open settings").card, Card::Settings);
+            assert!(h.hear("open settings").text.is_empty());
+            h.hear("Hey BurnOS");
+            assert!(h.hear("Hey Skydive, open settings").text.is_empty());
+            assert!(h.hear("open settings").text.is_empty());
+            assert!(
+                h.hear("Hey BurnOS, Hey Skydive, open settings")
+                    .text
+                    .is_empty()
+            );
+            h.hear("Hey BurnOS");
+            h.hard_stop();
+            assert!(h.hear("open settings").text.is_empty());
+            h.hear("BurnOS");
+            assert_eq!(h.hear("Listen normally").card, Card::Settings);
+            assert!(!h.profile().require_name);
+            assert_eq!(h.hear("open settings").card, Card::Settings);
+            assert!(h.profile().jobs.is_empty());
+        })
+    }
+
+    #[test]
+    fn short_address_pause_never_confirms_a_review() {
+        run(|h, fake| {
+            h.hear("Only respond when I say your name");
+            assert_eq!(h.hear("BurnOS, type hello").card, Card::Approval);
+            let token = h.pending.as_ref().unwrap().words.clone();
+            for word in [token.as_str(), "confirm", "approve", "yes", "cancel"] {
+                h.hear("BurnOS");
+                let r = h.hear(word);
+                assert!(
+                    r.text.is_empty() && h.has_pending() && fake.0.borrow().is_empty(),
+                    "{r:?}"
+                );
+            }
+            h.hear("BurnOS");
+            let r = h.hear("No, no, no, stop!");
+            assert!(!h.has_pending() && !r.text.is_empty());
+            h.hear("Hey BurnOS, set wake word to Aurora");
+            h.hear("BurnOS");
+            assert!(h.hear("show settings").text.is_empty());
+            h.hear("Aurora");
+            assert_eq!(h.hear("show settings").card, Card::Settings);
+        })
+    }
+
+    #[test]
+    fn short_address_pause_uses_capture_onset_and_same_stream() {
+        use commands::{Captured, NameWindow};
+        let t = Instant::now();
+        let name = Captured {
+            started: t,
+            ended: t + Duration::from_secs(1),
+            stream: 9,
+        };
+        let mut window = NameWindow::default();
+        for (gap, stream, expected) in [
+            (2000, 9, true),
+            (2750, 9, true),
+            (2751, 9, false),
+            (1200, 10, false),
+        ] {
+            assert!(!window.follows("burnos", None, name));
+            let request = Captured {
+                started: name.ended + Duration::from_millis(gap),
+                ended: name.ended + Duration::from_secs(12),
+                stream,
+            };
+            assert_eq!(window.follows("open settings", None, request), expected);
+            assert!(!window.follows("open settings", None, request));
+        }
+    }
+
+    #[test]
+    fn voice_checks_do_not_wait_for_a_chat_job_or_memory_server() {
+        run(|h, _| {
+            h.hear("Only respond when I say your name");
+            assert_eq!(h.hear("What time is it?"), Reply::quiet());
+            let time = h.hear("BurnOS, what time is it?");
+            assert!(
+                time.text.contains(':') && !time.spoken.is_empty(),
+                "{time:?}"
+            );
+            assert_eq!(
+                h.hear("BurnOS, what is five plus three?").spoken,
+                "That’s 8."
+            );
+            assert_eq!(h.hear("Hey Burn OS, what is 2 + 2?").spoken, "That’s 4.");
+            let remember = h.hear("Hey BurnOS, remember the word maple for my next question.");
+            assert_eq!(remember.card, Card::Memory);
+            assert!(remember.spoken.contains("maple"));
+            assert_eq!(h.hear("what word did I say?"), Reply::quiet());
+            assert_eq!(h.hear("BurnOS."), Reply::quiet());
+            assert_eq!(
+                h.hear("What word did I ask you to remember?").spoken,
+                "The word was “maple”."
+            );
+            assert!(h.next_word.is_none());
+            assert!(
+                h.profile().jobs.is_empty()
+                    && h.profile().facts.is_empty()
+                    && h.profile().history.is_empty()
+            );
+            h.hear("BurnOS, remember the word oak for my next question.");
+            h.hard_stop();
+            assert!(h.next_word.is_none());
+        })
+    }
+
+    #[test]
+    fn recover_from_name_only_mode_even_while_muted() {
+        run(|h, _| {
+            h.hear("only respond when I say your name");
+            h.toggle();
+            let recovered = h.open_conversation().unwrap();
+            assert!(h.muted && h.profile().muted && recovered.spoken.is_empty());
+            assert!(!h.profile().require_name);
+            assert!(h.hear("what time is it?").text.is_empty());
+            h.toggle();
+            assert!(h.hear("what time is it?").text.contains(':'));
+        })
+    }
+
+    #[test]
+    fn named_entry_reviews_just_the_payload_and_rechecks_focus() -> Result<()> {
+        use crate::platform::applications::{Outcome, Request, Running};
+        use std::sync::atomic::AtomicBool;
+        fn textedit(req: Request, _: &AtomicBool) -> Result<Outcome> {
+            assert!(matches!(req, Request::Foreground));
+            Ok(Outcome::Front(Running {
+                pid: 712,
+                born: 20,
+                label: "TextEdit".into(),
+                image: "/System/Applications/TextEdit.app".into(),
+                #[cfg(windows)]
+                window: 7,
+            }))
+        }
+        let dir = crate::store::fixture();
+        let fake = Fake::default();
+        *fake.1.borrow_mut() = 712;
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(fake.clone(), false).with_launcher(textedit),
+        )?;
+        h.hear("Only respond when I say your name");
+        let prompt = "Hey BurnOS, type the word test in TextEdit";
+        let r = h.hear(prompt);
+        assert_eq!(r.card, Card::Approval, "{r:?}");
+        assert!(r.text.contains("“test”") && r.text.contains("TextEdit"));
+        let approve = format!("BurnOS, {}", h.pending.as_ref().unwrap().words);
+        assert!(fake.0.borrow().is_empty());
+        *fake.1.borrow_mut() += 1;
+        assert_eq!(h.hear(&approve).card, Card::Error);
+        assert!(fake.0.borrow().is_empty() && !h.has_pending());
+        *fake.1.borrow_mut() = 712;
+        let r = h.hear("Hey BurnOS, type the word test in text edit.");
+        assert_eq!(r.card, Card::Approval);
+        let approve = format!("BurnOS, {}", h.pending.as_ref().unwrap().words);
+        assert_eq!(h.hear(&approve).card, Card::Desktop);
+        assert_eq!(*fake.0.borrow(), ["test"]);
+        assert_eq!(
+            h.hear("Hey BurnOS, type test in Notepad.").card,
+            Card::Error
+        );
+        assert!(h.profile().jobs.is_empty() && !h.has_pending());
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn custom_name_survives_turn_gating() {
         run(|h, _| {
             h.hear("set wake word to Aurora");
@@ -3466,5 +3760,348 @@ mod tests {
         assert!(!h.hear("recall aurora").text.contains("Aurora"));
         drop(h);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn multiturn_barge_in_drops_superseded_opening_and_done_without_history_pollution() {
+        run(|h, _| {
+            h.model = brain::Dispatcher::dormant();
+            h.enable_early_speech();
+            h.hear("Tell me about Mars.");
+            let first = h.profile().jobs.last().unwrap().id;
+            let opening = h
+                .apply_event(Event::Opening(
+                    first,
+                    1,
+                    "Mars is the fourth planet.".into(),
+                ))
+                .unwrap()
+                .unwrap();
+            assert_eq!(opening.delivery, speaker::Delivery::Opening(first, 1));
+
+            // User barges in with Turn 2 before Turn 1 finishes.
+            h.hear("What about Venus?");
+            let second = h.profile().jobs.last().unwrap().id;
+            assert_ne!(first, second);
+            assert_eq!(
+                h.select(Some(first), false).unwrap().status,
+                Status::Cancelled
+            );
+
+            // Late opening and completion from superseded Turn 1 must both be dropped.
+            assert!(
+                h.apply_event(Event::Opening(first, 1, "Stale opening.".into()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                h.apply_event(Event::Done {
+                    id: first,
+                    run: 1,
+                    success: true,
+                    style: Default::default(),
+                    cited: vec![],
+                    answer: "Mars is the fourth planet from the sun.".into(),
+                    trace: vec![],
+                })
+                .unwrap()
+                .is_none()
+            );
+            assert!(h.profile().history.is_empty());
+
+            // Turn 2 finishes cleanly and is the sole history and readback entry.
+            let reply = h
+                .apply_event(Event::Done {
+                    id: second,
+                    run: 1,
+                    success: true,
+                    style: Default::default(),
+                    cited: vec![],
+                    answer: "Venus is the second planet from the sun.".into(),
+                    trace: vec![],
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.delivery, speaker::Delivery::Finish(second, 1));
+            assert_eq!(h.profile().history.len(), 1);
+            assert_eq!(h.profile().history[0].request, "What about Venus?");
+            assert_eq!(
+                h.hear("What did I just ask?").text,
+                "You said, “What about Venus?”"
+            );
+            assert_eq!(
+                h.hear("Repeat that").spoken,
+                "You said, “What about Venus?”"
+            );
+        });
+    }
+
+    #[test]
+    fn failed_talk_turn_does_not_contaminate_multiturn_history_or_recall() {
+        run(|h, _| {
+            h.model = brain::Dispatcher::dormant();
+            h.hear("Our workshop is called Cedar Circle.");
+            let first = h.profile().jobs.last().unwrap().id;
+            h.apply_event(Event::Done {
+                id: first,
+                run: 1,
+                success: true,
+                style: Default::default(),
+                cited: vec![],
+                answer: "Got it, Cedar Circle.".into(),
+                trace: vec![],
+            })
+            .unwrap();
+
+            // Turn 2 fails (e.g. decoder rejected repeated/echoed answer).
+            h.hear("Tell me something about stars.");
+            let second = h.profile().jobs.last().unwrap().id;
+            let err = h
+                .apply_event(Event::Done {
+                    id: second,
+                    run: 1,
+                    success: false,
+                    style: Default::default(),
+                    cited: vec![],
+                    answer: "I couldn't get a reliable reply. Could you rephrase that?".into(),
+                    trace: vec![],
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(err.card, Card::Error);
+            assert_eq!(h.profile().history.len(), 1);
+            assert_eq!(h.profile().recent_chat().len(), 1);
+            assert_eq!(
+                h.hear("What did I just ask?").text,
+                "You said, “Our workshop is called Cedar Circle.”"
+            );
+            assert_eq!(
+                h.hear("What was your last answer?").text,
+                "I said, “Got it, Cedar Circle.”"
+            );
+        });
+    }
+
+    #[test]
+    fn superseded_turn_excluded_from_model_and_recap_but_annotated_on_direct_recall() {
+        run(|h, _| {
+            h.data().remember_turn(Dialogue {
+                request: "My name is Aurora.".into(),
+                answer: "Nice to meet you.".into(),
+                ..Default::default()
+            });
+            h.data().remember_turn(Dialogue {
+                request: "The workshop is called Cedar Circle and starts at nine.".into(),
+                answer: "Noted.".into(),
+                ..Default::default()
+            });
+            // Mark both turns superseded as happens after reviewed correction/erasure.
+            for turn in &mut h.data().history {
+                turn.superseded = true;
+            }
+            assert!(h.profile().recent_chat().is_empty());
+            assert!(h.profile().earlier_chat().is_empty());
+            assert!(h.hear("What is my name?").text.contains("don't know"));
+            assert!(
+                h.hear("What did I say about workshop?")
+                    .text
+                    .contains("couldn't find")
+            );
+            assert!(
+                h.hear("Show context summary")
+                    .text
+                    .contains("no older statements")
+            );
+            // Direct last-turn transcript lookup still reports the superseded caveat.
+            let last = h.hear("What did I just say?");
+            assert!(
+                last.text.contains("Cedar Circle")
+                    && last.text.contains("You later corrected this memory."),
+                "{last:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn queued_clarify_waits_for_foreground_speech_then_resumes_through_write_approval() {
+        run(|h, _| {
+            h.model = brain::Dispatcher::dormant();
+            h.enable_early_speech();
+            h.hear("Start an agent to draft a status note");
+            h.hear("How many days are in a week?");
+            assert!(h.talking());
+            // Agent 1 proposes Clarify while foreground Talk job 2 is active.
+            h.tx.send(Event::Propose {
+                id: 1,
+                run: 1,
+                tool: brain::Tool::parse(
+                    r#"{"name":"clarify","arguments":{"question":"Which file?","choices":["alpha.md","beta.md"]}}"#,
+                )
+                .unwrap(),
+                trace: vec![],
+            })
+            .unwrap();
+            h.tx.send(Event::Done {
+                id: 2,
+                run: 1,
+                success: true,
+                style: Default::default(),
+                cited: vec![],
+                answer: "Seven.".into(),
+                trace: vec![],
+            })
+            .unwrap();
+
+            // While foreground speech is occupied, clarify stays queued and does not interrupt.
+            let answer = h.poll_voice(true).unwrap();
+            assert_eq!(answer.spoken, "Seven.");
+            assert!(!h.has_pending());
+            assert!(h.poll_voice(true).is_none());
+
+            // Once playback ends, queued clarify surfaces cleanly.
+            let clarify = h.poll_voice(false).unwrap();
+            assert!(matches!(clarify.view, View::Question { .. }), "{clarify:?}");
+            assert!(clarify.text.contains("beta.md"));
+
+            // User picks option two -> Agent 1 resumes attempt 2 (run == 2).
+            let resumed = h.hear("Option two");
+            assert!(resumed.text.contains("Continuing task 1"), "{resumed:?}");
+            assert_eq!(h.select(Some(1), false).unwrap().run, 2);
+            assert_eq!(h.select(Some(1), false).unwrap().answers[0].1, "beta.md");
+
+            // Attempt 2 proposes write_file -> user approves -> file written without chat pollution.
+            h.tx.send(Event::Propose {
+                id: 1,
+                run: 2,
+                tool: brain::Tool::parse(
+                    r#"{"name":"write_file","arguments":{"path":"beta.md","content":"Status ok"}}"#,
+                )
+                .unwrap(),
+                trace: vec![],
+            })
+            .unwrap();
+            let review = h.poll().unwrap();
+            assert_eq!(review.card, Card::Approval);
+            assert!(!h.workspace.join("beta.md").exists());
+            assert_eq!(approve(h).card, Card::Note);
+            assert_eq!(
+                fs::read_to_string(h.workspace.join("beta.md")).unwrap(),
+                "Status ok"
+            );
+            assert_eq!(h.select(Some(1), false).unwrap().status, Status::Finished);
+            // Only the foreground conversation belongs in history.
+            assert_eq!(h.profile().history.len(), 1);
+            assert_eq!(
+                h.profile().history[0].request,
+                "How many days are in a week?"
+            );
+        });
+    }
+
+    #[test]
+    fn clarify_enforces_three_question_cap_distinct_questions_and_safe_choices() {
+        run(|h, _| {
+            h.model = brain::Dispatcher::dormant();
+            h.new_job("Draft a document", Role::Agent, None, String::new())
+                .unwrap();
+
+            // Three distinct clarifications succeed on one task (runs 1 -> 4).
+            for (step, (q, ans)) in [
+                ("Which folder?", "Answer with docs"),
+                ("Which format?", "Option one"),
+                ("Which tone?", "Answer with concise"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let run_id = (step + 1) as u64;
+                let event = Event::Propose {
+                    id: 1,
+                    run: run_id,
+                    tool: brain::Tool::Clarify {
+                        question: q.into(),
+                        choices: if step == 1 {
+                            vec![serde_json::json!("markdown"), serde_json::json!("plain")]
+                        } else {
+                            vec![]
+                        },
+                    },
+                    trace: vec![],
+                };
+                let r = h.apply_event(event).unwrap().unwrap();
+                assert!(matches!(r.view, View::Question { .. }));
+                assert!(h.hear(ans).text.contains("Continuing task 1"));
+            }
+            assert_eq!(h.select(Some(1), false).unwrap().run, 4);
+            assert_eq!(h.select(Some(1), false).unwrap().answers.len(), 3);
+
+            // A 4th clarification on the same task MUST be rejected.
+            let fourth = Event::Propose {
+                id: 1,
+                run: 4,
+                tool: brain::Tool::Clarify {
+                    question: "One more thing?".into(),
+                    choices: vec![],
+                },
+                trace: vec![],
+            };
+            assert!(h.apply_event(fourth).is_err());
+            assert_eq!(h.select(Some(1), false).unwrap().status, Status::Failed);
+
+            // Unsafe choices, duplicates, >4 choices, >42-char choice, and repeated questions are rejected.
+            for bad_json in [
+                r#"{"tool":"clarify","question":"Pick one","choices":["confirm blue red","other"]}"#,
+                r#"{"tool":"clarify","question":"Pick one","choices":["a","b","c","d","e"]}"#,
+                r#"{"tool":"clarify","question":"Pick one","choices":["Same","same"]}"#,
+                r#"{"tool":"clarify","question":"Pick one","choices":["this single choice label is far longer than forty two characters"]}"#,
+            ] {
+                assert!(model_review(h, bad_json).is_err(), "{bad_json}");
+            }
+
+            // Duplicate question text on a single task is rejected.
+            model_review(h, r#"{"tool":"clarify","question":"Which target?"}"#).unwrap();
+            let id = h.profile().jobs.last().unwrap().id;
+            assert!(h.hear("Answer with alpha").text.contains("Continuing"));
+            let dup = Event::Propose {
+                id,
+                run: 2,
+                tool: brain::Tool::Clarify {
+                    question: "Which target?".into(),
+                    choices: vec![],
+                },
+                trace: vec![],
+            };
+            assert!(h.apply_event(dup).is_err());
+        });
+    }
+
+    #[test]
+    fn isolated_interruption_question_keeps_multiturn_history_and_review_intact() {
+        run(|h, _| {
+            h.model = brain::Dispatcher::dormant();
+            h.data().remember_turn(Dialogue {
+                request: "Our workshop is Cedar Circle.".into(),
+                answer: "Noted.".into(),
+                ..Default::default()
+            });
+            // Interruption::LocalQuestion runs in isolated channel (id=0), never touching history.
+            let r = h.interrupt(crate::voice::Interruption::LocalQuestion(
+                "How far is the moon?".into(),
+            ));
+            assert_eq!(r.card, Card::Caption);
+            assert!(h.question.is_some());
+            assert_eq!(h.profile().history.len(), 1);
+            // Quiet interruption cancels the isolated question without losing history.
+            h.interrupt(crate::voice::Interruption::Quiet);
+            assert!(h.question.is_none());
+            assert_eq!(h.profile().history.len(), 1);
+            // With an approval pending, "stop talking" silences speech while preserving the review.
+            model_review(h, r#"{"tool":"write","path":"note.md","content":"hello"}"#).unwrap();
+            let words = h.pending.as_ref().unwrap().words.clone();
+            let quiet = h.hear("stop talking");
+            assert!(quiet.spoken.is_empty());
+            assert!(h.has_pending());
+            assert_eq!(h.pending.as_ref().unwrap().words, words);
+        });
     }
 }

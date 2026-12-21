@@ -555,7 +555,7 @@ mod tests {
         assert!(matches!(&model,Selection::File{sha256,..} if sha256.len()==64));
         // This fixture deliberately has no built-in model. If dispatch
         // ignores the role setting, either the agent or chat assertion fails.
-        let r = say(&mut h, "What is two plus two?");
+        let r = say(&mut h, "What is the capital of France?");
         assert_eq!(r.card, Card::Caption, "{r:?}");
         assert!(!r.spoken.is_empty());
         assert!(
@@ -567,7 +567,10 @@ mod tests {
         let mut h = open(&dir);
         assert_eq!(h.profile().chat_model, model);
         assert!(h.hear("model status").text.contains("Chat  ·  local"));
-        assert_eq!(say(&mut h, "What is five plus one?").card, Card::Caption);
+        assert_eq!(
+            say(&mut h, "What is the capital of Japan?").card,
+            Card::Caption
+        );
         assert!(say(&mut h, "show models").text.contains("2. local"));
         assert!(
             say(&mut h, "use model two for agents")

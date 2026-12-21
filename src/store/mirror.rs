@@ -292,16 +292,37 @@ pub(crate) fn opening<'a>(
 /// A tiny addition to the preceding answer can slip past exact string
 /// checks. Require enough words to avoid penalizing short factual replies.
 pub(crate) fn recycled(previous: &str, next: &str) -> bool {
+    // Tokenization drops signs and decimal/time separators. Compare whole
+    // quantities before accepting even a punctuation-insensitive exact match.
+    fn quantities(s: &str) -> impl Iterator<Item = &str> {
+        s.split_whitespace()
+            .filter(|word| word.chars().any(char::is_numeric))
+            .map(|word| {
+                word.trim_start_matches(['"', '“'])
+                    .trim_end_matches(['.', ',', '!', '?', ':', ';', '"', '”'])
+            })
+    }
+    // A one-word edit can change the answer without changing many letters.
+    // Use the same spoken cardinals as the voice command parser.
+    fn markers(s: &str) -> impl Iterator<Item = &str> {
+        const MARKERS: &[&str] = &[
+            "yes", "no", "not", "never", "without", "cannot", "cant", "wont", "dont", "doesnt",
+            "didnt", "isnt", "arent", "wasnt", "werent", "hasnt", "havent", "hadnt", "shouldnt",
+            "couldnt", "wouldnt", "minus", "plus", "hundred", "thousand", "million",
+        ];
+        s.split_whitespace()
+            .filter(|w| MARKERS.contains(w) || crate::tools::number(w).is_some())
+    }
     let a = tokens(previous);
     let b = tokens(next);
-    if a == b {
-        return !a.is_empty();
-    }
-    if a.len().max(b.len()) > 512 || b.split_whitespace().count() < 6 {
+    if a != b && (a.len().max(b.len()) > 512 || b.split_whitespace().count() < 6) {
         return false;
     }
-    let numbers = |s: &str| s.chars().filter(|c| c.is_numeric()).collect::<String>();
-    numbers(&a) == numbers(&b) && similarity::sequence_similarity_at_least(&a, &b, 0.90)
+    !a.is_empty()
+        && quantities(previous).eq(quantities(next))
+        && (a == b
+            || (similarity::sequence_similarity_at_least(&a, &b, 0.90)
+                && markers(&a).eq(markers(&b))))
 }
 
 /// Short answers such as “yes” or a number often legitimately recur.
@@ -476,5 +497,70 @@ mod tests {
         ));
         assert_eq!(p.history.len(), 3);
         assert_eq!(p.recent_chat().len(), 1);
+    }
+
+    #[test]
+    fn recycled_catches_near_duplicates_and_respects_digit_and_short_boundaries() {
+        let base =
+            "A good way to focus is to stay calm and take a few deep breaths before starting.";
+        let near =
+            "A good way to focus is to stay calm and take a few deep breaths before starting now.";
+        assert!(recycled(base, near));
+        // Distinct numeric answers must not be collapsed as recycled.
+        assert!(!recycled(
+            "The workshop starts at 9 o'clock in the main hall.",
+            "The workshop starts at 10 o'clock in the main hall."
+        ));
+        // Exact short repeat is caught, while distinct short replies (<6 words) are preserved.
+        assert!(recycled("Four.", "Four!"));
+        assert!(!recycled("I can help.", "I can try."));
+    }
+
+    #[test]
+    fn recycled_distinguishes_quantities_and_negation_from_fillers() {
+        for (a, b) in [
+            ("nine", "five"),
+            ("9", "10"),
+            ("1.25", "12.5"),
+            ("-3", "3"),
+            (".5", "5"),
+            ("2:50", "2.50"),
+            ("two hundred", "two thousand"),
+            ("available", "not available"),
+            ("is ready", "isn’t ready"),
+        ] {
+            let first = format!("The updated morning workshop schedule says {a}.");
+            let second = format!("The updated morning workshop schedule says {b}.");
+            assert!(!recycled(&first, &second), "{a} → {b}");
+            assert!(!recycled(&second, &first), "{b} → {a}");
+        }
+        assert!(recycled(
+            "The morning workshop starts at nine.",
+            "The morning workshop starts at nine now!"
+        ));
+        assert!(recycled("We need 3.", "We need 3!"));
+    }
+
+    #[test]
+    fn repro_reject_multi_pronoun_mirrors_and_filler_echoes() {
+        let cases = [
+            (
+                "My telescope is called Comet and I use it every night.",
+                "Your telescope is called Comet and you use it every night.",
+            ),
+            ("Open Discord", "Okay, open Discord right now."),
+            (
+                "My favorite animal is a blue whale.",
+                "Your favorite animal is a blue whale, nice!",
+            ),
+        ];
+        let missed: Vec<_> = cases
+            .into_iter()
+            .filter(|(q, a)| !copied_request(q, a))
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "Expected copied_request() to catch mirrored/filler echoes, but missed: {missed:?}"
+        );
     }
 }

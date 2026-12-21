@@ -26,7 +26,9 @@ pub(crate) fn urgent_stop(line: &str) -> bool {
 pub(crate) fn address<'a>(line: &'a str, wake: Option<&str>) -> Option<&'a str> {
     match wake {
         None | Some("hey burnos" | "hey burn os") => {
-            name_prefix(line, "hey burnos").or_else(|| name_prefix(line, "hey burn os"))
+            ["hey burnos", "hey burn os", "burnos", "burn os"]
+                .iter()
+                .find_map(|name| name_prefix(line, name))
         }
         Some(name) => name_prefix(line, name),
     }
@@ -35,8 +37,8 @@ pub(crate) fn address<'a>(line: &'a str, wake: Option<&str>) -> Option<&'a str> 
 /// Apply before changing the foreground turn, cancelling work or consulting
 /// the intent model. Dictation deliberately accepts unaddressed literal text.
 pub(crate) fn accepts_turn(line: &str, wake: Option<&str>, require_name: bool) -> bool {
-    if address(line, wake).is_some() {
-        return true;
+    if let Some(rest) = address(line, wake) {
+        return !addressed_elsewhere(rest, wake);
     }
     if addressed_elsewhere(line, wake) {
         return false;
@@ -55,6 +57,52 @@ pub(crate) fn accepts_turn(line: &str, wake: Option<&str>, require_name: bool) -
                 | "turn off microphone"
                 | "turn off the microphone"
         )
+}
+
+/// A name may occupy one complete recognition result. Only the immediately
+/// following utterance can finish the request, based on when speech started.
+/// The window cannot be extended by decoder load or a slow model.
+#[derive(Clone, Copy)]
+pub(crate) struct Captured {
+    pub started: std::time::Instant,
+    pub ended: std::time::Instant,
+    pub stream: u64,
+}
+
+pub(crate) const NAME_PAUSE: std::time::Duration = std::time::Duration::from_millis(2750);
+
+#[derive(Default)]
+pub(crate) struct NameWindow(Option<(Captured, Option<String>)>);
+
+impl NameWindow {
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// True only for the second half. Explicit addresses and emergency
+    /// controls continue through their usual checks unchanged.
+    pub(crate) fn follows(&mut self, line: &str, wake: Option<&str>, capture: Captured) -> bool {
+        let previous = self.0.take();
+        if address(line, wake) == Some("") {
+            self.0 = Some((capture, wake.map(str::to_owned)));
+            return false;
+        }
+        let Some((name, saved)) = previous else {
+            return false;
+        };
+        saved.as_deref() == wake
+            && name.stream == capture.stream
+            && capture
+                .started
+                .checked_duration_since(name.ended)
+                .is_some_and(|gap| gap <= NAME_PAUSE)
+            && !line.is_empty()
+            && address(line, wake).is_none()
+            && !addressed_elsewhere(line, wake)
+            && !accepts_turn(line, wake, true)
+            && !line.starts_with("confirm ")
+            && !matches!(line, "approve" | "confirm" | "yes" | "allow" | "do it")
+    }
 }
 
 /// A direct address is evidence about whom this turn is for. A discussion
@@ -281,7 +329,8 @@ pub fn name_prefix<'a>(line: &'a str, wake: &str) -> Option<&'a str> {
         if s.is_empty() {
             Some("")
         } else {
-            s.strip_prefix([' ', '.', '!', '?']).map(str::trim_start)
+            s.strip_prefix([' ', '.', '!', '?', ':', ','])
+                .map(str::trim_start)
         }
     })
 }

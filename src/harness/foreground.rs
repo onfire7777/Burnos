@@ -215,17 +215,20 @@ mod tests {
                 h.hear("Start an agent to investigate another").card,
                 Card::Error
             );
+            // A local result must not use up a Talk slot, even at capacity.
+            assert_eq!(h.hear("What is two plus two?").spoken, "That’s 4.");
+            assert_eq!(h.running.len(), 4);
             for n in 1..=10 {
                 assert_eq!(
-                    h.hear(&format!("What is two plus {n}?")).card,
+                    h.hear(&format!("What is the square root of {n}?")).card,
                     Card::Caption
                 );
                 assert!(h.poll().is_none());
                 assert_eq!(h.running.len(), 5);
             }
             let last = h.profile().jobs.last().unwrap().id;
-            h.tx.send(done(last, "Twelve.")).unwrap();
-            assert_eq!(h.poll().unwrap().spoken, "Twelve.");
+            h.tx.send(done(last, "About three point one six.")).unwrap();
+            assert_eq!(h.poll().unwrap().spoken, "About three point one six.");
             assert_eq!(h.running.len(), 4);
             h.hard_stop();
             assert!(!h.busy());
@@ -236,12 +239,14 @@ mod tests {
         fixture(|h| {
             h.hear("Start an agent to draft a note");
             h.hear("Start an agent to inspect the project");
-            h.hear("What is two plus two?");
+            h.hear("What is the capital of Japan?");
+            assert!(h.talking());
             h.tx.send(review(1)).unwrap();
             h.tx.send(done(2, "Inspection complete.")).unwrap();
-            h.tx.send(Event::Opening(3, 1, "Two plus two".into()))
+            h.tx.send(Event::Opening(3, 1, "The capital of Japan".into()))
                 .unwrap();
-            h.tx.send(done(3, "Two plus two is four.")).unwrap();
+            h.tx.send(done(3, "The capital of Japan is Tokyo."))
+                .unwrap();
             assert_eq!(h.poll().unwrap().delivery, speaker::Delivery::Opening(3, 1));
             assert_eq!(h.profile().jobs[1].status, Status::Finished);
             assert!(!h.has_pending());

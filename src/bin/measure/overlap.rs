@@ -81,7 +81,8 @@ pub(super) fn measure() -> Result<()> {
                 thread::sleep(Duration::from_millis(120));
             }
             let talk_start = Instant::now();
-            let r = h.hear("What is two plus two?");
+            // Use a model request. Integer addition resolves locally.
+            let r = h.hear("What is the capital of France?");
             if r.card != Card::Caption {
                 return Err(format!("Chat rejected. {}", r.text).into());
             }

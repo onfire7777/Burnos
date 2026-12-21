@@ -33,11 +33,30 @@ pub(crate) enum Outcome {
     ReviewClose(Running),
     Closed(String),
     Opened(String, Option<Running>),
+    Unconfirmed(String, Option<i32>),
     Choices(Vec<App>),
 }
 pub(crate) type Launch = fn(Request, &AtomicBool) -> Result<Outcome>;
 
 pub(crate) fn run(request: Request, cancel: &AtomicBool) -> Result<Outcome> {
+    let opening = matches!(request, Request::Open(_) | Request::Select(_));
+    let outcome = dispatch(request, cancel)?;
+    if opening && let Outcome::Opened(label, started) = outcome {
+        return running::verify_launch(
+            label,
+            started,
+            cancel,
+            || match dispatch(Request::Foreground, cancel) {
+                Ok(Outcome::Front(target)) => Some(target),
+                _ => None,
+            },
+            std::thread::sleep,
+        );
+    }
+    Ok(outcome)
+}
+
+fn dispatch(request: Request, cancel: &AtomicBool) -> Result<Outcome> {
     #[cfg(target_os = "macos")]
     return mac::run(request, cancel);
     #[cfg(windows)]

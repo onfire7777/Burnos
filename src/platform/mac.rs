@@ -293,7 +293,11 @@ impl Window {
                                 self.center.y as i32,
                             ]));
                         }
-                        return Some(if on_orb {
+                        let modifiers: usize = msg_send![e, modifierFlags];
+                        return Some(if on_orb && modifiers & (1 << 17) != 0 {
+                            // NSEventModifierFlagShift
+                            Gesture::OpenConversation
+                        } else if on_orb {
                             Gesture::Click
                         } else {
                             Gesture::Dismiss

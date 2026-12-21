@@ -11,6 +11,7 @@ Focus a window in another app. Say **“Show controls.”** BurnOS reads up to f
 | “Click Apply” | Review the exact name. If two names match, choose from a fresh list. Neither is pressed yet. |
 | “More controls” · “Read more” · “Previous page” · “Repeat that” | Navigate without scanning another window. |
 | “Click control five” | Choose a number shown on the current page. A new confirmation follows. |
+| “Type the word test in TextEdit” | Review just “test” in the focused editor. The foreground application, process and input field must still match at confirmation. Windows accepts Notepad. |
 | “Type Orbit café” | Review the literal text and field’s window. “Read more” reaches the end of a long review. |
 | “Open Calculator and click Clear” | Locate a single exact label in the new app. Approve the click separately. If the app uses other names, say “Show controls.” |
 | “Start a local agent to open Discord and show controls” | Review the launch, then hear the numbered controls. Say “Read task one” using the assigned task number. |
@@ -20,6 +21,8 @@ Focus a window in another app. Say **“Show controls.”** BurnOS reads up to f
 | “Read the screen” | Hear the app’s accessible control names. This is a limited description of the front window. |
 
 On macOS, allow BurnOS under System Settings → Privacy & Security → Accessibility if you want desktop actions. Windows uses UI Automation in the current interactive session. Apps may omit controls, run at a different privilege level or expose an incomplete tree. The orb cannot distinguish every element on a canvas or in an inaccessible web page.
+
+Say **“Check Accessibility”** on macOS to check effective access for the running copy without opening a prompt. The card identifies a standard install or a numbered staging location when possible. A switch shown for a previous ad hoc build may disagree with the current process. Treat a denial as unresolved until this copy can actually focus a field, receive your approval and insert text.
 
 ## Choose a field
 

@@ -139,7 +139,7 @@ impl View {
                 (
                     "Listen",
                     if p.require_name {
-                        format!("“{}” each turn", p.wake.as_deref().unwrap_or("Hey BurnOS"))
+                        format!("“{}” each turn", p.wake.as_deref().unwrap_or("BurnOS"))
                     } else if let Some(name) = &p.wake {
                         format!("Wake with “{name}”")
                     } else {

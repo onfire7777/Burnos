@@ -309,8 +309,10 @@ impl Harness {
                 | "burnos"
                 | "burn os"
         ) || query.starts_with("terminal ")
-            || query.starts_with("input to ")
-            || query.starts_with("input for ")
+            // This runs before inference. Leave stdin requests with the
+            // terminal expert even when a speaker says "close the input".
+            || ["input", "standard input", "stdin", "console input"]
+                .iter().any(|prefix| commands::name_prefix(query, prefix).is_some())
         {
             return Ok(None);
         }
@@ -472,8 +474,23 @@ impl Harness {
                     format!("Closed {name}{suffix}."),
                 )))
             }
+            Outcome::Unconfirmed(label, pid) => {
+                if let (Some(pid), Some(check)) = (pid, inspect) {
+                    return Ok(Some(self.inspect_later(pid, check, true)));
+                }
+                // No receipt. poll_computer records uncertainty for a delegated launch.
+                Ok(Some(Reply::new(
+                    Card::Desktop,
+                    format!(
+                        "I asked the desktop to open {label}, but I couldn't confirm it was in front."
+                    ),
+                )))
+            }
             Outcome::Opened(label, activated) => {
                 let pid = activated.as_ref().map(|front| front.pid);
+                let verified = activated
+                    .as_ref()
+                    .is_some_and(|front| front.matches(&label));
                 if let Some(front) = activated.filter(|front| front.matches(&label)) {
                     self.remember_app(front);
                 }
@@ -488,8 +505,13 @@ impl Harness {
                         ),
                     )));
                 }
-                self.verify_computer("The desktop accepted the app request.".into());
-                Ok(Some(Reply::new(Card::Desktop, format!("Opening {label}."))))
+                let result = if verified {
+                    self.verify_computer("The requested app was observed in front.".into());
+                    format!("{label} is in front.")
+                } else {
+                    format!("Opening {label}.")
+                };
+                Ok(Some(Reply::new(Card::Desktop, result)))
             }
             Outcome::Choices(items) => {
                 if items.len() > LIMIT {
@@ -580,6 +602,25 @@ mod tests {
         }
         assert!(h.profile().jobs.iter().all(|j| j.role == Role::Talk));
         assert!(h.replay_router.get().is_some_and(Option::is_some));
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn closing_standard_input_never_proposes_quitting_an_application() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(&dir, dir.join("absent"), None, Desktop::new(Detached, true))?;
+        for input in [
+            "can you close the input on that program",
+            "close stdin",
+            "close standard input in terminal two",
+            "close the input stream",
+            "close input for terminal 2",
+        ] {
+            assert!(h.app_scope(input)?.is_none(), "{input}");
+        }
+        assert!(h.app_scope("close activity monitor").is_err());
         drop(h);
         fs::remove_dir_all(dir)?;
         Ok(())

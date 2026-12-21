@@ -350,4 +350,248 @@ mod tests {
             assert!(excerpt(&long, i).len() <= i);
         }
     }
+
+    fn workspace_request(
+        root: &std::path::Path,
+    ) -> (Request, std::sync::mpsc::Receiver<super::super::Event>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let req = Request {
+            passage: None,
+            early_speech: false,
+            model: crate::models::Selection::BuiltIn,
+            session: None,
+            job: crate::store::Job::new(1, crate::store::Role::Agent, "Inspect workspace"),
+            context: String::new(),
+            history: Vec::new(),
+            recollection: None,
+            project: Some(crate::platform::folders::OpenFolder::open(root).unwrap()),
+            cancel: tools::Cancel::default(),
+            events: tx,
+        };
+        (req, rx)
+    }
+
+    #[test]
+    fn observe_recovers_after_single_failure_and_trips_on_two_consecutive_failures() {
+        let dir = crate::store::fixture();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hello world").unwrap();
+        let (req, _rx) = workspace_request(&dir);
+        let mut ledger = Ledger::default();
+        let mut trace = Vec::new();
+        // First read failure is recorded without tripping the guard.
+        assert!(
+            ledger
+                .observe(
+                    &req,
+                    Tool::Read {
+                        path: "missing-a.txt".into()
+                    },
+                    &mut trace,
+                )
+                .is_ok()
+        );
+        assert_eq!(ledger.consecutive_errors, 1);
+        assert!(trace.last().unwrap().contains("failed"));
+        // Successful read resets consecutive error counter.
+        assert!(
+            ledger
+                .observe(
+                    &req,
+                    Tool::List {
+                        path: String::new()
+                    },
+                    &mut trace,
+                )
+                .is_ok()
+        );
+        assert_eq!(ledger.consecutive_errors, 0);
+        // Single error after recovery is tolerated again.
+        assert!(
+            ledger
+                .observe(
+                    &req,
+                    Tool::Read {
+                        path: "missing-b.txt".into()
+                    },
+                    &mut trace,
+                )
+                .is_ok()
+        );
+        assert_eq!(ledger.consecutive_errors, 1);
+        // Second consecutive error trips Reformed's stop_after_failures guard.
+        let err = ledger
+            .observe(
+                &req,
+                Tool::Read {
+                    path: "missing-c.txt".into(),
+                },
+                &mut trace,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Two reads failed in a row"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn observe_rejects_duplicate_reads_oversized_calls_and_credential_files() {
+        let dir = crate::store::fixture();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clean.txt"), "ordinary project notes").unwrap();
+        std::fs::write(
+            dir.join("leak.txt"),
+            "config line\napi_key=fictional_secret_value_123456\n",
+        )
+        .unwrap();
+        let (req, _rx) = workspace_request(&dir);
+        let mut ledger = Ledger::default();
+        let mut trace = Vec::new();
+
+        // Duplicate read guard.
+        ledger
+            .observe(
+                &req,
+                Tool::Read {
+                    path: "clean.txt".into(),
+                },
+                &mut trace,
+            )
+            .unwrap();
+        let dup = ledger
+            .observe(
+                &req,
+                Tool::Read {
+                    path: "clean.txt".into(),
+                },
+                &mut trace,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(dup.contains("repeated a read"), "{dup}");
+
+        // Oversized tool description (>512 bytes) guard.
+        let huge = ledger
+            .observe(
+                &req,
+                Tool::Find {
+                    text: "x".repeat(600),
+                },
+                &mut trace,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(huge.contains("shorter"), "{huge}");
+
+        // Credential-bearing file aborts without persisting secret into ledger.
+        let cred = ledger
+            .observe(
+                &req,
+                Tool::Read {
+                    path: "leak.txt".into(),
+                },
+                &mut trace,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(cred.contains("credentials"), "{cred}");
+        assert!(
+            ledger
+                .entries
+                .iter()
+                .all(|(_, _, body)| !body.contains("fictional_secret_value"))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn observe_read_observation_recovers_exact_middle_bytes_without_disk_reread() {
+        let dir = crate::store::fixture();
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = "NEEDLE_MIDDLE_987654";
+        let body = format!("{}{marker}{}", "alpha ".repeat(450), "omega ".repeat(450));
+        let file = dir.join("big.txt");
+        std::fs::write(&file, &body).unwrap();
+        let (req, _rx) = workspace_request(&dir);
+        let mut ledger = Ledger::default();
+        let mut trace = Vec::new();
+        ledger
+            .observe(
+                &req,
+                Tool::Read {
+                    path: "big.txt".into(),
+                },
+                &mut trace,
+            )
+            .unwrap();
+        // Compress prompt under pressure and confirm the middle marker is excerpted out.
+        let compact = ledger
+            .prompt("Find the marker", false, 800, str::len)
+            .unwrap();
+        assert!(!compact.contains(marker));
+        // Delete file from disk to prove ReadObservation uses in-memory capture only.
+        std::fs::remove_file(&file).unwrap();
+        let offset = body.find(marker).unwrap().saturating_sub(16);
+        ledger
+            .observe(
+                &req,
+                Tool::ReadObservation { number: 1, offset },
+                &mut trace,
+            )
+            .unwrap();
+        assert!(ledger.entries.last().unwrap().2.contains(marker));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn observe_rejects_workspace_swap_before_read() {
+        let parent = crate::store::fixture();
+        let active = parent.join("project");
+        let moved = parent.join("moved");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::write(active.join("data.txt"), "original").unwrap();
+        let (req, _rx) = workspace_request(&active);
+        // Replace the directory inode with a decoy directory at the same path.
+        std::fs::rename(&active, &moved).unwrap();
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::write(active.join("data.txt"), "decoy").unwrap();
+        let mut ledger = Ledger::default();
+        let mut trace = Vec::new();
+        // First read fails verification (decoy never read), recorded as failed observation.
+        ledger
+            .observe(
+                &req,
+                Tool::Read {
+                    path: "data.txt".into(),
+                },
+                &mut trace,
+            )
+            .unwrap();
+        assert_eq!(ledger.entries.len(), 1);
+        assert!(!ledger.entries[0].1);
+        assert!(ledger.entries[0].2.contains("changed"));
+        assert!(!ledger.entries[0].2.contains("decoy"));
+        // Second read against the swapped workspace trips the consecutive-failure abort.
+        let err = ledger
+            .observe(
+                &req,
+                Tool::List {
+                    path: String::new(),
+                },
+                &mut trace,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Two reads failed in a row") && err.contains("changed"),
+            "{err}"
+        );
+        assert!(
+            ledger
+                .entries
+                .iter()
+                .all(|(_, _, body)| !body.contains("decoy"))
+        );
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
 }

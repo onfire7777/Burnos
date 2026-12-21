@@ -81,6 +81,11 @@ impl VoiceDetector {
         self.segment.echo = echo;
     }
 
+    /// Trailing quiet is already part of the user's pause at an endpoint.
+    pub(crate) fn trailing_quiet(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.segment.quiet_ms as u64)
+    }
+
     pub fn active(&self) -> bool {
         !self.segment.phrase.is_empty()
     }

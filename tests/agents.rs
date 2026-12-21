@@ -233,7 +233,7 @@ fn spoken_request_launches_an_installed_app() -> Result<()> {
         r
     })?;
     let r = say(&mut h, "Would you mind pulling Discord up real quick?")?;
-    assert_eq!(r.spoken, "Opening Discord.", "{r:?}");
+    assert_eq!(r.spoken, "Discord is in front.", "{r:?}");
     assert!(h.profile().jobs.is_empty());
     Ok(())
 }

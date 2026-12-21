@@ -405,4 +405,52 @@ mod tests {
         assert!(lease.take(&model, &ids, 0).is_none());
         assert!(window.lease().take(&model, &ids, 0).is_none());
     }
+
+    #[test]
+    fn rollover_carry_preserves_conversation_two_goal_after_chat_one_drains() {
+        let mut p = Profile::default();
+        let mut window = Window::default();
+        // Conversation 1 has 2 turns so Conversation 2 starts with chat_start == 2.
+        for i in 0..2 {
+            p.remember_turn(Dialogue {
+                request: format!("Old conversation statement {i}."),
+                answer: format!("Old answer {i}."),
+                ..Default::default()
+            });
+        }
+        p.new_conversation().unwrap();
+        window.clear();
+        assert_eq!(p.chat_start, 2);
+
+        // Run 18 turns in Conversation 2, starting with an explicit goal statement.
+        for i in 0..18 {
+            window.before_turn(&p);
+            p.remember_turn(Dialogue {
+                request: if i == 0 {
+                    "Our goal is to build a lighthouse.".into()
+                } else {
+                    format!("The weekly team update says item {i} is complete.")
+                },
+                answer: format!("Answer {i}"),
+                ..Default::default()
+            });
+        }
+        let lease = window.for_chat(&p, "What was our goal?");
+        assert!(
+            lease
+                .earlier
+                .iter()
+                .any(|d| d.request.contains("lighthouse")),
+            "carry={:?}, earlier={:?}",
+            window.carry,
+            lease.earlier
+        );
+        assert!(
+            lease
+                .earlier
+                .iter()
+                .all(|d| !d.request.contains("Old conversation")),
+            "Conversation 1 must never leak into Conversation 2 rollover carry"
+        );
+    }
 }

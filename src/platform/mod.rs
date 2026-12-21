@@ -8,6 +8,7 @@ pub(crate) mod process;
 #[derive(Clone, Copy, Debug)]
 pub enum Gesture {
     Click,
+    OpenConversation,
     Double,
     Menu,
     Quit,

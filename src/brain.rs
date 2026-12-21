@@ -1665,4 +1665,177 @@ mod tests {
             assert!(serde_json::from_str::<Tool>(msg).is_err())
         }
     }
+
+    #[test]
+    fn checked_reply_rejects_second_sentence_prior_echo_and_keeps_factual_answer() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let window = window::Window::default();
+        let mut lease = window.lease();
+        lease.earlier = vec![Dialogue {
+            request: "Silver balloons drift past the white fence near the river at sunset.".into(),
+            answer: "Sounds lovely.".into(),
+            ..Default::default()
+        }];
+        let mut req = Request {
+            passage: None,
+            early_speech: false,
+            model: crate::models::Selection::BuiltIn,
+            session: Some(lease),
+            job: Job::new(1, Role::Talk, "Tell me about Mars."),
+            context: String::new(),
+            history: vec![Dialogue {
+                request: "The workshop is called Cedar Circle and starts at nine.".into(),
+                answer: "Got it.".into(),
+                ..Default::default()
+            }],
+            recollection: None,
+            project: None,
+            cancel: tools::Cancel::default(),
+            events: tx,
+        };
+        // Novel sentence 1 + prior-turn echo in sentence 2 must be rejected.
+        let polluted =
+            "Mars is a red planet. Silver balloons drift past the white fence near the river."
+                .to_string();
+        assert!(repeats_input(&req, &[], &polluted));
+        assert!(checked_reply(&req, &[], polluted).is_err());
+
+        // Genuine factual answer quoting a pertinent statement is accepted.
+        req.job.goal = "What is the name of the workshop?".into();
+        let factual = "The workshop is called Cedar Circle.".to_string();
+        assert!(!repeats_input(&req, &[], &factual));
+        assert_eq!(checked_reply(&req, &[], factual.clone()).unwrap(), factual);
+    }
+
+    #[test]
+    fn without_echo_peels_multiple_leading_echoes_but_rejects_pure_echo() {
+        let stripped = without_echo(
+            "Open Discord",
+            "Open Discord. You said Open Discord. Discord is a chat app.".into(),
+        );
+        assert_eq!(stripped, "Discord is a chat app.");
+        assert!(reliable_reply("Open Discord", "Open Discord. Open Discord.".into()).is_err());
+        assert_eq!(
+            reliable_reply("Hello", "Hello!".into()).unwrap(),
+            "I'm listening. How can I help?"
+        );
+        assert_eq!(
+            reliable_reply("Thank you", "Thank you.".into()).unwrap(),
+            "You're welcome."
+        );
+    }
+
+    #[test]
+    fn repro_strip_quoted_echo_with_or_without_exclamation() {
+        let exclam = without_echo(
+            "Open Discord",
+            "Sure! You said, “Open Discord.” Discord is a chat app.".into(),
+        );
+        let quoted = without_echo(
+            "Open Discord",
+            "You said, “Open Discord.” Discord is a chat app.".into(),
+        );
+        assert_eq!(
+            (exclam.as_str(), quoted.as_str()),
+            ("Discord is a chat app.", "Discord is a chat app."),
+        );
+    }
+
+    #[test]
+    fn repeating_boundary_catches_cycles_up_to_ten_tokens_and_ignores_two_repeats() {
+        for size in 2..=10u32 {
+            let chunk: Vec<u32> = (100..100 + size).collect();
+            let mut two = vec![1, 2, 3];
+            two.extend_from_slice(&chunk);
+            two.extend_from_slice(&chunk);
+            assert!(!repeating(&two), "2x cycle of len {size} should not trip");
+            let mut three = two;
+            three.extend_from_slice(&chunk);
+            assert!(repeating(&three), "3x cycle of len {size} must trip");
+        }
+    }
+
+    #[test]
+    fn repro_long_clause_cycles_need_three_complete_repetitions() {
+        for size in [11, 12, 19, 31, 47] {
+            let sentence: Vec<u32> = (200..200 + size).collect();
+            let mut out = vec![4, 5, 6];
+            out.extend(sentence.repeat(3));
+            assert!(repeating(&out), "period {size}");
+            out.pop();
+            assert!(!repeating(&out), "incomplete third clause of period {size}");
+        }
+    }
+
+    #[test]
+    fn hermes_tool_envelope_matrix_and_repaired_json_read_only_gate() -> Result<()> {
+        // Read-only Hermes tool aliases and search_files pattern->text remapping.
+        assert_eq!(
+            Tool::parse(r#"{"name":"list_files","arguments":{"path":"src"}}"#)?,
+            Tool::List { path: "src".into() }
+        );
+        assert_eq!(
+            Tool::parse(
+                r#"<tool_call>{"name":"search_files","arguments":"{\"pattern\":\"TODO\",}"}</tool_call>"#
+            )?,
+            Tool::Find {
+                text: "TODO".into()
+            }
+        );
+        // Conflicting pattern + text rejected.
+        assert!(
+            Tool::parse(r#"{"name":"search_files","arguments":{"pattern":"a","text":"b"}}"#)
+                .is_err()
+        );
+
+        // Valid envelopes for reviewable Hermes tools.
+        assert!(matches!(
+            Tool::parse(r#"{"name":"create_folder","arguments":{"name":"Drafts"}}"#)?,
+            Tool::Mkdir { .. }
+        ));
+        assert!(matches!(
+            Tool::parse(r#"{"name":"patch","arguments":{"path":"a.rs","old":"x","new":"y"}}"#)?,
+            Tool::Patch { .. }
+        ));
+        assert!(matches!(
+            Tool::parse(
+                r#"{"name":"todo","arguments":{"action":"create","title":"Audit","priority":"high"}}"#
+            )?,
+            Tool::Todo(_)
+        ));
+        assert!(matches!(
+            Tool::parse(
+                r#"{"name":"web_extract","arguments":{"url":"https://example.org/","include_links":true}}"#
+            )?,
+            Tool::WebExtract {
+                include_links: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            Tool::parse(
+                r#"{"name":"browser_navigate","arguments":{"url":"https://example.org/"}}"#
+            )?,
+            Tool::BrowserNavigate { .. }
+        ));
+
+        // Repaired JSON strings MUST be rejected for every non-read-only tool.
+        for repaired_mutation in [
+            r#"{"name":"write_file","arguments":"{\"path\":\"a.txt\",\"content\":\"x\",}"}"#,
+            r#"{"name":"patch","arguments":"{\"path\":\"a.rs\",\"old\":\"x\",\"new\":\"y\",}"}"#,
+            r#"{"name":"terminal","arguments":"{\"command\":\"cargo test\",}"}"#,
+            r#"{"name":"delegate_task","arguments":"{\"goal\":\"count files\",}"}"#,
+            r#"{"name":"create_folder","arguments":"{\"name\":\"Drafts\",}"}"#,
+            r#"{"name":"todo","arguments":"{\"action\":\"create\",\"title\":\"x\",}"}"#,
+            r#"{"name":"clarify","arguments":"{\"question\":\"Which?\",}"}"#,
+            r#"{"name":"computer_use","arguments":"{\"action\":\"capture\",}"}"#,
+            r#"{"name":"remember","arguments":"{\"text\":\"blue\",}"}"#,
+        ] {
+            assert!(
+                Tool::parse(repaired_mutation).is_err(),
+                "Repaired non-read-only call unexpectedly parsed: {repaired_mutation}"
+            );
+        }
+        Ok(())
+    }
 }

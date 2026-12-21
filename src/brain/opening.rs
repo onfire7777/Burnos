@@ -219,4 +219,79 @@ mod tests {
         }
         assert!(allowed("I'm feeling well.", "How are you?", &history));
     }
+
+    #[test]
+    fn opening_offer_blocks_prior_turn_and_cited_memory_echoes() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let window = window::Window::default();
+        let mut lease = window.lease();
+        lease.earlier = vec![Dialogue {
+            request: "Silver balloons drift past the white fence near the river at sunset.".into(),
+            answer: "Nice scene.".into(),
+            ..Default::default()
+        }];
+        let req = Request {
+            passage: None,
+            early_speech: true,
+            model: crate::models::Selection::BuiltIn,
+            session: Some(lease),
+            job: Job::new(7, Role::Talk, "Silver."),
+            context: String::new(),
+            history: vec![Dialogue {
+                request: "How can I focus?".into(),
+                answer: "Take a few quiet breaths before starting your task.".into(),
+                ..Default::default()
+            }],
+            recollection: None,
+            project: None,
+            cancel: tools::Cancel::default(),
+            events: tx,
+        };
+        let cited = vec![crate::memory::Hit {
+            id: "a".repeat(64),
+            text: "My favorite telescope is called Comet in the backyard.".into(),
+            created_at: "2026-12-21".into(),
+            kind: crate::memory::Origin::User,
+        }];
+        // Echoing rolled-over user utterance must NOT emit Event::Opening.
+        assert!(offer(
+            &req,
+            "Silver balloons drift past the white fence, then more",
+            None,
+            &cited
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Echoing cited memory on unrelated short utterance must NOT emit Event::Opening.
+        assert!(offer(
+            &req,
+            "My favorite telescope is called Comet. Next sentence",
+            None,
+            &cited
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Recycled assistant opening from history must NOT emit Event::Opening.
+        assert!(offer(
+            &req,
+            "Take a few quiet breaths before starting your task. Then continue",
+            None,
+            &cited
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Clean novel clause emits exactly one Event::Opening with optional address.
+        assert!(offer(
+            &req,
+            "Silver is a shiny metallic element. It conducts heat well",
+            Some("Captain"),
+            &cited
+        ));
+        match rx.try_recv().unwrap() {
+            Event::Opening(7, 0, phrase) => {
+                assert_eq!(phrase, "Captain, Silver is a shiny metallic element.");
+            }
+            other => panic!("Expected Opening event, got {other:?}"),
+        }
+    }
 }

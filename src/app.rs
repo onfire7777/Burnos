@@ -149,7 +149,7 @@ impl App {
             let name = self.h.profile().wake.as_deref().unwrap_or("Hey BurnOS");
             self.show(Reply::silent(
                 Card::Voice,
-                format!("Start each request with “{name}”."),
+                format!("Start with “{name}”. Shift-click the orb for open conversation."),
             ));
         } else {
             self.show(Reply::silent(Card::Caption, "Ready"));
@@ -270,6 +270,13 @@ impl App {
     }
     fn gesture(&mut self, g: Gesture) {
         match g {
+            Gesture::OpenConversation => {
+                if !self.h.has_pending() && !self.h.dictating && !self.microphone.waiting() {
+                    self.after_click = None;
+                    self.voice.discard();
+                    self.turn(true, |h| h.open_conversation().unwrap_or_else(Reply::error));
+                }
+            }
             Gesture::Click => {
                 if self.microphone.waiting() {
                     self.microphone.cancel();
@@ -320,7 +327,12 @@ impl App {
                 if self.menu_open && self.reply.is_some() {
                     self.h.quit = true
                 } else {
-                    self.show(Reply::silent(Card::Settings,"Click to mute. Double-click to stop. Drag to move. Right-click again to quit BurnOS."));
+                    let text = if self.h.profile().require_name {
+                        "Shift-click the orb to turn off name-only mode. Double-click to stop. Right-click again to quit BurnOS."
+                    } else {
+                        "Click to mute. Double-click to stop. Drag to move. Right-click again to quit BurnOS."
+                    };
+                    self.show(Reply::silent(Card::Settings, text));
                     self.menu_open = true;
                 }
             }
@@ -386,6 +398,8 @@ impl App {
                 }
                 Event::Heard {
                     line,
+                    continuation,
+                    ended,
                     decode,
                     decision,
                     ..
@@ -405,7 +419,9 @@ impl App {
                             | "hide numbers"
                             | "clear the screen labels"
                     );
-                    self.turn(quiet, |h| h.recognized(&line, decision.as_deref()))
+                    self.turn(quiet, |h| {
+                        h.recognized(&line, decision.as_deref(), continuation, ended)
+                    })
                 }
                 Event::Interrupted { action, .. } => self.turn(true, |h| h.interrupt(action)),
                 Event::AudioDrop => {
@@ -487,12 +503,19 @@ impl App {
         State {
             speaking,
             muted,
-            waiting: !self.h.awake || (self.h.profile().require_name && !self.h.dictating),
+            waiting: !self.h.awake
+                || (self.h.profile().require_name
+                    && !self.h.dictating
+                    && !self.h.expecting_request()),
             dictating: self.h.dictating,
             stopped: Instant::now() < self.recently_stopped,
             working: self.h.busy(),
             hosted: self.h.hosted_roles(),
-            thinking: self.voice.decoding() || current,
+            thinking: current
+                || (self.voice.decoding()
+                    && (!self.h.profile().require_name
+                        || self.h.expecting_request()
+                        || self.h.dictating)),
             preparing: !self.loaded || !self.stream && !muted,
             error: self.reply.as_ref().is_some_and(|r| r.card == Card::Error),
             mic,

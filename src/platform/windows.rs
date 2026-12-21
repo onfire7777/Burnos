@@ -305,7 +305,10 @@ impl Window {
                         if (cursor.x - start.x).abs() + (cursor.y - start.y).abs() > 3 {
                             return Some(Gesture::Move([self.anchor.x, self.anchor.y]));
                         }
-                        return Some(if on_orb {
+                        return Some(if on_orb && msg.wParam & 0x0004 != 0 {
+                            // MK_SHIFT
+                            Gesture::OpenConversation
+                        } else if on_orb {
                             Gesture::Click
                         } else {
                             Gesture::Dismiss

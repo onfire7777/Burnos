@@ -128,22 +128,32 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
                 false
             };
             CoTaskMemFree(Some(pidl.cast()));
-            let pid = if !call.hProcess.is_invalid() {
-                let id = windows_sys::Win32::System::Threading::GetProcessId(call.hProcess.0);
-                windows_sys::Win32::Foundation::CloseHandle(call.hProcess.0);
-                i32::try_from(id).ok().filter(|n| *n > 0)
+            let started = if !call.hProcess.is_invalid() {
+                use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+                use windows_sys::Win32::System::Threading::{GetProcessId, GetProcessTimes};
+                let handle = call.hProcess.0;
+                let id = GetProcessId(handle);
+                let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+                let known =
+                    GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) != 0;
+                CloseHandle(handle);
+                i32::try_from(id).ok().filter(|n| *n > 0).map(|pid| {
+                    // Only this handle identifies the launched process. A
+                    // subsequent foreground lookup could see a reused PID.
+                    let mut target = Running::inspection_only(pid);
+                    if known {
+                        target.born = (u64::from(created.dwHighDateTime) << 32)
+                            | u64::from(created.dwLowDateTime);
+                    }
+                    target
+                })
             } else {
                 None
             };
             if !result {
                 return Err("Windows couldn't open that app.".into());
             }
-            Ok(pid.map(|id| {
-                foreground()
-                    .ok()
-                    .filter(|front| front.pid == id)
-                    .unwrap_or_else(|| Running::inspection_only(id))
-            }))
+            Ok(started)
         }
     })
 }

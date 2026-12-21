@@ -26,7 +26,11 @@ Simulated playback uncovered a second problem. An abrupt cutoff could reopen the
 
 ## Sharing the room
 
-Open conversation is the default. “Only respond when I say your name” requires “Hey BurnOS” or your chosen wake phrase on each request. Include the phrase on a confirmation too. Say “Hey BurnOS, listen normally” to switch back. Safety controls like stopping or muting remain available. Dictation continues to accept literal text. Speech addressed directly to a different assistant such as “Hey Skydive” is ignored during normal conversation. Without a name or other cue, BurnOS cannot reliably tell whom you intended to address. Use microphone off for privacy.
+Open conversation is the default. Say **“Only respond when I say your name”** to require “BurnOS” or “Hey BurnOS” on each request. A chosen wake phrase replaces the default. Say **“BurnOS, listen normally”** to switch back. If speech recognition misses the name, Shift-click the orb. This keeps mute and microphone-off settings intact.
+
+A name said on its own leaves room for one request. Start speaking within 2.75 seconds of the end of the name. Recognition can take longer without losing that pause. Say a confirmation and the name together in the same utterance. A split address never grants approval. Stop and mute remain available. Dictation still accepts literal words. BurnOS ignores speech addressed directly to another assistant such as “Hey Skydive” during normal conversation. Without an address it cannot reliably tell whom you intended to speak to.
+
+“What time is it?” and simple whole-number arithmetic can be answered locally, even with background tasks running. “Remember the word maple for my next question” keeps one word in the current process for one accepted follow-up, for at most five minutes. Try “What was the word?” or “Spell it.” This ephemeral cue stays out of Mnemosyne and saved conversation history.
 
 ## Talk over a reply
 

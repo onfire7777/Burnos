@@ -530,3 +530,78 @@ fn talk_over_a_reply_and_check_the_memory_boundary() -> Result<()> {
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+#[ignore = "uses packaged Kokoro, Silero, Parakeet and intent models with the recording input"]
+fn a_real_pause_after_the_name_reaches_one_settings_reply() -> Result<()> {
+    use super::{Event, Source, Voice};
+    use crate::{
+        desktop::{Desktop, Detached},
+        harness::{Card, Harness},
+        store::fixture,
+    };
+    use std::{fs, thread, time::Duration};
+
+    let root = PathBuf::from(std::env::var("BURNOS_MODELS")?);
+    let dir = fixture();
+    let mut h = Harness::open(
+        &dir,
+        root.join("qwen3.gguf"),
+        None,
+        Desktop::new(Detached, true),
+    )?;
+    h.hear("Only respond when I say your name.");
+    let mut synth = Synth::new(&root.join("kokoro"), 0)?;
+    let mut wave = synth.render("BurnOS.", 6, 100)?;
+    let next = synth.render("Open settings.", 6, 100)?;
+    let silence = wave.sample_rate as usize * 2;
+    wave.samples.resize(wave.samples.len() + silence, 0);
+    wave.samples.extend(next.samples);
+    let path = dir.join("paused-name.wav");
+    flite_rs::write_wav(&wave, &mut fs::File::create_new(&path)?)?;
+    drop(synth);
+
+    let voice = Voice::start(root, h.profile(), false);
+    let start = Instant::now();
+    let mut turns = 0;
+    while turns < 2 && start.elapsed() < Duration::from_secs(40) {
+        match voice.poll() {
+            None => thread::sleep(Duration::from_millis(4)),
+            Some(Event::Loaded(_)) => voice.connect(Source::Recording(path.clone())),
+            Some(Event::Ready(_)) => (),
+            Some(Event::Heard {
+                line,
+                decision,
+                continuation,
+                ended,
+                decode,
+                ..
+            }) => {
+                eprintln!(
+                    "Synthetic turn {turns} {line:?} paired={continuation} decoded {decode:.2?}"
+                );
+                let reply = h.recognized(&line, decision.as_deref(), continuation, ended);
+                if turns == 0 {
+                    assert!(
+                        !continuation && reply.text.is_empty() && reply.spoken.is_empty(),
+                        "{reply:?}"
+                    );
+                } else {
+                    assert!(continuation);
+                    assert_eq!(reply.card, Card::Settings, "{reply:?}");
+                    assert!(!reply.spoken.is_empty());
+                }
+                turns += 1;
+                voice.configure(h.profile(), h.dictating, h.awake);
+            }
+            Some(event) => panic!("Unexpected event {event:?}"),
+        }
+    }
+    voice.close();
+    assert_eq!(turns, 2);
+    assert!(h.profile().require_name && h.profile().jobs.is_empty());
+    assert!(h.hear("show settings").text.is_empty());
+    drop(h);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

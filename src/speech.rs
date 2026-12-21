@@ -187,6 +187,80 @@ fn stop_candidate(raw: &str) -> bool {
             _ => false,
         }
 }
+/// Parakeet may render the spelled-out OS ending as one syllable. Match
+/// only measured, complete tokens in the address position. A common phrase
+/// such as "burn us", a review response and a dictated payload stay literal.
+fn default_address(original: String) -> String {
+    use crate::{commands::name_prefix, tools::normal};
+    let lower = original.trim_start().to_ascii_lowercase();
+    let (lead, rest) = if let Some(rest) = name_prefix(&lower, "hey") {
+        ("Hey BurnOS", rest)
+    } else if name_prefix(&lower, "burno s").is_some() {
+        ("BurnOS", lower.as_str())
+    } else {
+        return original;
+    };
+    // Preserve the exact suffix from the recognizer, including its case.
+    let Some(alias) = [
+        "burno s",
+        "burnoes",
+        "burnoess",
+        "burnois",
+        "burnous",
+        "bernoess",
+        "bernous",
+        "bernaues",
+        "bern wess",
+        "bernwess",
+        "bernaus",
+    ]
+    .into_iter()
+    .find(|alias| {
+        rest.strip_prefix(alias)
+            .is_some_and(|s| s.is_empty() || s.starts_with([' ', '.', '!', '?', ',', ':', '—']))
+    }) else {
+        return original;
+    };
+    let suffix = &original[original.len() - (rest.len() - alias.len())..];
+    let payload = normal(suffix.trim_start_matches([' ', '.', '!', '?', ',', ':', '—']));
+    if payload.starts_with("confirm ")
+        || matches!(payload.as_str(), "approve" | "yes" | "confirm" | "allow")
+    {
+        return original;
+    }
+    format!("{lead}{suffix}")
+}
+
+#[test]
+fn only_a_whole_recognizer_address_can_be_repaired() {
+    for (spoken, expected) in [
+        ("Hey Burnoes.", "Hey BurnOS."),
+        ("Hey Burnoess, type AcMe", "Hey BurnOS, type AcMe"),
+        ("Hey Bernous, show models", "Hey BurnOS, show models"),
+        ("Burno S, what time is it?", "BurnOS, what time is it?"),
+        (
+            "Hey Bernaues, listen normally",
+            "Hey BurnOS, listen normally",
+        ),
+    ] {
+        assert_eq!(default_address(spoken.into()), expected);
+    }
+    for unchanged in [
+        "Hey burn us a copy",
+        "hey burnout",
+        "hey burnoessence",
+        "I said hey burnoes",
+        "Hey Bernous, confirm blue green",
+        "Hey Skydive, open settings.",
+        "Hey Burnoes, yes",
+        "burnous open Calculator",
+        "hello",
+        "hey burner",
+    ] {
+        assert_eq!(default_address(unchanged.into()), unchanged);
+    }
+}
+
 pub fn recognize(
     model: &Model,
     samples: &[f32],
@@ -197,6 +271,9 @@ pub fn recognize(
         return Err("Invalid audio samples".into());
     }
     let original = model.transcribe(samples)?.text;
+    if !dictating && wake.is_none() {
+        return Ok(default_address(original));
+    }
     if dictating
         && let Some(name) = wake
         && let Some(object) = crate::commands::ambiguous_stop(&original, name)

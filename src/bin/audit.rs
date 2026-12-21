@@ -15,15 +15,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 // Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
 // accept a new manifest automatically. The tool has no update or bypass switch.
-const LOCK: &str = "b9133855fca5194a28bf02ad6f102756ad1bf0d78bfcf0141a246eb27020ffb5";
+const LOCK: &str = "0ea239837c8680487d39fa22d873eca9c5c4a35665cfc110583c6a73c7c24220";
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
-        "ef46587a4a5e37a419624c5498f4b25bbc3b87f7b54a1d357c474787af27314a",
+        "ad9ec7503b3fdbb6719cebf57aa427848bfc92a9c2f57503fffbc56324feb71a",
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "3d82eb866abfd53b52e651c643084421fd719b3c958584aae5675dd0bf18d4e4",
+        "bc33e837b062cc17e35cf8d38f5fe3848c8122be28ef3ad7d1c17a0e1baa12c3",
     ),
 ];
 
@@ -424,6 +424,7 @@ fn os_import(name: &str) -> bool {
             | "ntdll.dll"
             | "ole32.dll"
             | "oleaut32.dll"
+            | "propsys.dll"
             | "oleacc.dll"
             | "uiautomationcore.dll"
             | "combase.dll"
@@ -501,7 +502,24 @@ fn audit_binary(path: &Path) -> Result<()> {
 
 const DATA_NOTICES: &str = r#"Voice and model data
 
-BurnOS embeds the US English dictionary, language data, kal, kal16 and slt
+Local speech uses hexgrad Kokoro v0.19 English model parameters and the
+original 11 voice styles from the export distributed by sherpa-onnx.
+https://huggingface.co/hexgrad/kLegacy/tree/d0acca3b0748cae52e0a14a28ad03515002ff22f/v0.19
+https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2
+Apache License 2.0. See Apache-2.0.txt. Only model.onnx and voices.bin are used.
+The fixed prompt clips are rendered by the Rust app at package time.
+
+The English pronunciation dictionary, tagger, tokenizer rules and neural
+fallback come from loqui-g2p 0.4.0. See its NOTICE and data license.
+https://github.com/Awakened-Labs/loqui/tree/717691aadf67408c85d87dc33e5d1d77b2ea4b4d/crates/loqui-g2p
+Other components of the upstream loqui application are outside this build.
+
+Local speech detection uses Silero VAD v6.2.0, MIT, Silero Team.
+https://github.com/snakers4/silero-vad
+https://huggingface.co/ggml-org/whisper-vad/tree/9ffd54a1e1ee413ddf265af9913beaf518d1639b
+The GGML conversion supplies weights only. See Silero-MIT.txt.
+
+For comparison and test recordings BurnOS embeds the US English dictionary, language data, kal, kal16 and slt
 voices supplied by flite-rs 0.3.0. See flite-rs-0.3.0/NOTICE and
 flite-rs-0.3.0/THIRD-PARTY-LICENSES.md for attribution, data conversions
 and the Carnegie Mellon University and University of Edinburgh terms.
@@ -532,6 +550,12 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
     let mit = fs::read_to_string("LICENSE")?;
     fs::write(out.join("BurnOS-LICENSE.txt"), &mit)?;
     fs::write(out.join("MODEL-NOTICES.txt"), DATA_NOTICES)?;
+    for license in ["Silero-MIT.txt", "Parakeet-CC-BY-4.0.txt"] {
+        fs::copy(
+            Path::new("packaging/model-licenses").join(license),
+            out.join(license),
+        )?;
+    }
     let apache = audit
         .packages
         .get("telmo v0.5.2")
@@ -574,6 +598,9 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
             {
                 files.push(PathBuf::from(label));
             }
+        }
+        if p.name == "loqui-g2p" {
+            files.push("data/LICENSE-misaki-Apache-2.0".into());
         }
         if p.name == "fontdue" {
             files.push("licenses/rust-lang/libm".into());

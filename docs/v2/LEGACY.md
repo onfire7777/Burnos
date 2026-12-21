@@ -21,6 +21,7 @@ cargo test --locked --test legacy
 Two additional tests require a local Parakeet TDT v3 pack and the tracked synthetic Kokoro recordings from `tests/fixtures` in the pinned Mac source. With those paths set, include them explicitly.
 
 ```sh
+BURNOS_SILERO=/path/to/silero.bin \
 BURNOS_TEST_PACK=/path/to/parakeet.pack \
 BURNOS_LEGACY_FIXTURES=/path/to/BurnOS-Mac/tests/fixtures \
 cargo test --locked --test legacy -- --include-ignored --nocapture
@@ -34,7 +35,7 @@ The tests verify both files' SHA-256 before using them. The waveform data and mo
 
 The original Mac test `tests/mac_command_tests.cpp:1109–1136` expects a recording beginning with the configured name to stop dictation without inserting any text. A full-file decode initially produced “Silver Carmet, STARP Transcription.” The exact words are diagnostic. Success means dictation ended, the editor contains only the previous sentence and neither phrase went to chat. The first test replays the pair twice, including the blue notebook sentence. It also rejects empty and nonfinite audio.
 
-A full-file pass missed a second failure. The 300 ms endpoint clipped the original 2.83 s waveform to 43,200 samples at 16 kHz. One of four offsets yielded “Stop transcription and” on the isolated second decode. The control checker correctly rejected the extra word, so the malformed primary text reached the editor. Replaying through [the speech segmenter](../../src/speech.rs) tests the complete sample at 0, 5, 10 and 15 ms offsets within a 20 ms frame. The retry now appends 1,600 digital zeros, with no extra wait for microphone input. Only an unambiguous matching command may replace the primary result. This preserves the Mac guard in `mainwindow.cpp:271–344` and single-pause check in `sttengine.cpp:1846–1918`.
+A full-file pass missed a second failure. The 300 ms endpoint clipped the original 2.83 s waveform to 43,200 samples at 16 kHz. One of four offsets yielded “Stop transcription and” on the isolated second decode. The control checker correctly rejected the extra word, so the malformed primary text reached the editor. Replaying through [the Silero speech segmenter](../../src/vad/mod.rs) tests the complete sample at 0, 5, 10 and 15 ms offsets within a 20 ms frame. The retry now appends 1,600 digital zeros, with no extra wait for microphone input. Only an unambiguous matching command may replace the primary result. This preserves the Mac guard in `mainwindow.cpp:271–344` and single-pause check in `sttengine.cpp:1846–1918`.
 
 This is a synthetic two-recording sample on one machine. It does not measure general speech accuracy, echo rejection, room noise or the time to hear an answer.
 
@@ -64,5 +65,7 @@ These are independent test obligations. A passing headless suite does not establ
 | Developer controls | [Original diagnostic options](https://github.com/onfire7777/Burnos/blob/fffce3370c91e6aef34798e32a56e3b0c794fd6d/main.cpp#L28-L101), Mac `main.cpp:55–149`. Model preparation, icon export, voice and VAD probes, talk/context/web inspection, window capture and timed shutdown are separate from spoken commands. Rust uses isolated profiles, replay, pack, synthesize, transcribe and preview. Old CLI flags and environment variables have no compatibility guarantee. |
 
 ### Defaults that change the experience
+
+[Local voice](LOCAL_VOICE.md) documents the integrated detector and eleven neural voices. The current 700 ms endpoint keeps the older 300–3,000 ms adjustment range. The regression set now includes preview, saving a voice, speech rate, input closure and migrating the first alpha profile.
 
 At the initial Rust replay, the local profile used a 300 ms endpoint (range 140–3,000), 200 ms pre-roll, 80 ms minimum loud audio and a 25 s cap. The previous default endpoint was 1,000 ms (range 300–3,000). The local default speech volume was 72% with three embedded voice choices. The previous volume was 100%. Test interrupted sentences, natural pauses, rapid “mute” and false activation rates before deciding which defaults to ship. Startup uses an isolated local profile, with no dependency on old provider credentials.

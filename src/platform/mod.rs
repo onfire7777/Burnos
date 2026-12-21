@@ -15,6 +15,25 @@ mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::Window;
 #[cfg(windows)]
+mod win_access;
+#[cfg(all(test, not(windows)))]
+#[path = "win_access/policy.rs"]
+mod win_access_policy;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::Window;
+#[cfg(target_os = "macos")]
+pub mod ax;
+pub fn desktop(testing: bool) -> crate::desktop::Desktop {
+    use crate::desktop::{Desktop, Detached};
+    #[cfg(target_os = "macos")]
+    if !testing {
+        return Desktop::new(ax::Native::default(), false);
+    }
+    #[cfg(windows)]
+    if !testing {
+        return Desktop::new(win_access::Native::default(), false);
+    }
+    Desktop::new(Detached, true)
+}

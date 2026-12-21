@@ -118,17 +118,17 @@ impl Desktop {
         if matches!(command, Command::Type(_)) && !target.editable {
             return Err("Choose an editable text field first.".into());
         }
-        if let Command::Type(text) = &command {
-            if text.chars().any(char::is_control) {
-                return Err("Control characters are not typed".into());
-            }
+        if let Command::Type(text) = &command
+            && text.chars().any(char::is_control)
+        {
+            return Err("Control characters are not typed".into());
         }
         if let Command::Click(ref text) = command {
             let count = self
                 .backend
                 .labels(&target)?
                 .iter()
-                .filter(|s| s.to_lowercase() == *text)
+                .filter(|s| crate::tools::normal(s) == *text)
                 .count();
             match count {
                 1 => {}

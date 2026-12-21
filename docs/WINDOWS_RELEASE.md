@@ -17,4 +17,10 @@ cargo run --release --locked --bin package -- windows target/x86_64-pc-windows-g
 
 Keep the EXE, notices and models together. A cross-link validates the build, imports and packaging. On a Windows machine, verify startup from a clean standard account with networking disabled. Test microphone refusal, retry, speech playback, interruption, device changes, two display scales, dragging and reopening. Check task review against a disposable editor, then change focus and confirm that a stale target is refused. Verify shutdown, process cleanup, profile isolation, upgrade and rollback before signing a public build.
 
+Run the interactive [UI Automation fixture](../rust/research/windows.md) on a dedicated Windows desktop. It creates and interacts with its own test window.
+
+```sh
+cargo test --locked --lib platform::win_access::fixture::target_binding -- --ignored --exact --test-threads=1
+```
+
 [Older Windows distribution](https://github.com/onfire7777/Burnos/tree/fffce3370c91e6aef34798e32a56e3b0c794fd6d/packaging) · [Setup](GETTING_STARTED.md)

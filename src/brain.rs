@@ -90,12 +90,9 @@ impl Brain {
                 break;
             }
             out.push(id as u32);
-            if out.len() >= 24
-                && out
-                    .chunks_exact(8)
-                    .rev()
-                    .take(3)
-                    .all(|s| s == &out[out.len() - 8..])
+            if out
+                .last_chunk::<24>()
+                .is_some_and(|end| end[..16] == end[8..])
             {
                 return Err("Repeated response stopped".into());
             }

@@ -1,10 +1,10 @@
 //! One main loop for a packaged app or a no-microphone rehearsal.
 use crate::{
     Result,
-    desktop::{Desktop, Detached},
     harness::{Card, Harness, Reply},
     orb::State,
     platform::{Gesture, Window},
+    speaker,
     store::{self, Role, Status},
     ui::Painter,
     voice::{Event, Source, Voice},
@@ -44,11 +44,20 @@ struct App {
     stream: bool,
     testing: bool,
     after_click: Option<(Instant, bool)>,
+    menu_open: bool,
+    greeted: bool,
+    device_failed: bool,
 }
 impl App {
     fn show(&mut self, r: Reply) {
+        self.menu_open = false;
         if !self.testing && !r.spoken.is_empty() {
-            self.voice.say(self.h.profile(), &r.spoken)
+            let preview = if r.card == Card::Voice && r.spoken == speaker::PREVIEW {
+                self.h.preview_voice
+            } else {
+                None
+            };
+            self.voice.say(self.h.profile(), &r.spoken, preview)
         }
         let seconds = match r.card {
             Card::Approval if self.h.has_pending() => 31,
@@ -60,13 +69,17 @@ impl App {
         self.reply = (!r.text.is_empty()).then_some(r);
     }
     fn welcome(&mut self) {
+        if self.greeted || self.h.input_off {
+            return;
+        }
+        self.greeted = true;
         let first = !self.h.profile().onboarded;
         if first {
             self.h.awaiting_setup = true;
             self.show(Reply {
                 card: Card::Welcome,
                 text: "I’m listening on this device. Say “I’m ready” or ask me anything.".into(),
-                spoken: "Hi, I’m BurnOS. Say I'm ready, or ask me anything.".into(),
+                spoken: speaker::HELLO.into(),
             });
         } else {
             self.show(Reply::silent(Card::Caption, "Ready"));
@@ -99,6 +112,7 @@ impl App {
             self.stream = false;
         }
         if device != self.h.profile().device && !self.testing && !self.h.input_off {
+            self.stream = false;
             self.voice
                 .connect(Source::Mic(self.h.profile().device.clone()));
         }
@@ -121,6 +135,16 @@ impl App {
         match g {
             Gesture::Click => {
                 if self.h.input_off && !self.testing {
+                    if self.device_failed {
+                        self.h.store.data.device = None;
+                        self.device_failed = false;
+                    }
+                    self.h.store.data.input_off = false;
+                    if let Err(e) = self.h.store.save() {
+                        self.h.store.data.input_off = true;
+                        self.show(Reply::error(e));
+                        return;
+                    }
                     self.h.input_off = false;
                     self.h.muted = false;
                     self.voice
@@ -149,14 +173,11 @@ impl App {
                 }
             }
             Gesture::Menu => {
-                if self
-                    .reply
-                    .as_ref()
-                    .is_some_and(|r| r.card == Card::Settings)
-                {
+                if self.menu_open && self.reply.is_some() {
                     self.h.quit = true
                 } else {
-                    self.show(Reply::silent(Card::Settings,"Click to mute. Double-click to stop. Drag to move. Right-click again to quit BurnOS."))
+                    self.show(Reply::silent(Card::Settings,"Click to mute. Double-click to stop. Drag to move. Right-click again to quit BurnOS."));
+                    self.menu_open = true;
                 }
             }
             Gesture::Dismiss => {
@@ -178,18 +199,28 @@ impl App {
                 }
                 Event::Ready(_) => {
                     self.stream = true;
+                    self.device_failed = false;
                     eprintln!("Input ready at {:.2?}", self.boot.elapsed());
                     if self.loaded {
                         self.welcome()
                     }
                 }
                 Event::Problem(message) => self.show(Reply::silent(Card::Error, message)),
-                Event::StreamClosed(err) => {
+                Event::StreamClosed(_, err) => {
+                    self.device_failed = self.h.profile().device.is_some();
                     self.h.input_off = true;
                     self.h.muted = true;
                     self.stream = false;
                     self.voice.close();
-                    self.show(Reply::silent(Card::Error,format!("Microphone unavailable. Check microphone permission, then click the orb to retry. {err}")))
+                    let help = if self.device_failed {
+                        "Click the orb to use the system microphone."
+                    } else {
+                        "Check microphone permission, then click the orb to retry."
+                    };
+                    self.show(Reply::silent(
+                        Card::Error,
+                        format!("Microphone unavailable. {help} {err}"),
+                    ))
                 }
                 Event::Heard { line, decode, .. } => {
                     if self.testing {
@@ -205,10 +236,7 @@ impl App {
         if let Some(r) = self.h.poll() {
             self.show(r)
         }
-        if self.voice.speaking()
-            || self.h.busy()
-            || self.h.has_pending()
-            || self.voice.mic() > self.h.profile().threshold
+        if self.voice.speaking() || self.h.busy() || self.h.has_pending() || self.voice.listening()
         {
             self.active = Instant::now()
         }
@@ -234,7 +262,11 @@ impl App {
         let mic = if speaking || muted || !self.h.awake {
             0.
         } else {
-            ((self.voice.mic() - self.h.profile().threshold * 0.7) * 11.).clamp(0., 1.)
+            if self.voice.listening() {
+                (self.voice.mic().sqrt() * 2.6).clamp(0.03, 1.)
+            } else {
+                0.
+            }
         };
         State {
             speaking,
@@ -269,7 +301,7 @@ pub fn run(options: Launch) -> Result<()> {
     } else {
         std::env::var_os("BURNOS_WORKSPACE").map(PathBuf::from)
     };
-    let desktop = Desktop::new(Detached, true);
+    let desktop = crate::platform::desktop(testing);
     let h = Harness::open(
         &home,
         assets.join("qwen3.gguf"),
@@ -277,7 +309,7 @@ pub fn run(options: Launch) -> Result<()> {
         desktop,
     )?;
     let mut window = Window::open(h.profile().location)?;
-    let voice = Voice::start(assets.join("parakeet.pack"), h.profile());
+    let voice = Voice::start(assets, h.profile(), !testing);
     let mut painter = Painter::new()?;
     let mut app = App {
         h,
@@ -291,6 +323,9 @@ pub fn run(options: Launch) -> Result<()> {
         stream: false,
         testing,
         after_click: None,
+        menu_open: false,
+        greeted: false,
+        device_failed: false,
     };
     app.show(Reply::silent(Card::Welcome, "Starting local voice…"));
     let mut last = boot;
@@ -322,6 +357,11 @@ pub fn run(options: Launch) -> Result<()> {
                 eprintln!("First frame {:.2?}", boot.elapsed());
                 if let Some(path) = &options.wav {
                     app.voice.connect(Source::Recording(path.clone()))
+                } else if app.h.input_off {
+                    app.show(Reply::silent(
+                        Card::Privacy,
+                        "Microphone off. Click the orb to restart.",
+                    ));
                 } else if !testing {
                     app.voice.connect(Source::Mic(p.device.clone()))
                 } else {

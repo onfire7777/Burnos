@@ -390,7 +390,7 @@ fn recorded_audio() -> Result<(telmo::Model, Vec<f32>, Vec<f32>)> {
     Ok((model, note, control))
 }
 #[test]
-#[ignore = "requires the pinned Mac Kokoro fixtures and a local Parakeet TDT v3 pack"]
+#[ignore = "requires BURNOS_SILERO, the pinned Mac Kokoro fixtures and a local Parakeet TDT v3 pack"]
 fn replay_original_recordings() -> Result<()> {
     let (model, note, control) = recorded_audio()?;
     for bad in [&[][..], &[f32::NAN; 320][..], &[f32::INFINITY; 320][..]] {
@@ -668,7 +668,9 @@ fn replay_stop_through_live_segmentation() -> Result<()> {
         h.hear("Set wake word to Silver comet.");
         h.hear("Start transcription.");
         assert!(h.dictating);
-        let mut segmenter = speech::Segmenter::default();
+        let mut segmenter = burnos::vad::VoiceDetector::load(&std::path::PathBuf::from(
+            std::env::var("BURNOS_SILERO")?,
+        ))?;
         let mut input = vec![0.; 8000 + phase];
         input.extend_from_slice(&pcm);
         input.resize(input.len() + 48000, 0.);
@@ -752,4 +754,85 @@ fn background_work_does_not_replace_the_idle_center_with_a_foreground_hint() -> 
         );
     }
     Ok(())
+}
+
+#[test]
+fn local_voice_preview_rate_and_detection_survive_restart() {
+    let dir = ProfileDir::create();
+    let editor = Editor::default();
+    let mut h = dir.open(&editor);
+    assert_eq!(h.profile().voice, "af");
+    assert_eq!(h.profile().pause_ms, 700);
+    assert_eq!(h.profile().threshold, 0.4);
+    let reply = h.hear("Preview Bella.");
+    assert_eq!(reply.card, Card::Voice);
+    assert_eq!(h.preview_voice, Some(1));
+    assert_eq!(h.profile().voice, "af");
+    h.hear("Cancel preview.");
+    assert_eq!(h.preview_voice, None);
+    assert_eq!(h.profile().voice, "af");
+    h.hear("Preview voice eleven.");
+    h.hear("Keep this voice.");
+    assert_eq!(h.profile().voice, "bm_lewis");
+    h.hear("Use voice Michael.");
+    assert_eq!(h.profile().voice, "am_michael");
+    h.hear("Set speed to one hundred twenty-five percent.");
+    assert_eq!(h.profile().speed, 125);
+    h.hear("Set sensitivity to ninety percent.");
+    assert!((h.profile().threshold - 0.40).abs() < 1e-6);
+    h.hear("Set pause to six hundred milliseconds.");
+    assert_eq!(h.profile().pause_ms, 600);
+    h.hear("Preview Emma.");
+    h.hard_stop();
+    assert_eq!(h.preview_voice, None);
+    assert!(h.profile().jobs.is_empty());
+    drop(h);
+    let h = dir.open(&editor);
+    assert_eq!(h.profile().voice, "am_michael");
+    assert_eq!(h.profile().speed, 125);
+    assert_eq!(h.profile().pause_ms, 600);
+}
+
+#[test]
+fn early_development_profile_upgrades_only_legacy_voice_fields() {
+    let dir = ProfileDir::create();
+    let editor = Editor::default();
+    let mut h = dir.open(&editor);
+    h.store.data.threshold = 0.012;
+    h.store.data.pause_ms = 300;
+    h.store.data.voice = "slt".into();
+    h.store.data.volume = 45;
+    h.store.data.wake = Some("blue notebook".into());
+    h.store.save().unwrap();
+    drop(h);
+    let mut h = dir.open(&editor);
+    assert_eq!(h.profile().threshold, 0.40);
+    assert_eq!(h.profile().voice, "af");
+    assert_eq!(h.profile().volume, 45);
+    assert_eq!(h.profile().wake.as_deref(), Some("blue notebook"));
+    assert_eq!(h.profile().pause_ms, 700);
+    h.store.data.pause_ms = 300;
+    h.store.save().unwrap();
+    drop(h);
+    assert_eq!(dir.open(&editor).profile().pause_ms, 300);
+}
+
+#[test]
+fn closing_input_stays_off_across_restarts() {
+    let dir = ProfileDir::create();
+    let editor = Editor::default();
+    let mut h = dir.open(&editor);
+    assert_eq!(h.hear("Use microphone two.").card, Card::Error);
+    assert!(h.profile().device.is_none());
+    assert_eq!(h.hear("Turn off the microphone.").card, Card::Privacy);
+    assert!(h.input_off && h.muted);
+    drop(h);
+    let mut h = dir.open(&editor);
+    assert!(h.input_off && h.muted);
+    assert!(
+        h.hear("Remember that blue is the test color.")
+            .text
+            .is_empty()
+    );
+    assert!(h.profile().facts.is_empty());
 }

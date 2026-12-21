@@ -2,7 +2,7 @@
 
 **One voice assistant for macOS and Windows.** Talk to the floating orb to change a setting, check a task or ask for help with a project. The orb stays in place. BurnOS shows the controls for the current request and puts them away when you finish.
 
-[Get started](docs/GETTING_STARTED.md) · [Voice and agent roadmap](docs/v2/PLAN.md) · [Feature inventory](docs/v2/SOURCES.md) · [Hermes comparison](docs/v2/HERMES.md) · [Privacy](docs/PRIVACY.md)
+[Get started](docs/GETTING_STARTED.md) · [Local voice](docs/v2/LOCAL_VOICE.md) · [Voice and agent roadmap](docs/v2/PLAN.md) · [Feature inventory](docs/v2/SOURCES.md) · [Hermes comparison](docs/v2/HERMES.md) · [Privacy](docs/PRIVACY.md)
 
 <p align="center">
   <img src="docs/assets/local-voice.png" alt="BurnOS welcome prompt and listening orb" width="42%">
@@ -17,6 +17,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 
 | Say | What happens |
 |---|---|
+| “Show voices” · “Preview Bella” · “Keep this voice” | Hear one of the eleven original neural voices before saving a change. |
 | “Open settings” · “Set volume to fifty” | Change the local voice or orb and see the result. |
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |
 | “Start an agent to count the files” · “Show tasks” | Give a local worker a goal and follow its progress. |

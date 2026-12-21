@@ -74,57 +74,17 @@ pub fn export(name: &str, text: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A single VAD operates on 20ms mono frames. Keep a short lead-in for plosives.
-/// Force a boundary on long input so a stuck device cannot consume all memory.
-#[derive(Debug, Default)]
-pub struct Segmenter {
-    pre: std::collections::VecDeque<f32>,
-    current: Vec<f32>,
-    loud: usize,
-    quiet: usize,
-}
-impl Segmenter {
-    pub fn active(&self) -> bool {
-        !self.current.is_empty()
-    }
-    pub fn push(&mut self, frame: &[f32], threshold: f32, pause_ms: u32) -> Option<Vec<f32>> {
-        if frame.len() != 320 {
-            return None;
-        }
-        let loud = rms(frame) >= threshold;
-        if !self.active() && !loud {
-            if self.pre.len() >= 3200 {
-                self.pre.drain(..320);
-            }
-            self.pre.extend(frame);
-            return None;
-        }
-        if !self.active() {
-            self.current.extend(self.pre.drain(..))
-        }
-        self.current.extend_from_slice(frame);
-        if loud {
-            self.loud += 1;
-            self.quiet = 0
-        } else {
-            self.quiet += 1
-        }
-        if self.quiet * 20 >= pause_ms.clamp(140, 3000) as usize || self.current.len() >= 16000 * 25
-        {
-            let ended = std::mem::take(self);
-            if ended.loud >= 4 {
-                return Some(ended.current);
-            }
-        }
-        None
-    }
-}
 pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32).sqrt()
 }
 /// Locate one pause of at least 80ms with sufficient speech on both sides.
 fn trailing_request(samples: &[f32]) -> Option<&[f32]> {
-    let energy: Vec<_> = samples.chunks_exact(160).map(rms).collect();
+    let energy: Vec<_> = samples
+        .as_chunks::<160>()
+        .0
+        .iter()
+        .map(|f| rms(f))
+        .collect();
     if !energy.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -191,35 +151,5 @@ mod tests {
     fn invalid_levels_are_never_a_boundary() {
         assert_eq!(trailing_request(&[f32::NAN; 320]), None);
         assert_eq!(trailing_request(&[f32::INFINITY; 320]), None);
-    }
-    #[test]
-    fn silence_and_short_click_are_dropped() {
-        let mut v = Segmenter::default();
-        for i in 0..2000 {
-            assert!(
-                v.push(&[if i == 60 { 0.8 } else { 0.0 }; 320], 0.01, 300)
-                    .is_none()
-            )
-        }
-        assert!(!v.active());
-        assert!(v.pre.len() <= 3200)
-    }
-    #[test]
-    fn preserves_attack_and_limits_noisy_room() {
-        let mut v = Segmenter::default();
-        for _ in 0..20 {
-            v.push(&[0.; 320], 0.01, 200);
-        }
-        for _ in 0..7 {
-            v.push(&[0.1; 320], 0.01, 200);
-        }
-        for _ in 0..9 {
-            assert!(v.push(&[0.; 320], 0.01, 200).is_none());
-        }
-        assert_eq!(v.push(&[0.; 320], 0.01, 200).unwrap().len(), 27 * 320);
-        let chunk = (0..1300)
-            .find_map(|_| v.push(&[0.1; 320], 0.01, 300))
-            .unwrap();
-        assert_eq!(chunk.len(), 25 * 16000);
     }
 }

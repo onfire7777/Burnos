@@ -87,6 +87,7 @@ pub struct Profile {
     pub facts: Vec<Fact>,
     pub history: Vec<Dialogue>,
     pub voice: String,
+    pub speed: u16,
     pub volume: u8,
     pub pause_ms: u32,
     pub threshold: f32,
@@ -95,6 +96,7 @@ pub struct Profile {
     pub topmost: bool,
     pub location: Option<[i32; 2]>,
     pub device: Option<String>,
+    pub input_off: bool,
     pub skill_pins: BTreeMap<String, String>,
 }
 impl Default for Profile {
@@ -104,10 +106,11 @@ impl Default for Profile {
             onboarded: false,
             next_id: 1,
             next_terminal: 1,
-            voice: "slt".into(),
+            voice: "af".into(),
+            speed: 100,
             volume: 72,
-            pause_ms: 300,
-            threshold: 0.012,
+            pause_ms: 700,
+            threshold: 0.40,
             size: 210,
             topmost: true,
             jobs: vec![],
@@ -118,6 +121,7 @@ impl Default for Profile {
             wake: None,
             location: None,
             device: None,
+            input_off: false,
             skill_pins: BTreeMap::new(),
         }
     }
@@ -191,8 +195,27 @@ impl Store {
         }
         data.volume = data.volume.min(100);
         data.size = data.size.clamp(140, 320);
-        data.threshold = data.threshold.clamp(0.001, 0.2);
-        data.pause_ms = data.pause_ms.clamp(140, 3000);
+        // Early 2.0 profiles stored amplitude. Only those profiles need
+        // converting to probability, original speaker IDs and a longer pause.
+        if data.threshold < 0.35 {
+            if data.pause_ms == 300 {
+                data.pause_ms = 700;
+            }
+            data.threshold = if (data.threshold - 0.012).abs() < 0.00001 {
+                0.40
+            } else {
+                (0.34 + data.threshold * 10.).clamp(0.35, 0.85)
+            };
+            data.voice = match data.voice.as_str() {
+                "kal16" => "am_michael",
+                "kal" => "am_adam",
+                _ => "af",
+            }
+            .to_owned();
+        }
+        data.threshold = data.threshold.clamp(0.35, 0.85);
+        data.pause_ms = data.pause_ms.clamp(300, 3000);
+        data.speed = data.speed.clamp(70, 150);
         for j in &mut data.jobs {
             if j.status == Status::Running {
                 j.status = if j.role == Role::Terminal {

@@ -37,6 +37,8 @@ cargo run --release --locked --bin burnos -- pack models models/parakeet.pack
 cargo run --release --locked --bin burnos -- transcribe models/parakeet.pack sample.wav
 ```
 
+The other files are `models/qwen3.gguf` for local reasoning, [`models/silero.bin`](https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin) for speech detection, and `models/kokoro/model.onnx` plus `models/kokoro/voices.bin` from the [original English v0.19 distribution](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2). The model directory from a 0.27 installation also contains matching Kokoro and Silero files. Use only the verified weights. The old speech runtime and eSpeak data are unnecessary. See [local speech checks](v2/LOCAL_VOICE.md) for the expected folder layout and commands.
+
 For a development launch point `BURNOS_MODELS` at a complete model directory. A packaged Mac app looks in `Contents/Resources/models`. Windows looks beside the EXE in `models`. `BURNOS_HOME` selects the profile and `BURNOS_WORKSPACE` selects the folder tools can work in. Defaults are `~/Library/Application Support/BurnOS 2` and `%LOCALAPPDATA%\BurnOS 2`, with a workspace below the profile. Only one process may open a profile.
 
 ```sh

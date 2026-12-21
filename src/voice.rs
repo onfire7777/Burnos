@@ -1,6 +1,7 @@
 //! Bounded realtime pipeline. Neither recognition nor synthesis runs on the
 //! window thread. Samples never enter the task store.
-use crate::{Result, platform::audio, speech, store::Profile, tools::normal};
+mod playback;
+use crate::{speaker, speech, store::Profile, tools::normal, vad};
 use std::{
     path::PathBuf,
     sync::{
@@ -18,9 +19,9 @@ use std::{
 #[derive(Debug)]
 pub enum Event {
     Loaded(Duration),
-    Ready(String),
+    Ready(u64),
     Problem(String),
-    StreamClosed(String),
+    StreamClosed(u64, String),
     AudioDrop,
     Heard {
         epoch: u64,
@@ -41,12 +42,15 @@ struct Levels {
     speaking: AtomicBool,
     echo: AtomicBool,
     decoding: AtomicBool,
+    listening: AtomicBool,
+    input_id: AtomicU64,
     epoch: AtomicU64,
     output_epoch: AtomicU64,
     overrun: AtomicBool,
 }
 struct Speak {
-    name: String,
+    index: usize,
+    speed: u16,
     text: String,
     volume: u8,
     id: u64,
@@ -69,7 +73,7 @@ impl Ears {
     }
 }
 enum Input {
-    Enable(Source),
+    Enable(Source, u64),
     Close,
     Configure(Ears),
     Quit,
@@ -79,6 +83,7 @@ struct Piece {
     rate: u32,
     epoch: u64,
     overlap: bool,
+    output_level: f32,
     when: Instant,
 }
 struct Utterance {
@@ -91,12 +96,13 @@ pub struct Voice {
     levels: Arc<Levels>,
     events: Receiver<Event>,
     input: Sender<Input>,
-    speech: SyncSender<Speak>,
+    speech: playback::Output,
 }
 impl Voice {
-    pub fn start(pack: PathBuf, profile: &Profile) -> Self {
+    pub fn start(assets: PathBuf, profile: &Profile, preload: bool) -> Self {
+        let pack = assets.join("parakeet.pack");
+        let detector = assets.join(vad::MODEL_FILE);
         let (events, events_rx) = mpsc::channel();
-        let (speak, speak_rx) = mpsc::sync_channel(8);
         let (input, input_rx) = mpsc::channel();
         let (pieces, pieces_rx) = mpsc::sync_channel(36);
         let (utterances, utterances_rx) = mpsc::sync_channel(2);
@@ -149,7 +155,15 @@ impl Voice {
         let (tx, meters) = (events.clone(), levels.clone());
         thread::spawn(move || {
             let mut stream = None;
-            let mut buffer = Buffer::default();
+            let mut buffer = match vad::VoiceDetector::load(&detector) {
+                Ok(vad) => Buffer::new(vad),
+                Err(e) => {
+                    let _ = tx.send(Event::Problem(format!(
+                        "Local voice detection unavailable. {e}"
+                    )));
+                    return;
+                }
+            };
             loop {
                 while let Ok(cmd) = input_rx.try_recv() {
                     match cmd {
@@ -158,11 +172,16 @@ impl Voice {
                         Input::Close => {
                             stream.take();
                             meters.mic.store(0, Release);
-                            buffer = Buffer::default();
+                            buffer.reset();
+                            meters.listening.store(false, Release);
                         }
-                        Input::Enable(source) => {
+                        Input::Enable(source, input_id) => {
+                            if input_id != meters.input_id.load(Acquire) {
+                                continue;
+                            }
                             stream.take();
-                            buffer = Buffer::default();
+                            buffer.reset();
+                            meters.listening.store(false, Release);
                             match source {
                                 Source::Mic(device) => {
                                     let (out, errors, m) =
@@ -174,19 +193,23 @@ impl Voice {
                                     };
                                     match capta::open(
                                         &cfg,
-                                        move |data, rate| push(&out, &m, data, rate),
+                                        move |data, rate| push(&out, &m, input_id, data, rate),
                                         move |err| {
-                                            let _ =
-                                                errors.send(Event::StreamClosed(err.to_string()));
+                                            let _ = errors.send(Event::StreamClosed(
+                                                input_id,
+                                                err.to_string(),
+                                            ));
                                         },
                                     ) {
                                         Ok(capture) => {
-                                            let _ = tx
-                                                .send(Event::Ready(capture.device().name.clone()));
+                                            let _ = tx.send(Event::Ready(input_id));
                                             stream = Some(capture);
                                         }
                                         Err(err) => {
-                                            let _ = tx.send(Event::StreamClosed(err.to_string()));
+                                            let _ = tx.send(Event::StreamClosed(
+                                                input_id,
+                                                err.to_string(),
+                                            ));
                                         }
                                     }
                                 }
@@ -195,13 +218,13 @@ impl Voice {
                                     thread::spawn(move || match speech::read(&path) {
                                         Ok(mut samples) => {
                                             let generation = m.epoch.load(Acquire);
-                                            let _ = tx.send(Event::Ready("Rehearsal".into()));
+                                            let _ = tx.send(Event::Ready(input_id));
                                             samples.resize(samples.len() + 16000 * 4, 0.);
-                                            for frame in samples.chunks_exact(320) {
+                                            for frame in samples.as_chunks::<320>().0 {
                                                 if generation != m.epoch.load(Acquire) {
                                                     break;
                                                 }
-                                                push(&out, &m, frame, 16000);
+                                                push(&out, &m, input_id, frame, 16000);
                                                 thread::sleep(Duration::from_millis(20));
                                             }
                                         }
@@ -220,7 +243,8 @@ impl Voice {
                 if meters.overrun.swap(false, AcqRel)
                     || piece.when.elapsed() > Duration::from_millis(600)
                 {
-                    buffer = Buffer::default();
+                    buffer.reset();
+                    meters.listening.store(false, Release);
                     while pieces_rx.try_recv().is_ok() {}
                     let _ = tx.send(Event::AudioDrop);
                     continue;
@@ -230,77 +254,25 @@ impl Voice {
                 }
                 let peak = speech::rms(&piece.samples);
                 meters.mic.store(peak.to_bits(), Release);
-                if let Some(utterance) = buffer.consume(piece, &options)
+                let speech = buffer.consume(piece, &options);
+                meters.listening.store(buffer.vad.active(), Release);
+                if buffer.vad.take_interruption() {
+                    meters.output_epoch.fetch_add(1, AcqRel);
+                }
+                if let Some(utterance) = speech
                     && utterances.try_send(utterance).is_err()
                 {
                     let _ = tx.send(Event::AudioDrop);
                 }
             }
         });
-        let out = levels.clone();
-        thread::spawn(move || {
-            let mut synth = None;
-            let mut current = String::new();
-            while let Ok(Speak {
-                name,
-                text,
-                volume,
-                id,
-            }) = speak_rx.recv()
-            {
-                if id != out.output_epoch.load(Acquire) || volume == 0 {
-                    continue;
-                }
-                if name != current || synth.is_none() {
-                    synth = speech::voice(&name).ok();
-                    current = name;
-                }
-                let Some(engine) = synth.as_ref() else {
-                    let _ = events.send(Event::Problem("Voice unavailable".into()));
-                    continue;
-                };
-                let speak = || -> Result<()> {
-                    let mut wave = engine.synthesize(&speakable(&text));
-                    if id != out.output_epoch.load(Acquire) || wave.samples.is_empty() {
-                        return Ok(());
-                    }
-                    for sample in &mut wave.samples {
-                        *sample = (*sample as i32 * volume as i32 / 100) as i16
-                    }
-                    let rate = wave.sample_rate as usize;
-                    let mut bytes = Vec::with_capacity(64 + wave.samples.len() * 2);
-                    flite_rs::write_wav(&wave, &mut bytes)?;
-                    let length = Duration::from_secs_f64(wave.samples.len() as f64 / rate as f64);
-                    out.speaking.store(true, Release);
-                    out.echo.store(true, Release);
-                    let result = audio::play(&bytes, length, |offset| {
-                        if id != out.output_epoch.load(Acquire) {
-                            return false;
-                        }
-                        let at = (offset.as_secs_f32() * rate as f32) as usize;
-                        let peak = wave
-                            .samples
-                            .get(at..)
-                            .unwrap_or_default()
-                            .iter()
-                            .take(rate / 45)
-                            .map(|s| s.unsigned_abs())
-                            .max()
-                            .unwrap_or(0);
-                        out.output.store((peak as f32 / 32768.).to_bits(), Release);
-                        true
-                    });
-                    out.speaking.store(false, Release);
-                    out.output.store(0, Release);
-                    thread::sleep(Duration::from_millis(120));
-                    out.echo.store(false, Release);
-                    result
-                };
-                if let Err(e) = speak() {
-                    let _ = events.send(Event::Problem(e.to_string()));
-                }
-            }
-        });
+        let speak = playback::Output::start(
+            assets,
+            levels.clone(),
+            events,
+            speaker::voice_id(&profile.voice).unwrap_or(0),
+            preload,
+        );
         Self {
             levels,
             events: events_rx,
@@ -310,9 +282,11 @@ impl Voice {
     }
     pub fn connect(&self, source: Source) {
         self.discard();
-        let _ = self.input.send(Input::Enable(source));
+        let input_id = self.levels.input_id.fetch_add(1, AcqRel) + 1;
+        let _ = self.input.send(Input::Enable(source, input_id));
     }
     pub fn close(&self) {
+        self.levels.input_id.fetch_add(1, AcqRel);
         self.discard();
         let _ = self.input.send(Input::Close);
     }
@@ -325,11 +299,12 @@ impl Voice {
     pub fn stop(&self) {
         self.levels.output_epoch.fetch_add(1, AcqRel);
     }
-    pub fn say(&self, p: &Profile, text: &str) {
+    pub fn say(&self, p: &Profile, text: &str, preview: Option<usize>) {
         let id = self.levels.output_epoch.fetch_add(1, AcqRel) + 1;
         if !text.is_empty() && p.volume > 0 {
-            let _ = self.speech.try_send(Speak {
-                name: p.voice.clone(),
+            self.speech.push(Speak {
+                index: preview.or_else(|| speaker::voice_id(&p.voice)).unwrap_or(0),
+                speed: p.speed,
                 text: text.to_owned(),
                 volume: p.volume,
                 id,
@@ -339,6 +314,11 @@ impl Voice {
     pub fn poll(&self) -> Option<Event> {
         loop {
             let event = self.events.try_recv().ok()?;
+            if let Event::Ready(id) | Event::StreamClosed(id, _) = &event
+                && *id != self.levels.input_id.load(Acquire)
+            {
+                continue;
+            }
             if let Event::Heard {
                 epoch,
                 overlap,
@@ -358,6 +338,9 @@ impl Voice {
     pub fn speaking(&self) -> bool {
         self.levels.speaking.load(Acquire)
     }
+    pub fn listening(&self) -> bool {
+        self.levels.listening.load(Acquire)
+    }
     pub fn mic(&self) -> f32 {
         f32::from_bits(self.levels.mic.load(Acquire))
     }
@@ -372,9 +355,14 @@ impl Drop for Voice {
         let _ = self.input.send(Input::Quit);
     }
 }
-fn push(out: &SyncSender<Piece>, m: &Levels, data: &[f32], rate: u32) {
+fn push(out: &SyncSender<Piece>, m: &Levels, input_id: u64, data: &[f32], rate: u32) {
+    let epoch = m.epoch.load(Acquire);
+    if input_id != m.input_id.load(Acquire) {
+        return;
+    }
     let piece = Piece {
-        epoch: m.epoch.load(Acquire),
+        epoch,
+        output_level: f32::from_bits(m.output.load(Acquire)),
         overlap: m.echo.load(Acquire),
         samples: data.to_vec(),
         rate,
@@ -384,19 +372,27 @@ fn push(out: &SyncSender<Piece>, m: &Levels, data: &[f32], rate: u32) {
         m.overrun.store(true, Release)
     }
 }
-#[derive(Default)]
 struct Buffer {
-    vad: speech::Segmenter,
+    vad: vad::VoiceDetector,
     epoch: u64,
     overlap: bool,
 }
 impl Buffer {
+    fn new(vad: vad::VoiceDetector) -> Self {
+        Self {
+            vad,
+            epoch: 0,
+            overlap: false,
+        }
+    }
+    fn reset(&mut self) {
+        self.vad.reset();
+        self.overlap = false;
+    }
     fn consume(&mut self, piece: Piece, options: &Ears) -> Option<Utterance> {
         if self.epoch != piece.epoch {
-            *self = Self {
-                epoch: piece.epoch,
-                ..Self::default()
-            }
+            self.reset();
+            self.epoch = piece.epoch;
         }
         let frame = if piece.rate == 16000 {
             piece.samples
@@ -407,6 +403,7 @@ impl Buffer {
             self.overlap = piece.overlap
         }
         self.overlap |= piece.overlap;
+        self.vad.playback(piece.overlap, piece.output_level);
         let samples = self.vad.push(&frame, options.threshold, options.pause)?;
         Some(Utterance {
             samples,
@@ -428,12 +425,6 @@ fn interrupt(s: &str) -> bool {
             | "force stop"
     )
 }
-fn speakable(text: &str) -> String {
-    text.replace("BurnOS", "Burn O S")
-        .replace("--locked", "dash dash locked")
-        .replace("API", "A P I")
-        .replace("GGUF", "G G U F")
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,21 +442,34 @@ mod tests {
         assert!(interrupt("Stop talking."));
     }
     #[test]
-    fn partial_audio_does_not_cross_mute() {
-        let mut b = Buffer::default();
+    #[ignore = "requires BURNOS_SILERO and BURNOS_LEGACY_FIXTURES"]
+    fn partial_audio_does_not_cross_mute() -> crate::Result<()> {
+        let mut b = Buffer::new(vad::VoiceDetector::load(&PathBuf::from(std::env::var(
+            "BURNOS_SILERO",
+        )?))?);
+        let path = PathBuf::from(std::env::var("BURNOS_LEGACY_FIXTURES")?)
+            .join("kokoro-blue-notebook.wav");
+        let audio = speech::read(&path)?;
         let e = Ears::new(&Profile::default(), false);
-        let p = |epoch, loud| Piece {
-            samples: vec![loud; 320],
+        let p = |epoch, samples: &[f32]| Piece {
+            samples: samples.to_vec(),
+            output_level: 0.,
             epoch,
             rate: 16000,
             when: Instant::now(),
             overlap: false,
         };
-        for _ in 0..15 {
-            assert!(b.consume(p(1, 0.2), &e).is_none());
+        for frame in audio.chunks(320) {
+            assert!(b.consume(p(1, frame), &e).is_none());
+            if b.vad.active() {
+                break;
+            }
         }
-        for _ in 0..40 {
-            assert!(b.consume(p(2, 0.), &e).is_none());
+        assert!(b.vad.active());
+        for _ in 0..60 {
+            assert!(b.consume(p(2, &[0.; 320]), &e).is_none());
         }
+        assert!(!b.vad.active());
+        Ok(())
     }
 }

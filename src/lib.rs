@@ -1,9 +1,17 @@
 //! BurnOS desktop. All platform-independent behavior lives in this crate.
+pub mod speaker;
 pub mod speech;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
+pub fn hash_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut input = std::fs::File::open(path)?;
     let mut h = Sha256::new();
@@ -23,9 +31,12 @@ pub mod brain;
 pub mod commands;
 pub mod desktop;
 pub mod harness;
+pub mod kokoro;
 pub mod orb;
+pub mod phonemes;
 pub mod platform;
 pub mod store;
 pub mod tools;
 pub mod ui;
+pub mod vad;
 pub mod voice;

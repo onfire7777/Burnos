@@ -1,7 +1,16 @@
 //! Assemble a new bundle or portable directory. This tool never modifies an install.
 use burnos::{Result, hash_file};
 use std::{env, fs, path::Path};
-const MODELS: [(&str, &str); 2] = [
+const MODELS: [(&str, &str); 5] = [
+    (burnos::vad::MODEL_FILE, burnos::vad::MODEL_SHA256),
+    (
+        "kokoro/model.onnx",
+        "10ff414106a038ce7e9e0126c6461e4dc8a86efaa89dc91d2009d69fe635e339",
+    ),
+    (
+        "kokoro/voices.bin",
+        "a372c67b056ef0b695c375d39b99630d23fb07ad4c8d87aa32a19a62fca523ad",
+    ),
     (
         "parakeet.pack",
         "a0deeb5ece236fda043fd669f8e1114832f7b0707f19041c85066bd5a51af848",
@@ -86,6 +95,7 @@ fn main() -> Result<()> {
     copy_tree(notices, &resources.join("Notices"))?;
     let models = resources.join("models");
     fs::create_dir(&models)?;
+    fs::create_dir(models.join("kokoro"))?;
     for (name, expected) in MODELS {
         let file = models.join(name);
         fs::copy(assets.join(name), &file)?;
@@ -93,6 +103,7 @@ fn main() -> Result<()> {
             return Err(format!("Model checksum mismatch for {name}").into());
         }
     }
+    burnos::speaker::prepare(&models)?;
     fs::write(
         resources.join("version.txt"),
         format!("{} build {build}\n", env!("CARGO_PKG_VERSION")),

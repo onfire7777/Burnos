@@ -62,6 +62,12 @@ fn main() -> Result<()> {
         ["cards", dir] => burnos::ui::preview(Path::new(dir))?,
         ["preview", out] => burnos::orb::preview(Path::new(out))?,
         ["pack", source, out] => speech::prepare(Path::new(source), Path::new(out))?,
+        ["voice", name, out, words @ ..] if !words.is_empty() => burnos::speaker::export(
+            &burnos::app::resources()?,
+            name,
+            &words.join(" "),
+            Path::new(out),
+        )?,
         ["synthesize", name, out, words @ ..] if !words.is_empty() => {
             speech::export(name, &words.join(" "), Path::new(out))?
         }

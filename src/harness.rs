@@ -3,6 +3,8 @@ use crate::{
     Result,
     brain::{self, Event, Request},
     commands,
+    kokoro::VOICES,
+    speaker::{self, NAMES},
     store::{Dialogue, Fact, Job, Profile, Role, Status, Store, Terminal, now},
     tools::{self, Bundle, Cancel, Edit, Program, clip, normal, number},
 };
@@ -121,6 +123,8 @@ pub struct Harness {
     pending: Option<Pending>,
     undo: Option<Edit>,
     pub awaiting_setup: bool,
+    pub preview_voice: Option<usize>,
+    devices: Vec<capta::Device>,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
@@ -147,6 +151,8 @@ impl Harness {
         let (tx, rx) = mpsc::channel();
         Ok(Self {
             awake: store.data.wake.is_none(),
+            input_off: store.data.input_off,
+            muted: store.data.input_off,
             store,
             model: brain::start(model),
             tx,
@@ -155,10 +161,8 @@ impl Harness {
             workspace: root,
             pending: None,
             undo: None,
-            muted: false,
             dictating: false,
             quit: false,
-            input_off: false,
             epoch: 0,
             speech_epoch: 0,
             desktop,
@@ -166,6 +170,8 @@ impl Harness {
             last_dictation: String::new(),
             last_page: 0,
             awaiting_setup: false,
+            preview_voice: None,
+            devices: Vec::new(),
         })
     }
     pub fn profile(&self) -> &Profile {
@@ -207,6 +213,7 @@ impl Harness {
         self.store.save()
     }
     pub fn hard_stop(&mut self) -> Reply {
+        self.preview_voice = None;
         self.pending = None;
         self.epoch += 1;
         self.bump_speech();
@@ -1096,23 +1103,108 @@ impl Harness {
         }
         lines.join("\n")
     }
+    fn save_voice(&mut self, index: usize) -> Result<Option<Reply>> {
+        self.preview_voice = None;
+        self.data().voice = VOICES[index].into();
+        self.store.save()?;
+        Ok(Some(Reply {
+            card: Card::Voice,
+            text: format!(
+                "{} is now your voice. Say “show voices” to change it.",
+                NAMES[index]
+            ),
+            spoken: speaker::CONFIRM.into(),
+        }))
+    }
     fn settings(&mut self, line: &str) -> Result<Option<Reply>> {
         let settings = |s: String| Some(Reply::new(Card::Settings, s));
         match line {
             "open settings" | "open app settings" | "settings" | "show settings"
             | "show preferences" | "preferences" | "change settings" => {
                 let p = self.profile();
+                let name = NAMES[speaker::voice_id(&p.voice).unwrap_or(0)];
+                return Ok(Some(Reply {
+                    card: Card::Settings,
+                    text: format!(
+                        "{name}  ·  Volume {}%  ·  Speed {}%\nPause {} ms  ·  Orb {}\nSay “show voices” or “microphone settings”.",
+                        p.volume, p.speed, p.pause_ms, p.size
+                    ),
+                    spoken: speaker::SETTINGS.into(),
+                }));
+            }
+            "speech settings"
+            | "voice settings"
+            | "show speech settings"
+            | "show voice settings"
+            | "microphone settings"
+            | "show microphone settings" => {
+                let p = self.profile();
                 return Ok(settings(format!(
-                    "Local voice. Volume {} percent. Orb size {}. Say change voice, set wake word, set pause, volume fifty, or make the orb smaller.",
-                    p.volume, p.size
+                    "Sensitivity {} percent. Pause {} milliseconds. Say show microphones, set sensitivity to ninety, or set pause to seven hundred.",
+                    ((0.85 - p.threshold) * 200.).round(),
+                    p.pause_ms
                 )));
             }
-            "change voice" | "change your voice" | "show voices" | "list voices" => {
+            "list microphones" | "show microphones" | "change microphone"
+            | "show input devices" => {
+                self.devices =
+                    capta::devices().map_err(|e| format!("Could not list microphones. {e}"))?;
+                if self.devices.is_empty() {
+                    return Err("Connect a microphone first.".into());
+                }
+                let options = self
+                    .devices
+                    .iter()
+                    .take(20)
+                    .enumerate()
+                    .map(|(i, d)| {
+                        format!(
+                            "{}. {}{}",
+                            i + 1,
+                            clip(&d.name, 48),
+                            if d.is_default { " (default)" } else { "" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 return Ok(Some(Reply::new(
                     Card::Voice,
-                    "Say use voice one, two, or three. One is smooth, two is crisp, three is compact.",
+                    format!("Say “use microphone” and its number.\n{options}"),
                 )));
             }
+            "use default microphone" | "use the default microphone" | "use system microphone" => {
+                self.data().device = None;
+                self.store.save()?;
+                return Ok(settings("Using your system microphone.".into()));
+            }
+            "change voice"
+            | "change your voice"
+            | "show voices"
+            | "list voices"
+            | "what voices are available" => {
+                return Ok(Some(Reply {
+                    card: Card::Voice,
+                    text: "Original · Bella · Nicole · Sarah · Sky · Adam · Michael · Emma · Isabella · George · Lewis\nSay “preview Bella” or “use voice two”.".into(),
+                    spoken: "You can preview a voice by name. Try Bella, Nicole, Sarah, Sky, Adam, Michael, Emma, Isabella, George, or Lewis.".into()
+                }));
+            }
+            "keep this voice" | "keep that voice" | "use that voice" | "save this voice" => {
+                let choice = self
+                    .preview_voice
+                    .ok_or("Say preview and a voice name first.")?;
+                return self.save_voice(choice);
+            }
+            "cancel preview" | "go back to my voice" | "keep my voice" => {
+                self.preview_voice = None;
+                return Ok(Some(Reply::new(Card::Voice, "Your voice hasn't changed.")));
+            }
+            "speak faster" | "talk faster" => {
+                self.data().speed = (self.profile().speed + 10).min(150)
+            }
+            "speak slower" | "slow down" | "talk slower" => {
+                self.data().speed = self.profile().speed.saturating_sub(10).max(70)
+            }
+            "normal speed" | "use normal speed" => self.data().speed = 100,
             "turn the volume up" | "volume up" | "louder" => {
                 self.data().volume = (self.profile().volume + 10).min(100)
             }
@@ -1153,6 +1245,8 @@ impl Harness {
                 self.hard_stop();
                 self.input_off = true;
                 self.muted = true;
+                self.data().input_off = true;
+                self.store.save()?;
                 return Ok(Some(Reply::silent(
                     Card::Privacy,
                     "Microphone off. Click the orb to restart.",
@@ -1184,19 +1278,61 @@ impl Harness {
                     let v = amount(s.trim_end_matches(" percent").trim_end_matches('%'))
                         .ok_or("Say a volume from zero to one hundred")?;
                     self.data().volume = v.min(100) as u8;
+                } else if let Some(s) = suffix(
+                    line,
+                    &[
+                        "use microphone ",
+                        "switch to microphone ",
+                        "select microphone ",
+                    ],
+                ) {
+                    let (id, name) = number(s.trim_start_matches("number "))
+                        .filter(|n| (1..=20).contains(n))
+                        .and_then(|n| self.devices.get(n as usize - 1))
+                        .map(|device| (device.id.clone(), clip(&device.name, 64)))
+                        .ok_or("Say show microphones, then choose a number from the list.")?;
+                    self.data().device = Some(id);
+                    self.store.save()?;
+                    return Ok(settings(format!("Switching to {name}.")));
                 } else if let Some(s) = suffix(line, &["set orb size to ", "orb size "]) {
                     self.data().size = amount(s)
                         .ok_or("Use a size from 140 to 320")?
                         .clamp(140, 320) as u32;
-                } else if let Some(s) = suffix(line, &["use voice ", "switch to voice ", "voice "])
+                } else if let Some(s) = suffix(
+                    line,
+                    &[
+                        "use voice ",
+                        "switch to voice ",
+                        "voice ",
+                        "set voice to ",
+                        "set your voice to ",
+                        "change voice to ",
+                    ],
+                ) {
+                    let index = speaker::choice(s)
+                        .ok_or("Say the voice name or a number from one to eleven.")?;
+                    return self.save_voice(index);
+                } else if let Some(s) = suffix(
+                    line,
+                    &["preview voice ", "try voice ", "preview ", "sample voice "],
+                ) && let Some(index) = speaker::choice(s)
                 {
-                    self.data().voice = match number(s) {
-                        Some(1) => "slt",
-                        Some(2) => "kal16",
-                        Some(3) => "kal",
-                        _ => return Err("Choose voice one, two, or three.".into()),
-                    }
-                    .into();
+                    self.preview_voice = Some(index);
+                    return Ok(Some(Reply {
+                        card: Card::Voice,
+                        text: format!(
+                            "Previewing {}. Say “keep this voice” or “cancel preview”.",
+                            NAMES[index]
+                        ),
+                        spoken: speaker::PREVIEW.into(),
+                    }));
+                } else if let Some(s) = suffix(
+                    line,
+                    &["set voice speed to ", "set speed to ", "speech speed "],
+                ) {
+                    let n = amount(s.trim_end_matches(" percent").trim_end_matches('%'))
+                        .ok_or("Say a speed from seventy to one hundred fifty percent.")?;
+                    self.data().speed = n.clamp(70, 150) as u16;
                 } else if let Some(s) = suffix(
                     line,
                     &["set wake word to ", "set the wake word to ", "wake word "],
@@ -1214,13 +1350,12 @@ impl Harness {
                 {
                     self.data().pause_ms = amount(s.trim_end_matches(" milliseconds"))
                         .ok_or("Say the pause in milliseconds")?
-                        .clamp(140, 3000) as u32;
+                        .clamp(300, 3000) as u32;
                 } else if let Some(s) = suffix(line, &["set sensitivity to ", "sensitivity "]) {
-                    self.data().threshold = 0.051
-                        - 0.0005
-                            * (amount(s)
-                                .ok_or("Say sensitivity from 1 to 100")?
-                                .clamp(1, 100) as f32);
+                    let value = amount(s.trim_end_matches(" percent").trim_end_matches('%'))
+                        .ok_or("Say sensitivity from zero to one hundred")?
+                        .min(100);
+                    self.data().threshold = (0.85 - 0.005 * value as f32).clamp(0.35, 0.85);
                 } else {
                     return Ok(None);
                 }
@@ -1234,13 +1369,26 @@ impl Harness {
                 format!("Volume {} percent.", p.volume),
             )));
         }
-        Ok(settings(if line.contains("orb") {
-            format!("Orb size {}.", p.size)
-        } else if line.contains("pause") {
-            format!("Pause {} milliseconds.", p.pause_ms)
-        } else {
-            "Settings saved.".into()
-        }))
+        Ok(settings(
+            if line.contains("speed")
+                || line.contains("faster")
+                || line.contains("slower")
+                || line == "slow down"
+            {
+                format!("Speech speed {} percent.", p.speed)
+            } else if line.contains("orb") {
+                format!("Orb size {}.", p.size)
+            } else if line.contains("sensitivity") {
+                format!(
+                    "Sensitivity {} percent.",
+                    ((0.85 - p.threshold) * 200.).round()
+                )
+            } else if line.contains("pause") {
+                format!("Pause {} milliseconds.", p.pause_ms)
+            } else {
+                "Settings saved.".into()
+            },
+        ))
     }
     fn records(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
         let card = |c, s: String| Some(Reply::new(c, s));
@@ -1459,9 +1607,7 @@ impl Harness {
                 return Err(e);
             }
             self.last_dictation = clip(
-                &format!("{} {}", self.last_dictation, raw.trim())
-                    .trim()
-                    .to_string(),
+                format!("{} {}", self.last_dictation, raw.trim()).trim(),
                 tools::OUTPUT,
             );
             return Ok(Reply::silent(Card::Voice, "Typing"));
@@ -1531,10 +1677,7 @@ impl Harness {
                     | "test my voice"
                     | "can you hear me"
             ) {
-                return Ok(Reply::new(
-                    Card::Welcome,
-                    "I hear you. You’re ready to go. Say open settings or start a task.",
-                ));
+                return Ok(Reply::new(Card::Welcome, speaker::READY));
             }
         }
         if matches!(
@@ -1542,10 +1685,7 @@ impl Harness {
             "restart setup" | "show setup" | "set up burnos" | "start setup" | "start onboarding"
         ) {
             self.awaiting_setup = true;
-            return Ok(Reply::new(
-                Card::Welcome,
-                "Voice is running locally. Say I’m ready, or ask me anything.",
-            ));
+            return Ok(Reply::new(Card::Welcome, speaker::SETUP));
         }
         if matches!(
             line,
@@ -1726,6 +1866,25 @@ fn page_end(reply: &Reply) -> usize {
     reply.text.floor_char_boundary(len.min(reply.text.len()))
 }
 fn amount(s: &str) -> Option<u64> {
+    let words = s.replace('-', " ");
+    let s = words.as_str();
+    if let Some((count, tail)) = s.split_once(" hundred") {
+        let count = number(count).filter(|n| (1..=9).contains(n))?;
+        if !tail.is_empty() && !tail.starts_with(' ') {
+            return None;
+        }
+        let rest = tail.trim().trim_start_matches("and ");
+        let low = if rest.is_empty() {
+            0
+        } else {
+            amount(rest).filter(|&n| n < 100)?
+        };
+        return Some(count * 100 + low);
+    }
+    if let Some((tens, ones)) = s.split_once(' ') {
+        let tens = amount(tens).filter(|&n| (20..=90).contains(&n) && n % 10 == 0)?;
+        return Some(tens + number(ones).filter(|&n| n < 10)?);
+    }
     number(s).or(match s {
         "thirty" => Some(30),
         "forty" => Some(40),

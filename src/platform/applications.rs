@@ -21,7 +21,7 @@ pub(crate) enum Request {
     Find(String),
 }
 pub(crate) enum Outcome {
-    Opened(String),
+    Opened(String, Option<i32>),
     Choices(Vec<App>),
 }
 pub(crate) type Launch = fn(Request, &AtomicBool) -> Result<Outcome>;
@@ -85,7 +85,7 @@ pub(crate) fn resolve<T>(
     request: Request,
     mut list: Vec<(App, T)>,
     cancel: &AtomicBool,
-    launch: impl FnOnce(T) -> Result<()>,
+    launch: impl FnOnce(T) -> Result<Option<i32>>,
 ) -> Result<Outcome> {
     list.retain(|(app, _)| safe(&app.label));
     list.sort_by_cached_key(|(app, _)| (name(&app.label), app.key.clone()));
@@ -126,8 +126,8 @@ pub(crate) fn resolve<T>(
     }
     if let Some(i) = exact {
         let (app, target) = list.swap_remove(i);
-        launch(target)?;
-        return Ok(Outcome::Opened(app.label));
+        let pid = launch(target)?;
+        return Ok(Outcome::Opened(app.label, pid));
     }
     let choices = list
         .into_iter()

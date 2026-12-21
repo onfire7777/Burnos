@@ -67,6 +67,7 @@ pub struct Proposal {
     pub target: Target,
     pub command: Command,
     selected: Option<controls::Selection>,
+    pub(crate) observed_labels: Option<Vec<String>>,
     generation: u64,
 }
 impl Proposal {
@@ -147,6 +148,10 @@ pub trait Backend {
     }
     fn focus(&mut self) -> Result<Target>;
     fn labels(&mut self, t: &Target) -> Result<Vec<String>>;
+    /// After invalidating prior proposals, sample an entirely new control tree.
+    fn refresh(&mut self, target: &Target) -> Result<Vec<String>> {
+        self.labels(target)
+    }
     fn dispatch(&mut self, proposal: &Proposal) -> Result<String>;
 }
 pub struct Desktop {
@@ -234,6 +239,7 @@ impl Desktop {
             target: t,
             generation: self.generation,
             selected: None,
+            observed_labels: None,
             command: Command::Type(format!("{} ", text.trim())),
         })?;
         Ok(())

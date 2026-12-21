@@ -12,9 +12,18 @@ Focus a window in another app. Say **“Show controls.”** BurnOS reads up to f
 | “More controls” · “Read more” · “Previous page” · “Repeat that” | Navigate without scanning another window. |
 | “Click control five” | Choose a number shown on the current page. A new confirmation follows. |
 | “Type Orbit café” | Review the literal text and field’s window. “Read more” reaches the end of a long review. |
+| “Open Discord and show controls” | Wait for the launched app to come forward, then read its first page of controls. |
+| “Click Save and tell me what changed” | Review one click and compare the window, focus and control names before and after. |
+| “Click control two then check for Done” | Check for a matching control in the same app. The result stays available as a numbered choice. |
 | “Read the screen” | Hear the app’s accessible control names. This is a limited description of the front window. |
 
 On macOS, allow BurnOS under System Settings → Privacy & Security → Accessibility if you want desktop actions. Windows uses UI Automation in the current interactive session. Apps may omit controls, run at a different privilege level or expose an incomplete tree. The orb cannot distinguish every element on a canvas or in an inaccessible web page.
+
+## Check a result
+
+Add “and show controls”, “then look for Save” or “and tell me what changed” to a click or navigation command. BurnOS can wait up to 4.5 seconds for a launch or 1.8 seconds after input, with at most five reads of the intended window’s controls. It sends input once. A new voice turn, mute or stop cancels the pending read. If the app delegates to a different process, Windows supplies no process handle or the user switches windows, BurnOS can report that the window was unverified. Bring the intended app forward and ask again. Protected fields block reading.
+
+A change report describes what the accessibility API exposed. A “Save” button disappearing by itself cannot prove a file reached disk. Only named or numbered clicks retain a before-list for comparing controls. Other inputs compare the window title and focus. The comparison stays in RAM and doesn't enter conversation history or Mnemosyne.
 
 ## Open an app
 

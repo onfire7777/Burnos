@@ -56,7 +56,7 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
         // SAFETY: Validated HTTPS is the sole file target. Both terminated
         // strings remain live for the call. No program or arguments supplied.
         unsafe { ShellExecuteExW(&mut call) }.map_err(|_| "Check your default browser.")?;
-        return Ok(Outcome::Opened(site.label().into()));
+        return Ok(Outcome::Opened(site.label().into(), None));
     }
     let unavailable = "Windows couldn't read the installed app list.";
     let mut apps = Vec::new();
@@ -97,7 +97,10 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
             }
             let mut call = SHELLEXECUTEINFOW {
                 cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+                fMask: SEE_MASK_IDLIST
+                    | SEE_MASK_NOCLOSEPROCESS
+                    | SEE_MASK_NOASYNC
+                    | SEE_MASK_FLAG_NO_UI,
                 lpIDList: pidl.cast(),
                 nShow: 1,
                 ..Default::default()
@@ -108,10 +111,17 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
                 false
             };
             CoTaskMemFree(Some(pidl.cast()));
+            let pid = if !call.hProcess.is_invalid() {
+                let id = windows_sys::Win32::System::Threading::GetProcessId(call.hProcess.0);
+                windows_sys::Win32::Foundation::CloseHandle(call.hProcess.0);
+                i32::try_from(id).ok().filter(|n| *n > 0)
+            } else {
+                None
+            };
             if !result {
                 return Err("Windows couldn't open that app.".into());
             }
+            Ok(pid)
         }
-        Ok(())
     })
 }

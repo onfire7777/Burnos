@@ -1,7 +1,9 @@
 //! Controls come from a single request to the local desktop backend. The
 //! display and approval verbs are fixed. A label is always treated as data.
 use super::*;
+mod observe;
 use crate::desktop::{Command, Controls, Resolution};
+pub(super) use observe::{Inspect, Observation, split};
 
 pub(super) fn display(page: Controls) -> Reply {
     let mut reply = Reply::new(Card::Desktop, page.spoken());
@@ -11,8 +13,8 @@ pub(super) fn display(page: Controls) -> Reply {
 
 impl Harness {
     pub(super) fn control_command(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
-        let plain = commands::polite(line);
-        if let Some(r) = self.grid_command(plain)? {
+        let (plain, inspect) = split(commands::polite(line));
+        if let Some(r) = self.grid_command(plain, inspect.clone())? {
             return Ok(Some(r));
         }
         if matches!(
@@ -102,12 +104,7 @@ impl Harness {
             self.desktop.choose(request.trim_start_matches("number "))?
         } else {
             // A 'type' request must keep the user's literal suffix.
-            let cmd = Command::parse(line, raw).or_else(|| {
-                plain
-                    .starts_with("click ")
-                    .then(|| Command::parse(plain, raw))
-                    .flatten()
-            });
+            let cmd = Command::parse(plain, raw);
             let Some(cmd) = cmd else { return Ok(None) };
             self.stop_chat()?;
             match self.desktop.resolve(cmd)? {
@@ -122,13 +119,9 @@ impl Harness {
             )));
         }
         if proposal.needs_review() {
-            let msg = proposal.summary();
-            return Ok(Some(self.review(Action::Desktop(proposal), msg)));
+            return Ok(Some(self.review_desktop(proposal, inspect)));
         }
-        Ok(Some(Reply::new(
-            Card::Desktop,
-            self.desktop.perform(&proposal)?,
-        )))
+        self.dispatch_desktop(proposal, inspect).map(Some)
     }
 }
 
@@ -150,7 +143,7 @@ fn grid_number(s: &str) -> Result<usize> {
     Ok(n)
 }
 impl Harness {
-    fn grid_command(&mut self, s: &str) -> Result<Option<Reply>> {
+    fn grid_command(&mut self, s: &str, inspect: Option<Inspect>) -> Result<Option<Reply>> {
         use crate::desktop::Button;
         let display = |grid: crate::desktop::Grid| {
             let mut r = Reply::new(
@@ -243,7 +236,7 @@ impl Harness {
                         format!("Preview only. {msg}"),
                     )));
                 }
-                return Ok(Some(self.review(Action::Desktop(proposal), msg)));
+                return Ok(Some(self.review_desktop(proposal, inspect)));
             }
         }
         Ok(None)

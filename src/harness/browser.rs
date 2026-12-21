@@ -186,7 +186,7 @@ mod tests {
 
     fn open(request: AppRequest, _: &AtomicBool) -> Result<Outcome> {
         match request {
-            AppRequest::Visit(site) => Ok(Outcome::Opened(site.url().into())),
+            AppRequest::Visit(site) => Ok(Outcome::Opened(site.url().into(), None)),
             _ => Err("Expected a website".into()),
         }
     }

@@ -355,6 +355,10 @@ impl Session {
             && self.same(&old.node, &new.node)?)
     }
 
+    pub fn refresh(&mut self, ticket: &Ticket, target: &Target) -> Result<Vec<String>> {
+        self.controls = None;
+        self.labels(ticket, target)
+    }
     pub fn labels(&mut self, ticket: &Ticket, target: &Target) -> Result<Vec<String>> {
         self.verify(target, ticket)?;
         let controls = self.tree(self.bound(target)?, ticket)?;

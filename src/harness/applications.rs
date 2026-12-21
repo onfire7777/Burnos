@@ -16,6 +16,7 @@ struct PendingApp {
     stop: Cancel,
     sent: Instant,
     results: Receiver<Result<Outcome>>,
+    inspect: Option<controls::Inspect>,
 }
 impl Drop for PendingApp {
     fn drop(&mut self) {
@@ -122,6 +123,7 @@ fn open_request(line: &str) -> Option<&str> {
 impl Harness {
     pub(super) fn application_command(&mut self, line: &str) -> Result<Option<Reply>> {
         let plain = commands::polite(line);
+        let (plain, inspect) = controls::split(plain);
         let request = if matches!(
             plain,
             "show apps"
@@ -180,7 +182,13 @@ impl Harness {
         } else {
             return Ok(None);
         };
-        self.launch(request).map(Some)
+        let inspect =
+            inspect.filter(|_| matches!(&request, AppRequest::Open(_) | AppRequest::Select(_)));
+        let r = self.launch(request)?;
+        if let Some(pending) = self.applications.pending.as_mut() {
+            pending.inspect = inspect;
+        }
+        Ok(Some(r))
     }
 
     pub(super) fn launch(&mut self, request: AppRequest) -> Result<Reply> {
@@ -209,6 +217,7 @@ impl Harness {
         self.applications.pending = Some(PendingApp {
             stop,
             sent: Instant::now(),
+            inspect: None,
             results,
         });
         Ok(Reply::silent(Card::Desktop, message))
@@ -229,9 +238,21 @@ impl Harness {
             }
             _ => Err("No confirmation from the desktop. Check the app window.".into()),
         };
+        let inspect = pending.inspect.clone();
         self.applications.clear();
         match result? {
-            Outcome::Opened(label) => {
+            Outcome::Opened(label, pid) => {
+                if let Some(check) = inspect {
+                    if let Some(pid) = pid {
+                        return Ok(Some(self.inspect_later(pid, check, true)));
+                    }
+                    return Ok(Some(Reply::new(
+                        Card::Desktop,
+                        format!(
+                            "Opening {label}. I couldn't verify the new window. Say show controls once it's in front."
+                        ),
+                    )));
+                }
                 Ok(Some(Reply::new(Card::Desktop, format!("Opening {label}."))))
             }
             Outcome::Choices(items) => {
@@ -275,7 +296,7 @@ mod tests {
         .collect();
         resolve(request, list, stop, |target| {
             assert!(matches!(target, "Discord" | "Visual Studio Code"));
-            Ok(())
+            Ok(Some(42))
         })
     }
     fn hear(h: &mut Harness, line: &str) -> Reply {

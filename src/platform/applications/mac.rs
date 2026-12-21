@@ -83,7 +83,7 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
             if !accepted.as_bool() {
                 return Err("Check your default browser.".into());
             }
-            Ok(Outcome::Opened(site.label().into()))
+            Ok(Outcome::Opened(site.label().into(), None))
         });
     }
     let all = catalog(stop)
@@ -101,7 +101,15 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
                 true,
             );
             let completed = RcBlock::new(move |app: *mut AnyObject, error: *mut AnyObject| {
-                let _ = tx.try_send(!app.is_null() && error.is_null());
+                let pid = if !app.is_null() && error.is_null() {
+                    // SAFETY: NSWorkspace supplies an NSRunningApplication for
+                    // the duration of the completion. Only its PID escapes.
+                    let pid: i32 = unsafe { msg_send![app, processIdentifier] };
+                    (pid > 0).then_some(pid)
+                } else {
+                    None
+                };
+                let _ = tx.try_send(pid);
             });
             // SAFETY: AppKit retains the URL and copies the completion block.
             // Both factory methods return native Objective-C objects. No
@@ -119,8 +127,8 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
             }
         });
         match rx.recv_timeout(Duration::from_secs(12)) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err("macOS couldn't open that app.".into()),
+            Ok(Some(pid)) => Ok(Some(pid)),
+            Ok(None) => Err("macOS couldn't open that app.".into()),
             Err(_) => Err("macOS hasn't confirmed opening the app. Check its window.".into()),
         }
     })

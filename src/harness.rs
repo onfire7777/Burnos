@@ -152,7 +152,7 @@ enum Action {
     },
     UseCloud(providers::Choice),
     MemoryBrief(crate::memory::Hit, String),
-    Desktop(crate::desktop::Proposal),
+    Desktop(crate::desktop::Proposal, Option<controls::Inspect>),
 }
 // A single launch can use exactly one of these sources. Hosted
 // requests cannot be combined with local skills or private evidence.
@@ -191,6 +191,7 @@ pub struct Harness {
     pub workspace: PathBuf,
     projects: projects::Picker,
     applications: applications::Menu,
+    observation: Option<controls::Observation>,
     reader: reader::Reader,
     readback: Option<reading::Pages>,
     replaying: bool,
@@ -253,6 +254,7 @@ impl Harness {
             workspace: root,
             projects,
             applications: Default::default(),
+            observation: None,
             reader: Default::default(),
             pending: None,
             last_challenge: String::new(),
@@ -294,6 +296,7 @@ impl Harness {
             || !self.running.is_empty()
             || self.memory.busy()
             || self.applications.busy()
+            || self.observation.is_some()
             || self.reader.busy()
             || self.projects.busy()
             || self.picker.busy()
@@ -328,6 +331,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.applications.clear();
+        self.observation = None;
         self.close_reader();
         self.projects.close();
         self.session.clear();
@@ -348,6 +352,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.applications.clear();
+        self.observation = None;
         self.close_reader();
         self.projects.close();
         self.session.clear();
@@ -390,6 +395,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.applications.clear();
+        self.observation = None;
         self.close_reader();
         self.projects.close();
         self.bump_speech();
@@ -984,6 +990,9 @@ impl Harness {
             Ok(reply) => return reply,
             Err(e) => return Some(Reply::error(e)),
         }
+        if let Some(reply) = self.poll_observation() {
+            return Some(reply);
+        }
         match self.poll_projects() {
             Ok(None) => {}
             Ok(reply) => return reply,
@@ -1003,6 +1012,7 @@ impl Harness {
             || self.in_conversation()
             || self.memory.busy()
             || self.applications.busy()
+            || self.observation.is_some()
             || self.reader.busy()
             || self.projects.busy()
             || self.providers.connecting()
@@ -1062,7 +1072,7 @@ impl Harness {
                     .ok_or("Unsupported desktop action")?;
                 let proposal = self.desktop.propose(cmd)?;
                 let description = proposal.summary();
-                Ok((Action::Desktop(proposal), description))
+                Ok((Action::Desktop(proposal, None), description))
             }
             Tool::Delegate { goal } if !child && !goal.trim().is_empty() && goal.len() <= 512 => {
                 let msg = format!("Start a subagent to {goal}?");
@@ -1237,9 +1247,7 @@ impl Harness {
                 self.store.save()?;
                 self.new_job(&goal, Role::Agent, None, b.content)
             }
-            Action::Desktop(proposal) => {
-                Ok(Reply::new(Card::Desktop, self.desktop.perform(&proposal)?))
-            }
+            Action::Desktop(proposal, inspect) => self.dispatch_desktop(proposal, inspect),
         }
     }
     fn cwd(&self) -> PathBuf {
@@ -1913,6 +1921,7 @@ impl Harness {
         }
         if !line.is_empty() {
             self.applications.cancel();
+            self.observation = None;
             if self.interrupt_reader()
                 && let Err(e) = self.store.save()
             {

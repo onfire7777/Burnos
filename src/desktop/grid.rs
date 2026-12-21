@@ -151,6 +151,7 @@ impl Desktop {
             target,
             command: Command::Point(point),
             selected: None,
+            observed_labels: None,
             generation: self.generation,
         })
     }

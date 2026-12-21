@@ -1,0 +1,373 @@
+//! Delayed native readback. There is no action retry and no path from
+//! window contents into the command interpreter, a model, or the journal.
+use super::*;
+use crate::desktop::{Proposal, Target};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::harness) enum Inspect {
+    List,
+    Find(String),
+    Changed,
+}
+impl Inspect {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "show the controls"
+            | "show controls"
+            | "show buttons"
+            | "list controls"
+            | "show me the controls"
+            | "show me what i can click"
+            | "show me the buttons" => Some(Self::List),
+            "tell me what changed"
+            | "show me what changed"
+            | "check what changed"
+            | "see what changed" => Some(Self::Changed),
+            _ => suffix(
+                s,
+                &[
+                    "look for ",
+                    "check for ",
+                    "find the button ",
+                    "find button ",
+                    "show controls for ",
+                    "show buttons for ",
+                ],
+            )
+            .filter(|q| {
+                !q.is_empty() && q.len() <= 96 && !q.contains(" then ") && !q.contains(" and then ")
+            })
+            .map(|query| Self::Find(query.to_owned())),
+        }
+    }
+    fn query(&self) -> &str {
+        if let Self::Find(q) = self { q } else { "" }
+    }
+    fn hint(&self) -> String {
+        match self {
+            Self::List => " Then show controls.".to_string(),
+            Self::Find(q) => format!(" Then check for “{q}”."),
+            Self::Changed => " Then check what changed.".to_string(),
+        }
+    }
+}
+
+pub(in crate::harness) fn split(s: &str) -> (&str, Option<Inspect>) {
+    // Never interpret instructions inside text to type, search, or send.
+    if ![
+        "open ",
+        "open up ",
+        "launch ",
+        "start ",
+        "switch to ",
+        "bring up ",
+        "click ",
+        "right click ",
+        "double click ",
+        "press ",
+        "scroll ",
+        "select control ",
+        "choose control ",
+        "next tab ",
+        "previous tab ",
+        "zoom ",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+    {
+        return (s, None);
+    }
+    for join in [" and then ", " then ", " and "] {
+        if let Some((cmd, result)) = s.rsplit_once(join)
+            && let Some(check) = Inspect::parse(result)
+            && !cmd.is_empty()
+        {
+            return (cmd, Some(check));
+        }
+    }
+    (s, None)
+}
+
+struct Before {
+    target: Target,
+    labels: Option<Vec<String>>,
+}
+pub(in crate::harness) struct Observation {
+    pid: i32,
+    check: Inspect,
+    before: Option<Before>,
+    sample_at: Instant,
+    expires: Instant,
+    reads: usize,
+}
+
+impl Harness {
+    pub(super) fn review_desktop(&mut self, proposal: Proposal, inspect: Option<Inspect>) -> Reply {
+        let mut summary = proposal.summary();
+        if let Some(check) = &inspect {
+            summary += &check.hint();
+        }
+        self.review(Action::Desktop(proposal, inspect), summary)
+    }
+    pub(in crate::harness) fn dispatch_desktop(
+        &mut self,
+        proposal: Proposal,
+        inspect: Option<Inspect>,
+    ) -> Result<Reply> {
+        let status = self.desktop.perform(&proposal)?;
+        let Some(check) = inspect else {
+            return Ok(Reply::new(Card::Desktop, status));
+        };
+        let reply = self.inspect_later(proposal.target.pid, check, false);
+        if let Some(o) = &mut self.observation {
+            o.before = Some(Before {
+                target: proposal.target,
+                labels: proposal.observed_labels,
+            });
+        }
+        Ok(reply)
+    }
+    pub(in crate::harness) fn inspect_later(
+        &mut self,
+        pid: i32,
+        check: Inspect,
+        launch: bool,
+    ) -> Reply {
+        let now = Instant::now();
+        self.observation = Some(Observation {
+            pid,
+            check,
+            before: None,
+            sample_at: now + Duration::from_millis(140),
+            expires: now + Duration::from_millis(if launch { 4500 } else { 1800 }),
+            reads: 0,
+        });
+        Reply::silent(
+            Card::Desktop,
+            if launch {
+                "Waiting for the app window…"
+            } else {
+                "Checking the window…"
+            },
+        )
+    }
+    pub(in crate::harness) fn poll_observation(&mut self) -> Option<Reply> {
+        let now = Instant::now();
+        if self.observation.as_ref()?.sample_at > now {
+            return None;
+        }
+        let mut o = self.observation.take()?;
+        if self.muted || !self.awake {
+            return None;
+        }
+        let (current, labels, controls) = match self.desktop.observe(o.pid, o.check.query()) {
+            Ok(Some(s)) => s,
+            Ok(None) if now < o.expires => {
+                o.sample_at = now + Duration::from_millis(120);
+                self.observation = Some(o);
+                return None;
+            }
+            Ok(None) => {
+                return Some(Reply::new(
+                    Card::Desktop,
+                    "I couldn't verify that window in front. Bring it forward and say show controls.",
+                ));
+            }
+            Err(e) => return Some(Reply::error(e)),
+        };
+        o.reads += 1;
+        if o.check == Inspect::Changed
+            && let Some(before) = o.before.as_ref()
+        {
+            if let Some(report) = changes(before, &current, &labels) {
+                return Some(Reply::new(Card::Desktop, report));
+            }
+        } else if let Some(page) = controls {
+            return Some(display(page));
+        }
+        if o.reads < 5 && now < o.expires {
+            o.sample_at = Instant::now() + Duration::from_millis(320);
+            self.observation = Some(o);
+            return None;
+        }
+        let msg = match o.check {
+            Inspect::Find(q) => {
+                format!("I couldn't verify a control matching “{q}”. Say show controls.")
+            }
+            Inspect::Changed if o.before.is_some() => {
+                "I couldn't confirm a change in the window or controls.".to_string()
+            }
+            _ => "That window has no controls I can read. Try show grid.".to_string(),
+        };
+        Some(Reply::new(Card::Desktop, msg))
+    }
+}
+
+fn changes(before: &Before, current: &Target, labels: &[String]) -> Option<String> {
+    let mut lines = vec![];
+    if current.window != before.target.window {
+        lines.push(format!("The window is now {}.", clip(&current.window, 64)));
+    } else if current.focus != before.target.focus && !current.focus.trim().is_empty() {
+        lines.push(format!("Focus moved to {}.", clip(&current.focus, 64)));
+    }
+    if let Some(old) = &before.labels {
+        let difference = |now: &[String], prev: &[String]| {
+            now.iter()
+                .filter(|s| {
+                    !prev.contains(s) && !s.chars().any(char::is_control) && !s.trim().is_empty()
+                })
+                .take(3)
+                .map(|s| clip(s, 48))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let new = difference(labels, old);
+        let gone = difference(old, labels);
+        if !new.is_empty() {
+            lines.push(format!("New controls include {new}."));
+        }
+        if !gone.is_empty() {
+            lines.push(format!("I no longer see {gone}."));
+        }
+    }
+    (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Backend, Desktop};
+    use crate::platform::applications::Outcome;
+    use std::{cell::Cell, rc::Rc};
+    #[derive(Default)]
+    struct TestWindow {
+        pid: Cell<i32>,
+        secure: Cell<bool>,
+        reads: Cell<usize>,
+        changed: Cell<bool>,
+        switch_during_read: Cell<bool>,
+        clicks: Cell<usize>,
+    }
+    impl Backend for Rc<TestWindow> {
+        fn focus(&mut self) -> Result<Target> {
+            Ok(Target {
+                pid: self.pid.get(),
+                window: "Example".to_owned(),
+                focus: "Toolbar".into(),
+                editable: true,
+                secure: self.secure.get(),
+            })
+        }
+        fn labels(&mut self, _: &Target) -> Result<Vec<String>> {
+            self.reads.set(self.reads.get() + 1);
+            if self.switch_during_read.get() {
+                self.pid.set(100);
+            }
+            Ok(if self.changed.get() {
+                vec!["Done".into(), "Cancel".into()]
+            } else {
+                vec!["Save".into(), "Cancel".into()]
+            })
+        }
+        fn dispatch(&mut self, _: &Proposal) -> Result<String> {
+            self.clicks.set(self.clicks.get() + 1);
+            Ok("Sent".into())
+        }
+    }
+    fn harness() -> Result<(Harness, Rc<TestWindow>)> {
+        let dir = crate::store::fixture();
+        let win = Rc::new(TestWindow::default());
+        win.pid.set(42);
+        Ok((
+            Harness::open(
+                &dir,
+                dir.join("absent"),
+                None,
+                Desktop::new(win.clone(), false)
+                    .with_launcher(|_, _| Ok(Outcome::Opened("Discord".into(), Some(42)))),
+            )?,
+            win,
+        ))
+    }
+    fn tick(h: &mut Harness) -> Option<Reply> {
+        h.observation.as_mut()?.sample_at = Instant::now();
+        h.poll()
+    }
+    fn approve(h: &mut Harness) {
+        let words = h.pending.as_ref().unwrap().words.clone();
+        let r = h.hear(&words);
+        assert_eq!(r.card, Card::Desktop, "{r:?}");
+    }
+    #[test]
+    fn launch_never_reads_the_wrong_window_and_click_does_not_repeat() -> Result<()> {
+        let (mut h, w) = harness()?;
+        w.pid.set(100);
+        let reply = h.hear("Please open Discord and show controls.");
+        assert_eq!(reply.card, Card::Desktop, "{reply:?}");
+        let timeout = Instant::now() + Duration::from_secs(2);
+        while h.applications.busy() {
+            h.poll();
+            assert!(Instant::now() < timeout);
+        }
+        assert!(h.observation.is_some());
+        assert!(tick(&mut h).is_none());
+        assert_eq!(w.reads.get(), 0);
+        w.pid.set(42);
+        assert!(matches!(tick(&mut h).unwrap().view, View::Controls(_)));
+        let review = h.hear("Click control one and tell me what changed.");
+        assert!(
+            review.text.contains("Save") && review.text.contains("changed"),
+            "{review:?}"
+        );
+        assert_eq!(w.clicks.get(), 0);
+        approve(&mut h);
+        assert!(tick(&mut h).is_none());
+        w.changed.set(true);
+        let diff = tick(&mut h).unwrap();
+        assert!(diff.spoken.contains("Done") && diff.spoken.contains("Save"));
+        assert_eq!(w.clicks.get(), 1);
+        assert!(h.observation.is_none() && h.profile().history.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn check_specific_control_and_protect_literals() -> Result<()> {
+        let (mut h, w) = harness()?;
+        let review = h.hear("Click Save then check for Done");
+        assert!(review.text.contains("done"));
+        approve(&mut h);
+        w.changed.set(true);
+        let page = tick(&mut h).unwrap();
+        assert!(matches!(
+            page.view,
+            View::Controls(Controls { total: 1, .. })
+        ));
+        let r = h.hear("Type Hello and show controls");
+        assert!(r.text.contains("Hello and show controls"));
+        approve(&mut h);
+        assert!(!h.busy());
+        Ok(())
+    }
+    #[test]
+    fn protected_interrupted_and_stale_checks_release_no_labels() -> Result<()> {
+        let (mut h, w) = harness()?;
+        h.hear("Scroll down and show controls");
+        w.secure.set(true);
+        assert_eq!(tick(&mut h).unwrap().card, Card::Error);
+        assert_eq!(w.reads.get(), 0);
+        w.secure.set(false);
+        h.hear("Scroll down and show controls");
+        w.switch_during_read.set(true);
+        assert!(tick(&mut h).is_none());
+        assert!(h.desktop.choose("one").is_err());
+        h.observation.as_mut().unwrap().expires = Instant::now();
+        let error = tick(&mut h).unwrap();
+        assert!(!error.text.contains("Save") && h.observation.is_none());
+        h.hear("Scroll up and show controls");
+        h.hear("show settings");
+        assert!(h.observation.is_none());
+        h.hear("Scroll up and show controls");
+        h.toggle();
+        assert!(h.observation.is_none());
+        Ok(())
+    }
+}

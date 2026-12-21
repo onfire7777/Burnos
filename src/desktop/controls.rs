@@ -4,6 +4,8 @@ use super::*;
 use crate::tools::{normal, number};
 use std::time::{Duration, Instant};
 
+type Snapshot = (Target, Vec<String>, Option<Controls>);
+
 const ROWS: usize = 4;
 const FRESH: Duration = Duration::from_secs(45);
 const STALE: &str = "Those controls changed or expired. Say show controls again.";
@@ -173,6 +175,23 @@ impl Desktop {
         Ok(page)
     }
 
+    /// Read only from the process that actually received the action. A focus
+    /// switch mid-read discards the entire result, including click targets.
+    pub(crate) fn observe(&mut self, pid: i32, query: &str) -> Result<Option<Snapshot>> {
+        self.invalidate_list();
+        let target = self.available()?;
+        if pid <= 0 || target.pid != pid {
+            return Ok(None);
+        }
+        let labels = self.backend.refresh(&target)?;
+        if self.available()? != target {
+            return Ok(None);
+        }
+        let listing = Listing::new(target.clone(), labels.clone(), query, false).ok();
+        let page = listing.as_ref().map(Listing::page);
+        self.listing = listing;
+        Ok(Some((target, labels, page)))
+    }
     fn checked_list(&mut self) -> Result<&mut Listing> {
         let Some(snapshot) = &self.listing else {
             return Err(STALE.into());
@@ -240,18 +259,21 @@ impl Desktop {
         let listing = self.checked_list()?;
         let selected = listing.select(spoken)?;
         let target = listing.target.clone();
+        let observed_labels = Some(std::mem::take(&mut listing.labels));
         let command = Command::Click(normal(&selected.label));
         self.listing = None;
         Ok(Proposal {
             command,
             target,
             selected: Some(selected),
+            observed_labels,
             generation: self.generation,
         })
     }
     pub fn resolve(&mut self, command: Command) -> Result<Resolution> {
         self.invalidate_list();
         let target = self.available()?;
+        let mut observed_labels = None;
         match &command {
             Command::Point(_) => return Err("Say show grid first.".into()),
             Command::Type(text) => {
@@ -273,6 +295,7 @@ impl Desktop {
                     self.listing = Some(listing);
                     return Ok(Resolution::Choose(page));
                 }
+                observed_labels = Some(listing.labels);
             }
             _ => {}
         }
@@ -280,6 +303,7 @@ impl Desktop {
             target,
             command,
             selected: None,
+            observed_labels,
             generation: self.generation,
         }))
     }

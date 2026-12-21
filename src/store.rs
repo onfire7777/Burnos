@@ -88,6 +88,9 @@ pub struct Profile {
     pub history: Vec<Dialogue>,
     /// First turn of the active conversation in the bounded history.
     pub chat_start: usize,
+    pub conversation: u64,
+    pub memory_on: bool,
+    pub record_turns: bool,
     pub voice: String,
     pub speed: u16,
     pub volume: u8,
@@ -99,6 +102,7 @@ pub struct Profile {
     pub location: Option<[i32; 2]>,
     pub device: Option<String>,
     pub input_off: bool,
+    pub muted: bool,
     pub skill_pins: BTreeMap<String, String>,
 }
 impl Default for Profile {
@@ -121,10 +125,14 @@ impl Default for Profile {
             facts: vec![],
             history: vec![],
             chat_start: 0,
+            conversation: 1,
+            memory_on: true,
+            record_turns: true,
             wake: None,
             location: None,
             device: None,
             input_off: false,
+            muted: false,
             skill_pins: BTreeMap::new(),
         }
     }

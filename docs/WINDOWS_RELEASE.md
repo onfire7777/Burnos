@@ -9,13 +9,13 @@ cargo test --locked --target x86_64-pc-windows-gnullvm --no-run
 cargo build --locked --release --target x86_64-pc-windows-gnullvm --bin burnos
 ```
 
-Run [the audit](v2/DEPENDENCIES.md) on the x64 executable and the Mac binary built from the same revision. Export notices into a new directory. Supply the same model set used on the Mac.
+Run [the audit](v2/DEPENDENCIES.md) on the x64 executable and the Mac binary built from the same revision. Export notices into a new directory. Supply the same model set and [two-platform memory stage](v2/MEMORY.md#build-the-private-service) used on the Mac.
 
 ```sh
-cargo run --release --locked --bin package -- windows target/x86_64-pc-windows-gnullvm/release/burnos.exe models dist-licenses dist/BurnOS-Windows-x64 20001
+cargo run --release --locked --bin package -- windows target/x86_64-pc-windows-gnullvm/release/burnos.exe models dist-licenses ../memory-stage dist/BurnOS-Windows-x64 20004
 ```
 
-Keep the EXE, notices and models together. A cross-link validates the build, imports and packaging. On a Windows machine, verify startup from a clean standard account with networking disabled. Test microphone refusal, retry, speech playback, interruption, device changes, two display scales, dragging and reopening. Check task review against a disposable editor, then change focus and confirm that a stale target is refused. Verify shutdown, process cleanup, profile isolation, upgrade and rollback before signing a public build.
+Keep the EXE, notices, models and private `mnemosyne` folder together. Test “Memory status”, save a fictional fact, restart, check its source and confirm its removal. Verify the service loads its Rust extension on Windows. A cross-link validates the build, imports and packaging. On a Windows machine, verify startup from a clean standard account with networking disabled. Test microphone refusal, retry, speech playback, interruption, device changes, two display scales, dragging and reopening. Check task review against a disposable editor, then change focus and confirm that a stale target is refused. Verify shutdown, process cleanup, profile isolation, upgrade and rollback before signing a public build.
 
 Run the interactive [UI Automation fixture](../rust/research/windows.md) on a dedicated Windows desktop. It creates and interacts with its own test window.
 

@@ -73,6 +73,13 @@ impl App {
             return;
         }
         self.greeted = true;
+        if self.h.muted {
+            self.show(Reply::silent(
+                Card::Privacy,
+                "Muted. Say “unmute” or click the orb.",
+            ));
+            return;
+        }
         let first = !self.h.profile().onboarded;
         if first {
             self.h.awaiting_setup = true;
@@ -140,6 +147,7 @@ impl App {
                         self.device_failed = false;
                     }
                     self.h.store.data.input_off = false;
+                    self.h.store.data.muted = false;
                     if let Err(e) = self.h.store.save() {
                         self.h.store.data.input_off = true;
                         self.show(Reply::error(e));
@@ -162,7 +170,8 @@ impl App {
                 if let Some((stamp, before)) = self.after_click.take()
                     && stamp.elapsed() < Duration::from_secs(1)
                 {
-                    self.h.muted = before
+                    self.h.muted = before;
+                    self.h.store.data.muted = before;
                 }
                 self.stop();
             }
@@ -302,12 +311,21 @@ pub fn run(options: Launch) -> Result<()> {
         std::env::var_os("BURNOS_WORKSPACE").map(PathBuf::from)
     };
     let desktop = crate::platform::desktop(testing);
-    let h = Harness::open(
+    let mut h = Harness::open(
         &home,
         assets.join("qwen3.gguf"),
         workspace.as_deref(),
         desktop,
     )?;
+    if let Some(dir) = std::env::current_exe()?.parent() {
+        #[cfg(target_os = "macos")]
+        let runtime = dir.parent().unwrap_or(dir).join("Resources/mnemosyne");
+        #[cfg(windows)]
+        let runtime = dir.join("mnemosyne");
+        if runtime.is_dir() {
+            h.attach_memory(runtime);
+        }
+    }
     let mut window = Window::open(h.profile().location)?;
     let voice = Voice::start(assets, h.profile(), !testing);
     let mut painter = Painter::new()?;

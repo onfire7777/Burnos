@@ -1,7 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use burnos::{Result, speech};
 use std::{path::Path, time::Instant};
-fn replay(dir: &str, model: &str, lines: &[&str]) -> Result<()> {
+fn replay(dir: &str, model: &str, runtime: Option<&str>, lines: &[&str]) -> Result<()> {
     use burnos::{
         desktop::{Desktop, Detached},
         harness::{Harness, Reply},
@@ -13,6 +13,9 @@ fn replay(dir: &str, model: &str, lines: &[&str]) -> Result<()> {
         None,
         Desktop::new(Detached, true),
     )?;
+    if let Some(runtime) = runtime {
+        h.attach_memory(runtime.into());
+    }
     let print = |r: Reply| println!("{} | {}", r.card.title(), r.text);
     let mut say = |line: &str| -> Result<()> {
         let start = Instant::now();
@@ -54,7 +57,10 @@ fn main() -> Result<()> {
             limit: Some(std::time::Duration::from_secs(seconds.parse()?)),
             wav: files.first().map(std::path::PathBuf::from),
         })?,
-        ["replay", dir, model, lines @ ..] => replay(dir, model, lines)?,
+        ["replay", dir, model, lines @ ..] => replay(dir, model, None, lines)?,
+        ["replay-memory", dir, model, runtime, lines @ ..] => {
+            replay(dir, model, Some(runtime), lines)?
+        }
         ["ask", path, text @ ..] if !text.is_empty() => println!(
             "{}",
             burnos::brain::Brain::load(Path::new(path))?.ask(&text.join(" "))?

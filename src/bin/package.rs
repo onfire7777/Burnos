@@ -1,4 +1,6 @@
 //! Assemble a new bundle or portable directory. This tool never modifies an install.
+#[path = "shared/memory_bundle.rs"]
+mod bundle;
 use burnos::{Result, hash_file};
 use std::{env, fs, path::Path};
 const MODELS: [(&str, &str); 5] = [
@@ -30,15 +32,17 @@ fn copy_tree(src: &Path, out: &Path) -> Result<()> {
         } else if e.file_type()?.is_file() {
             fs::copy(e.path(), dest)?;
         } else {
-            return Err("Unexpected link in notices".into());
+            return Err("Unexpected link in package resources".into());
         }
     }
     Ok(())
 }
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    let [platform, exe, assets, notices, out, build] = args.as_slice() else {
-        return Err("package mac|windows EXE MODELS NOTICES NEW_OUTPUT BUILD_NUMBER".into());
+    let [platform, exe, assets, notices, memory, out, build] = args.as_slice() else {
+        return Err(
+            "package mac|windows EXE MODELS NOTICES MEMORY_STAGE NEW_OUTPUT BUILD_NUMBER".into(),
+        );
     };
     let (root, assets, notices) = (Path::new(out), Path::new(assets), Path::new(notices));
     let build: u32 = build.parse()?;
@@ -48,6 +52,11 @@ fn main() -> Result<()> {
     if root.try_exists()? {
         return Err("Choose a new output directory".into());
     }
+    if !matches!(platform.as_str(), "mac" | "windows") {
+        return Err("Expected mac or windows".into());
+    }
+    let runtime = Path::new(memory).join(platform).join("mnemosyne");
+    let expected = fs::read(runtime.join(bundle::MANIFEST))?;
     let resources = match platform.as_str() {
         "mac" => {
             if root.extension().is_none_or(|ext| ext != "app") {
@@ -93,6 +102,15 @@ fn main() -> Result<()> {
         _ => return Err("Expected mac or windows".into()),
     };
     copy_tree(notices, &resources.join("Notices"))?;
+    let service = resources.join("mnemosyne");
+    copy_tree(&runtime, &service)?;
+    if bundle::manifest(&service, platform)? != expected {
+        return Err("Memory runtime changed since staging".into());
+    }
+    fs::copy(
+        service.join("BUILD.txt"),
+        resources.join("Notices/MNEMOSYNE.txt"),
+    )?;
     let models = resources.join("models");
     fs::create_dir(&models)?;
     fs::create_dir(models.join("kokoro"))?;

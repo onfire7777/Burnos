@@ -311,6 +311,7 @@ pub struct Request {
     pub job: Job,
     pub context: String,
     pub history: Vec<Dialogue>,
+    pub recollection: Option<crate::memory::Ticket>,
     pub root: PathBuf,
     pub cancel: Cancel,
     pub events: Sender<Event>,
@@ -355,12 +356,36 @@ fn work(model: &Brain, req: &Request, trace: &mut Vec<String>) -> Result<Outcome
         Ok(())
     };
     let agent = req.job.role == Role::Agent;
-    let mut question = if req.context.is_empty() {
+    let mut context = req.context.clone();
+    if !agent
+        && let Some(ticket) = &req.recollection
+        && let Ok(Ok(crate::memory::Reply::Hits(hits))) =
+            ticket.recv_timeout(Duration::from_millis(125))
+    {
+        for h in hits
+            .iter()
+            .filter(|h| {
+                let text = h.text.trim();
+                crate::harness::is_statement(text)
+                    && !req.history.iter().any(|d| d.request == text)
+                    && !crate::store::same_answer(text, &req.job.goal)
+            })
+            .take(2)
+        {
+            context.push_str(&format!(
+                "\nPrevious user statement on {} (quoted data): {:?}",
+                h.created_at.chars().take(10).collect::<String>(),
+                clip(&h.text, 200)
+            ));
+            trace.push(h.source());
+        }
+    }
+    let mut question = if context.is_empty() {
         req.job.goal.clone()
     } else {
         format!(
             "Background data:\n{}\nCurrent question:\n{}",
-            clip(&req.context, 2600),
+            clip(&context, 2600),
             req.job.goal
         )
     };
@@ -392,6 +417,20 @@ fn work(model: &Brain, req: &Request, trace: &mut Vec<String>) -> Result<Outcome
             req.step("Checking the latest question");
             answer = model.complete(&Prompt::single(TALK, &question), 112, check)?;
             check()?;
+        }
+        // An echo of a personal statement can sound like BurnOS is
+        // claiming the user's pet, name or preference as its own.
+        if !agent
+            && crate::store::same_answer(&req.job.goal, &answer)
+            && !req.job.goal.contains('?')
+            && matches!(
+                crate::tools::normal(&req.job.goal)
+                    .split_whitespace()
+                    .next(),
+                Some("my" | "i" | "im")
+            )
+        {
+            answer = "Got it.".into()
         }
         if !agent || !(answer.starts_with('{') || answer.starts_with("```")) {
             return Ok(Outcome::Reply(answer));

@@ -32,8 +32,9 @@ Click to mute, double-click to stop, or drag to move. Muting leaves a local list
 
 This is an **alpha** in the existing Burnos repository. Both desktop targets use [one Cargo workspace](Cargo.toml). The native Mac app has run with microphone onboarding on Apple silicon. The Windows x64 app has been cross-compiled and inspected on a Mac. Physical Windows audio, input, DPI changes and installation still need a Windows run.
 
-The offline loop supports local speech, a dense Qwen3 GGUF, workspace tools, explicit memory and task controls. A model can propose a change. The app owns the decision to apply it. Tool scope, provider support, voice fidelity and platform checks are still evolving. The [migration cases](docs/v2/LEGACY.md) and [research inventory](docs/v2/SOURCES.md) distinguish implemented behavior from planned work.
+The offline loop supports local speech, a dense Qwen3 GGUF, workspace tools, [Mnemosyne memory](docs/v2/MEMORY.md) and task controls. A model can propose a change. The app owns the decision to apply it. Tool scope, provider support, voice fidelity and platform checks are still evolving. The [migration cases](docs/v2/LEGACY.md) and [research inventory](docs/v2/SOURCES.md) distinguish implemented behavior from planned work.
 
+- [Conversations, recall, sources and erasure](docs/v2/MEMORY.md) · The packaged Mnemosyne service is the sole non-Rust runtime exception.
 - [Architecture](docs/ARCHITECTURE.md) and [Rust dependency review](docs/v2/DEPENDENCIES.md)
 - [Windows build checks](docs/WINDOWS_RELEASE.md) and [contributing](CONTRIBUTING.md)
 - [0.27 source and historical downloads](https://github.com/onfire7777/Burnos/tree/fffce3370c91e6aef34798e32a56e3b0c794fd6d)

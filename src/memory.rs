@@ -1,0 +1,770 @@
+//! BurnOS owns short-term conversation and task state. Only this module talks
+//! to Mnemosyne. The packaged server owns its store and all derived records.
+//! No model, transcript or imported memory selects the executable or identity.
+use crate::{
+    Result,
+    mcp::Connection,
+    store,
+    tools::{clip, normal},
+};
+use base64::prelude::{BASE64_URL_SAFE_NO_PAD as URL, Engine};
+use hmac::{Hmac, KeyInit, Mac};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    time::Duration,
+};
+
+pub const REVISION: &str = "89d3488b22d0da992f6bfe1bd6d0008e19b68592";
+pub const VERSION: &str = "1.7.0+89d3488b";
+const TENANT: &str = "burnos";
+const OWNER: &str = "owner";
+const REQUIRED: &[&str] = &[
+    "capture",
+    "observe_turn",
+    "search",
+    "list_memories",
+    "forget_matching",
+    "profile_context",
+    "profile_record_explicit",
+];
+
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub id: String,
+    pub text: String,
+    pub created_at: String,
+    pub kind: Origin,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    User,
+    Preference,
+    Proposal,
+}
+impl Hit {
+    pub fn source(&self) -> String {
+        let date = self.created_at.chars().take(10).collect::<String>();
+        let actor = match self.kind {
+            Origin::User => "You",
+            Origin::Preference => "Your preference",
+            Origin::Proposal => "Approved assistant suggestion",
+        };
+        format!(
+            "{actor}, {date}. Source {}",
+            self.id.chars().take(12).collect::<String>()
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Erasure {
+    pub query: String,
+    pub count: u64,
+    token: String,
+    pub examples: Vec<String>,
+}
+
+pub enum Operation {
+    Status,
+    Remember(String),
+    Reviewed(String),
+    Recall(String),
+    Conversation {
+        query: String,
+        session: String,
+    },
+    Recent,
+    Preferences,
+    Proposals,
+    Preview(String),
+    Erase(Erasure),
+    Observe {
+        session: String,
+        id: String,
+        request: String,
+        answer: String,
+    },
+}
+
+#[derive(Debug)]
+pub enum Reply {
+    Ready {
+        tools: usize,
+    },
+    Saved(String),
+    Preference {
+        cid: String,
+        active: bool,
+    },
+    Hits(Vec<Hit>),
+    Review(Erasure),
+    Erased {
+        query: String,
+        count: u64,
+        sources: Vec<String>,
+    },
+    Observed {
+        working: usize,
+    },
+}
+pub type Ticket = Receiver<Result<Reply>>;
+
+struct Packet {
+    op: Operation,
+    reply: SyncSender<Result<Reply>>,
+    cancel: Option<Arc<AtomicBool>>,
+}
+
+pub struct Client {
+    send: Option<SyncSender<Packet>>,
+    stopped: Receiver<()>,
+}
+
+impl Client {
+    pub fn start(dir: PathBuf, store: PathBuf) -> Self {
+        Self::connect(dir, store, true)
+    }
+    pub(crate) fn connect(dir: PathBuf, store: PathBuf, warm: bool) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Packet>(24);
+        let (done, stopped) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut engine = warm.then(|| Server::open(&dir, &store).ok()).flatten();
+            while let Ok(packet) = rx.recv() {
+                if packet
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Acquire))
+                {
+                    continue;
+                }
+                let answer = (|| {
+                    if engine.is_none() {
+                        engine = Some(Server::open(&dir, &store)?);
+                    }
+                    engine
+                        .as_mut()
+                        .ok_or("Memory is unavailable")?
+                        .apply(packet.op)
+                })();
+                // A rejected call can include private server diagnostics. Only
+                // return our fixed messages. Reconnect on the next request.
+                if answer.is_err() {
+                    engine = None;
+                }
+                let _ = packet.reply.send(answer);
+            }
+            drop(engine);
+            let _ = done.send(());
+        });
+        Self {
+            send: Some(tx),
+            stopped,
+        }
+    }
+    pub fn submit(&self, op: Operation, cancel: Option<Arc<AtomicBool>>) -> Result<Ticket> {
+        let (reply, result) = mpsc::sync_channel(1);
+        self.send
+            .as_ref()
+            .ok_or("Memory stopped")?
+            .try_send(Packet { op, reply, cancel })
+            .map_err(|_| "Memory is busy. Say memory status or try again.")?;
+        Ok(result)
+    }
+    pub fn request(&self, op: Operation) -> Result<Ticket> {
+        self.submit(op, None)
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.send.take();
+        // Close stdio after the worker has flushed already accepted captures.
+        // A hung service cannot keep the desktop application alive forever.
+        let _ = self.stopped.recv_timeout(Duration::from_secs(3));
+    }
+}
+
+struct Server {
+    connection: Connection,
+    tools: usize,
+    tenant: String,
+    owner: String,
+    key: Hmac<Sha256>,
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Invalid memory response".into())
+}
+
+fn id(value: &Value, key: &str) -> Result<String> {
+    let s = string(value, key)?;
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid memory identifier".into());
+    }
+    Ok(s.to_owned())
+}
+
+fn hit(item: &Value, recent: bool) -> Option<Hit> {
+    let metadata = if recent { item } else { &item["metadata"] };
+    let tier = item["trust_tier"].as_u64()?;
+    let proposal = recent
+        && tier == 2
+        && metadata["actor"] == "assistant"
+        && metadata["source_type"] == "burnos_approved_proposal";
+    if !proposal && (tier > 1 || metadata["actor"] != "user")
+        || (!recent && item["kind"] != "evidence")
+        || item["sensitivity"].as_u64().unwrap_or(0) > 0
+    {
+        return None;
+    }
+    let cid = id(item, if recent { "cid" } else { "id" }).ok()?;
+    if !recent && !item["provenance"].as_array()?.iter().any(|v| *v == cid) {
+        return None;
+    }
+    let text = string(item, "text").ok()?.trim().to_owned();
+    if text.is_empty() || crate::harness::sensitive(&normal(&text)) {
+        return None;
+    }
+    let created_at = string(metadata, "created_at")
+        .unwrap_or("undated")
+        .to_owned();
+    Some(Hit {
+        id: cid,
+        text: clip(&text, 512),
+        created_at,
+        kind: if proposal {
+            Origin::Proposal
+        } else {
+            Origin::User
+        },
+    })
+}
+
+fn read_hits(data: Value, recent: bool) -> Result<Reply> {
+    collect_hits(data, recent, Origin::User)
+}
+fn collect_hits(data: Value, recent: bool, kind: Origin) -> Result<Reply> {
+    if !recent && data["abstained"] != false {
+        return Ok(Reply::Hits(vec![]));
+    }
+    let items = data[if recent { "items" } else { "hits" }]
+        .as_array()
+        .ok_or("Memory results unavailable")?;
+    let mut hits = Vec::<Hit>::new();
+    for record in items {
+        if let Some(hit) = hit(record, recent)
+            && hit.kind == kind
+            && !hits.iter().any(|h| h.id == hit.id || h.text == hit.text)
+        {
+            hits.push(hit);
+            if hits.len() == 8 {
+                break;
+            }
+        }
+    }
+    Ok(Reply::Hits(hits))
+}
+
+fn preference(v: &Value, tenant: &str, owner: &str) -> Option<Hit> {
+    if v["tenant_id"] != tenant
+        || v["user_id"] != owner
+        || v["status"] != "active"
+        || v["kind"] != "explicit_preference"
+        || !v["valid_to"].is_null()
+    {
+        return None;
+    }
+    // A preference must have readable, user-supplied evidence. Never promote
+    // inferred profile entries or policy instructions into user statements.
+    let cid = v["source_evidence_cids"].as_array()?.first()?.as_str()?;
+    if cid.len() != 64 || !cid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let text = string(v, "statement").ok()?;
+    if crate::harness::sensitive(&normal(text)) {
+        return None;
+    }
+    Some(Hit {
+        id: cid.into(),
+        text: clip(text, 240),
+        created_at: string(v, "valid_from").ok()?.into(),
+        kind: Origin::Preference,
+    })
+}
+
+impl Server {
+    fn preferences(&mut self) -> Result<Vec<Hit>> {
+        let packet = self.invoke("profile_context", json!({}))?;
+        let entries = packet["authoritative"]
+            .as_array()
+            .ok_or("Missing preference list")?;
+        let mut visible = entries
+            .iter()
+            .filter_map(|p| preference(p, &self.tenant, &self.owner))
+            .collect::<Vec<_>>();
+        visible.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(visible)
+    }
+    fn open(dir: &Path, root: &Path) -> Result<Self> {
+        store::private_dir(root)?;
+        let root = root.canonicalize()?;
+        let dir = dir.canonicalize()?;
+        let executable = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "bin/python3.14"
+        };
+        let binary = dir.join(executable);
+        if !binary.is_file() || !binary.canonicalize()?.starts_with(&dir) {
+            return Err("Memory runtime unavailable".into());
+        }
+        // A different key for each private child. The service requires a
+        // signed session on every call, including reads. Never write the key
+        // to a file, transcript, process argument or inherited environment.
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(|_| "Cannot initialize a memory session")?;
+        let secret = URL.encode(seed);
+        let key = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+            .map_err(|_| "Invalid memory session")?;
+        let mut command = Command::new(binary);
+        command
+            .env_clear()
+            .env("MNEMOSYNE_MCP_SESSION_SECRET", secret)
+            .current_dir(&root)
+            .args([
+                "-I",
+                "-B",
+                "-X",
+                "utf8",
+                "-m",
+                "mnemosyne.mcp_server",
+                "--require-session",
+                "--backend",
+                "sqlite",
+                "--store",
+            ])
+            .arg(&root);
+        // Do not inherit provider credentials or Python search paths. CPython
+        // runs in isolated mode and cannot import from the conversation folder.
+        for key in [
+            "SYSTEMROOT",
+            "WINDIR",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "TZ",
+        ] {
+            if let Some(v) = std::env::var_os(key) {
+                command.env(key, v);
+            }
+        }
+        command.env("HOME", &root).env("USERPROFILE", &root);
+        let mut connection = Connection::launch(&mut command)?;
+        if connection.name != "mnemosyne-memory" || connection.version != VERSION {
+            return Err("Memory version mismatch. Check the BurnOS installation.".into());
+        }
+        let listing = connection.rpc("tools/list", json!({}), Duration::from_secs(6))?;
+        let tools = listing["tools"]
+            .as_array()
+            .ok_or("Memory tools unavailable")?;
+        if !REQUIRED
+            .iter()
+            .all(|name| tools.iter().any(|tool| tool["name"] == *name))
+        {
+            return Err("The memory service is missing required tools".into());
+        }
+        Ok(Self {
+            connection,
+            tools: tools.len(),
+            tenant: TENANT.into(),
+            owner: OWNER.into(),
+            key,
+        })
+    }
+    fn invoke(&mut self, name: &str, mut args: Value) -> Result<Value> {
+        args["tenant_id"] = json!(self.tenant);
+        args["user_id"] = json!(self.owner);
+        let (role, tier) = match name {
+            "search" | "list_memories" | "profile_context" | "working_query" => ("reader", 1),
+            "capture" if args["actor"] == "assistant" => ("agent", 2),
+            // Only the direct "remember" path carries user-authored words.
+            // A model suggestion stays at 2 even after explicit approval.
+            "capture" if args["actor"] == "user" && args["fresh_user_statement"] == true => {
+                ("agent", 0)
+            }
+            "profile_record_explicit" => ("agent", 0),
+            "observe_turn" => ("agent", 1),
+            "forget_matching" => ("consolidator", 0),
+            _ => return Err("Unsupported memory operation".into()),
+        };
+        let session = args["session_id"].as_str().unwrap_or("voice");
+        let claims = json!({"tenant_id":self.tenant,"user_id":self.owner,"role":role,
+            "agent_id":"burnos","session_id":session,"source_trust_tier":tier,"exp":store::now()+60});
+        let payload = URL.encode(serde_json::to_vec(&claims)?);
+        let mut mac = self.key.clone();
+        mac.update(payload.as_bytes());
+        let signature = URL.encode(mac.finalize().into_bytes());
+        args["session_token"] = json!(format!("{payload}.{signature}"));
+        self.connection.call(name, args)
+    }
+    fn apply(&mut self, operation: Operation) -> Result<Reply> {
+        let reviewed = matches!(operation, Operation::Reviewed(_));
+        let session = match &operation {
+            Operation::Conversation { session, .. } => Some(session.clone()),
+            _ => None,
+        };
+        match operation {
+            Operation::Status => {
+                self.invoke("list_memories", json!({"limit":1}))?;
+                Ok(Reply::Ready { tools: self.tools })
+            }
+            Operation::Remember(text) | Operation::Reviewed(text) => {
+                if text.trim().is_empty()
+                    || text.len() > 2048
+                    || crate::harness::sensitive(&normal(&text))
+                {
+                    return Err("Use a short, non-sensitive fact".into());
+                }
+                let actor = if reviewed { "assistant" } else { "user" };
+                let source = if reviewed {
+                    "burnos_approved_proposal"
+                } else {
+                    "conversation"
+                };
+                let kind = if reviewed {
+                    "approved_proposal"
+                } else {
+                    "explicit"
+                };
+                let data=self.invoke("capture", json!({
+                    "content":text,"actor":actor,"source_type":source,
+                    "source_identity":"burnos","fresh_user_statement":!reviewed,
+                    "session_id":"voice","metadata":{"kind":kind,"app":"BurnOS","channel":"voice"}
+                }))?;
+                if data["created"] != true && data["idempotent"] != true {
+                    return Err("Memory did not confirm the save".into());
+                }
+                let cid = id(&data, "cid")?;
+                if !reviewed && normal(&text).starts_with("i prefer ") {
+                    let active = (|| -> Result<bool> {
+                        if !self.preferences()?.iter().any(|p| p.id == cid) {
+                            self.invoke(
+                                "profile_record_explicit",
+                                json!({"statement":text,"source_evidence_cids":[cid]}),
+                            )?;
+                        }
+                        Ok(self.preferences()?.iter().any(|p| p.id == cid))
+                    })()
+                    .unwrap_or(false);
+                    return Ok(Reply::Preference { cid, active });
+                }
+                Ok(Reply::Saved(cid))
+            }
+            Operation::Observe {
+                session,
+                id,
+                request,
+                answer,
+            } => {
+                if [request.as_str(), answer.as_str()]
+                    .iter()
+                    .any(|s| s.trim().is_empty() || crate::harness::sensitive(&normal(s)))
+                {
+                    return Err("Skipped private conversation".into());
+                }
+                let data = self.invoke("observe_turn", json!({
+                    "session_id":session,"observation_id":id,"user_text":request,"assistant_text":answer,
+                    "source_trust_tier":1
+                }))?;
+                string(&data, "episode_id")?;
+                let working = data["working_item_ids"]
+                    .as_array()
+                    .ok_or("Missing working memory receipt")?
+                    .len();
+                Ok(Reply::Observed { working })
+            }
+            Operation::Recall(query) | Operation::Conversation { query, .. } => {
+                let mut args = json!({
+                    "query":clip(&query,600),"lean":true,"token_budget":650,
+                    "max_trust_tier":1,"max_sensitivity":0
+                });
+                if let Some(session) = &session {
+                    args["session_id"] = json!(session)
+                }
+                let data = self.invoke("search", args)?;
+                let mut result = read_hits(data, false)?;
+                if session.is_some()
+                    && let Reply::Hits(ref mut evidence) = result
+                {
+                    // Profile context is optional and subject to the same
+                    // conversational deadline as search.
+                    let preferences = self.preferences()?;
+                    if let Some(pref) = preferences
+                        .into_iter()
+                        .find(|p| !evidence.iter().any(|h| h.id == p.id))
+                    {
+                        evidence.insert(0, pref);
+                    }
+                }
+                Ok(result)
+            }
+            Operation::Preferences => Ok(Reply::Hits(
+                self.preferences()?.into_iter().take(8).collect(),
+            )),
+            Operation::Proposals => {
+                let data = self.invoke("list_memories", json!({"limit":80,"max_sensitivity":0}))?;
+                collect_hits(data, true, Origin::Proposal)
+            }
+            Operation::Recent => {
+                let data = self.invoke("list_memories", json!({"limit":32,"max_sensitivity":0}))?;
+                read_hits(data, true)
+            }
+            Operation::Preview(query) => {
+                let data = self.invoke("forget_matching", json!({"query":query,"dry_run":true}))?;
+                let count = data["count"].as_u64().ok_or("Unable to preview erasure")?;
+                let examples = data["matches"]
+                    .as_array()
+                    .ok_or("Missing memory matches")?
+                    .iter()
+                    .filter_map(|v| v["snippet"].as_str())
+                    .filter(|s| !crate::harness::sensitive(&normal(s)))
+                    .take(3)
+                    .map(|s| clip(s, 120))
+                    .collect();
+                Ok(Reply::Review(Erasure {
+                    query,
+                    count,
+                    examples,
+                    token: id(&data, "confirm_token")?,
+                }))
+            }
+            Operation::Erase(preview) => {
+                if preview.count == 0 {
+                    return Err("No matching memory".into());
+                }
+                let data = self.invoke(
+                    "forget_matching",
+                    json!({"query":preview.query,"dry_run":false,"confirm_token":preview.token}),
+                )?;
+                if data["erased"]
+                    .as_array()
+                    .is_none_or(|v| v.len() as u64 != preview.count)
+                    || data["refused"].as_array().is_none_or(|v| !v.is_empty())
+                    || data["branches_still_holding"]
+                        .as_object()
+                        .is_none_or(|v| !v.is_empty())
+                {
+                    return Err(
+                        "Full erasure was not confirmed. Review the remaining memories.".into(),
+                    );
+                }
+                let verify = self.invoke(
+                    "forget_matching",
+                    json!({"query":preview.query,"dry_run":true}),
+                )?;
+                let active = self.preferences()?;
+                if verify["count"] != 0
+                    || active.iter().any(|p| {
+                        data["erased"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(|v| *v == p.id))
+                    })
+                {
+                    return Err("Matching memories remain. Ask to review them.".into());
+                }
+                let sources = data["erased"]
+                    .as_array()
+                    .ok_or("Missing erasure evidence")?
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .filter(|cid| {
+                                cid.len() == 64 && cid.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                            .map(|cid| cid[..12].to_owned())
+                            .ok_or("Invalid erasure evidence")
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(Reply::Erased {
+                    query: preview.query,
+                    count: preview.count,
+                    sources,
+                })
+            }
+        }
+    }
+}
+
+/// Check a staged migration through the supported API without returning
+/// private records, inside the same fixed identity the app will use.
+pub fn probe(dir: &Path, root: &Path) -> Result<(u64, usize)> {
+    let mut s = Server::open(dir, root)?;
+    let count = s.invoke("list_memories", json!({"limit":1}))?["total"]
+        .as_u64()
+        .ok_or("Missing memory count")?;
+    let n = s.invoke("profile_context", json!({}))?["authoritative"]
+        .as_array()
+        .ok_or("Missing profile data")?
+        .len();
+    Ok((count, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn hits(reply: Reply) -> Vec<Hit> {
+        if let Reply::Hits(h) = reply {
+            h
+        } else {
+            panic!("expected memory hits")
+        }
+    }
+    fn preview(reply: Reply) -> Erasure {
+        if let Reply::Review(e) = reply {
+            e
+        } else {
+            panic!("expected review")
+        }
+    }
+    #[test]
+    fn answer_and_unattributed_hits_never_become_user_facts() {
+        let key = "e".repeat(64);
+        let mut user = json!({"id":key,"kind":"evidence","provenance":[key],"metadata":{"actor":"user"},"text":"Blue ink","trust_tier":1,"sensitivity":0});
+        assert!(hit(&user, false).is_some());
+        user["metadata"]["actor"] = json!("assistant");
+        assert!(hit(&user, false).is_none());
+        user["metadata"]["actor"] = json!("user");
+        user["provenance"] = json!([]);
+        assert!(hit(&user, false).is_none());
+        user["provenance"] = json!([key]);
+        user["sensitivity"] = json!(2);
+        assert!(hit(&user, false).is_none());
+        user["sensitivity"] = json!(0);
+        assert!(
+            hits(read_hits(json!({"hits":[user],"abstained":true}), false).unwrap()).is_empty()
+        );
+    }
+
+    #[test]
+    #[ignore = "needs BURNOS_TEST_MEMORY, never the user's store"]
+    fn verify_mnemosyne_version_recall_attribution_isolation_and_erasure() -> Result<()> {
+        let path = PathBuf::from(std::env::var("BURNOS_TEST_MEMORY")?);
+        let root = store::fixture();
+        let open = || Server::open(&path, &root);
+        let query = || Operation::Recall("cobalt notebook".into());
+        let text = "My test notebook is cobalt, with seventy three pages.";
+        let check = || Operation::Preview("cobalt notebook".into());
+        let mut first = open()?;
+        assert!(
+            first
+                .connection
+                .call(
+                    "list_memories",
+                    json!({"tenant_id":TENANT,"user_id":OWNER,"limit":1})
+                )
+                .is_err()
+        );
+        let time = std::time::Instant::now();
+        let Reply::Saved(cid) = first.apply(Operation::Remember(text.into()))? else {
+            panic!("missing cid")
+        };
+        eprintln!(
+            "discovered {} memory tools, first capture {:?}",
+            first.tools,
+            time.elapsed()
+        );
+        drop(first);
+        let mut second = open()?;
+        let time = std::time::Instant::now();
+        let results = hits(second.apply(query())?);
+        eprintln!("warm search {:?}", time.elapsed());
+        assert!(
+            results
+                .iter()
+                .any(|h| h.id == cid && h.text == text && !h.created_at.is_empty())
+        );
+        assert!(
+            hits(second.apply(Operation::Recent)?)
+                .iter()
+                .any(|h| h.id == cid)
+        );
+        second.owner = "other-owner".to_owned();
+        assert!(hits(second.apply(query())?).is_empty());
+        assert_eq!(preview(second.apply(check())?).count, 0);
+        second.owner = OWNER.into();
+        second.tenant = "other-tenant".to_owned();
+        assert!(hits(second.apply(query())?).is_empty());
+        second.tenant = TENANT.into();
+        let pref = "I prefer these stories written in turquoise ink.";
+        let Reply::Preference {
+            cid: pref_id,
+            active,
+        } = second.apply(Operation::Remember(pref.into()))?
+        else {
+            panic!("Expected a preference")
+        };
+        assert!(active);
+        assert!(
+            hits(second.apply(Operation::Preferences)?)
+                .iter()
+                .any(|h| h.text == pref && h.id == pref_id)
+        );
+        let q = preview(second.apply(Operation::Preview("turquoise".into()))?);
+        assert!(matches!(
+            second.apply(Operation::Erase(q))?,
+            Reply::Erased { .. }
+        ));
+        assert!(hits(second.apply(Operation::Preferences)?).is_empty());
+        second.apply(Operation::Reviewed("Try a copper pen.".into()))?;
+        assert!(
+            hits(second.apply(Operation::Proposals)?)
+                .iter()
+                .any(|h| h.kind == Origin::Proposal && h.text.contains("copper"))
+        );
+        assert!(hits(second.apply(Operation::Recall("copper pen".into()))?).is_empty());
+        let old = preview(second.apply(check())?);
+        assert_eq!(old.count, 1);
+        let receipt = second.apply(Operation::Observe {
+            session: "test-only".into(),
+            id: "unique-3".into(),
+            request: "I keep the cobalt notebook in the blue cabinet.".into(),
+            answer: "The shelf is purple.".into(),
+        })?;
+        assert!(
+            matches!(receipt, Reply::Observed { working: 1 }),
+            "{receipt:?}"
+        );
+        assert!(second.apply(Operation::Erase(old)).is_err());
+        assert!(
+            hits(second.apply(Operation::Recall("purple shelf".into()))?)
+                .iter()
+                .all(|h| !h.text.contains("purple"))
+        );
+        let pending = preview(second.apply(check())?);
+        assert_eq!(pending.count, 2);
+        assert!(matches!(
+            second.apply(Operation::Erase(pending))?,
+            Reply::Erased { count: 2, .. }
+        ));
+        drop(second);
+        let mut third = open()?;
+        assert_eq!(preview(third.apply(check())?).count, 0);
+        assert!(hits(third.apply(query())?).is_empty());
+        drop(third);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}

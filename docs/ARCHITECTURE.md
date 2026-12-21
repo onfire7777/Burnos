@@ -8,6 +8,8 @@
 4. [The local model](../src/brain.rs) runs on a worker. Agent tool requests are parsed as bounded data. [Workspace tools](../src/tools.rs) check paths and inputs. [Desktop proposals](../src/desktop.rs) retain a target for a second check before dispatch. Headless replays use a detached test backend.
 5. [The store](../src/store.rs) locks a private profile and replaces saved state through a temporary file. Jobs interrupted at exit become paused or unconfirmed. A restarted app must never silently repeat a command.
 
+6. [Rust memory commands](../src/harness/recall.rs) manage one [private Mnemosyne worker](../src/memory.rs) through [bounded stdio](../src/mcp.rs). The Rust app owns conversation history and active jobs. Mnemosyne owns long-term memory. The [service boundary](v2/MEMORY.md) is the only approved non-Rust runtime dependency.
+
 ## Platform boundary
 
 [Platform adapters](../src/platform/) contain Rust declarations and calls for OS windows, audio and accessibility. Model data lives beside the executable on Windows and in the application resources on a Mac. [The packager](../src/bin/package.rs) verifies its model inputs. [The audit](../src/bin/audit.rs) checks the lockfile, both resolved release graphs, notices and native imports. Run [the documented checks](v2/DEPENDENCIES.md) after every dependency or feature change.

@@ -7,7 +7,8 @@ This branch builds both desktop apps from the same Rust source. A previous Windo
 1. Open BurnOS. Grant microphone permission in the operating system when you are ready. The orb can listen without signing into a provider.
 2. Say **“I’m ready.”** Try “Open settings”, “Set volume to fifty”, then “Make the orb smaller”.
 3. Say “Open a terminal” and “List files”. A new profile starts with a private workspace. To test an agent, ask “Start an agent to count the files”. Ask “Show tasks” for progress. Review actions before approval.
-4. Say “Stop everything” to interrupt. Say “Turn off the microphone” to close input. Click the orb to reopen it.
+4. Say “Memory status”, then “Remember that my notebook is blue”. Try “New conversation”, “What color is my notebook?” and “Show sources”. See [memory controls](v2/MEMORY.md) for the pause, save and forget choices.
+5. Say “Stop everything” to interrupt. Say “Turn off the microphone” to close input. Click the orb to reopen it.
 
 For a safe first run, use fictional data and an empty workspace. See [privacy](PRIVACY.md) before granting additional permissions.
 
@@ -49,10 +50,10 @@ A rehearsal takes recorded input, disables playback and live desktop actions and
 
 ## Building a local package
 
-Use the [audit procedure](v2/DEPENDENCIES.md) to export notices. The [packager](../src/bin/package.rs) takes a platform, release executable, model directory, exported notices, new output and numeric build. macOS needs local signing after assembly. Keep generated binaries, keys and weights out of source control.
+Use the [audit procedure](v2/DEPENDENCIES.md) to export notices. The [packager](../src/bin/package.rs) takes a platform, release executable, model directory, exported notices, [Mnemosyne staging directory](v2/MEMORY.md#build-the-private-service), new output and numeric build. macOS needs local signing after assembly. Keep generated binaries, keys and weights out of source control.
 
 ```sh
-cargo run --release --locked --bin package -- mac target/release/burnos models dist-licenses dist/BurnOS.app 20001
+cargo run --release --locked --bin package -- mac target/release/burnos models dist-licenses ../memory-stage dist/BurnOS.app 20004
 codesign --force --sign - dist/BurnOS.app
 codesign --verify --strict dist/BurnOS.app
 ```

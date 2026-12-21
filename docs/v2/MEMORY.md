@@ -1,0 +1,64 @@
+# Conversations and memory
+
+BurnOS keeps the active conversation in Rust and uses [Mnemosyne](https://github.com/onfire7777/Mnemosyne/tree/89d3488b22d0da992f6bfe1bd6d0008e19b68592) for long-term memory on this device. Installed builds start locally without an account or open network port. The two desktop packages have separate stores. There is no sync to another computer, Codex or an online service.
+
+## Try it by voice
+
+| Say | What happens |
+|---|---|
+| “Memory status” | Check the packaged service, its version and the current recording mode. |
+| “Remember that my notebook is blue” | Save your words. “What color is my notebook?” asks for the original statement. |
+| “What do you remember about my notebook?” | Look up matching statements. “Show sources” gives dates and short evidence identifiers. |
+| “Remember that I prefer short summaries” | Save the statement and link an explicit profile preference to its evidence. “Show my preferences” reads active, sourced preferences. |
+| “Show saved suggestions” | Review recent suggestions the assistant proposed and you approved. They stay separate from your statements. |
+| “New conversation” | Start a fresh conversation window. Older history and saved memories stay on disk. |
+| “Only remember what I ask” | Stop sending ordinary completed chats to memory. Explicit saves and reads still work. “Remember conversations” enables automatic recording again. |
+| “Pause memory” | Close the active conversation and pause long-term reads and captures. “Resume memory” restores the prior mode. Rust chat history can still record subsequent turns. |
+| “Forget about my notebook” | Preview matching records, including assistant restatements. Say the two-word confirmation shown after “confirm”, or “cancel”. BurnOS checks the scope again, removes matching local chat turns and starts a fresh conversation. |
+| “Clear history” | Review a separate request to clear this profile’s chat, terminal and task history. This leaves Mnemosyne and files alone. |
+
+An eligible completed chat goes to Mnemosyne by default. The app excludes literal dictation, raw microphone audio, settings, terminal output and jobs from automatic chat capture. Secret detection is a guard against common patterns. Never dictate a password, key or other sensitive material. See [local data and controls](../PRIVACY.md). Topic removal covers the active store and matching local chat turns. Copies in the former app, independent backups, files, other user profiles or separate devices are outside that operation.
+
+## How this follows the original app
+
+The original [C++ agent](https://github.com/onfire7777/Burnos/blob/fffce3370c91e6aef34798e32a56e3b0c794fd6d/agent.cpp) and local Mac port (`ec6a94e`, `agent.cpp` and `mcp.cpp`) distinguished the speaker from assistant answers, signed a voice session, consulted profile and working memory and ranked relevant history. The Mac port used a local SQLite service. [BurnOS 2's Rust client](../../src/memory.rs) keeps the original `burnos` tenant, `owner` user and `burnos` agent. A separate session ID follows each conversation. An isolated service on each platform receives signed, expiring calls over [standard I/O](../../src/mcp.rs). The key is fresh for each process. The child receives a narrow environment and an absolute private store directory.
+
+- [The command router](../../src/harness/recall.rs) owns user requests, pause, recording, approval and cancellation. Speech and model output have separate channels. The Rust client exposes a fixed set of typed requests. A service listing is a compatibility check, never an automatic grant to the model.
+- The desktop owner can explicitly request a save. Only a direct user request can record an explicit preference. [Signed completed turns](https://github.com/onfire7777/Mnemosyne/blob/89d3488b22d0da992f6bfe1bd6d0008e19b68592/src/mnemosyne/mcp_tools.py#L4549-L4610) let Mnemosyne attribute each side, link the user's evidence to working memory and preserve expiry. Approved model suggestions retain assistant attribution.
+- [Conversation inference](../../src/brain.rs) uses actual role boundaries. Automatic search starts in parallel with the job and has a 125 ms wait budget once the decoder is ready. Explicit memory requests wait for the service. User evidence needs a matching source, an allowed trust tier and no sensitive flag. The app respects search abstention. Active preferences need source IDs. Statements are quoted data with no ability to authorize work.
+- [Personal recall](../../src/harness/personal.rs) covers a limited set of direct questions about names, colors, preferences and similar facts. It uses supported first-person wording, can fall back to the current conversation and admits uncertainty. Open-ended model answers can still be wrong. “Show sources” identifies supplied records and does not guarantee that every word in a generated answer is correct.
+- [Removal](https://github.com/onfire7777/Mnemosyne/blob/89d3488b22d0da992f6bfe1bd6d0008e19b68592/src/mnemosyne/mcp_tools.py#L3108-L3176) uses Mnemosyne's dry run and change-bound confirmation token. BurnOS also requires a fresh local approval. Refused matches, a changed selection, remaining branches or an active preference still citing an erased record prevent a full success report. Check the remaining records if a save or removal was interrupted.
+
+## Build the private service
+
+The sole exception to the Rust-only distribution is the Mnemosyne service and the runtime it requires. The [Rust stager](../../src/bin/memory_pack.rs) checks out tracked inputs at the pinned revision, checks the upstream Rust and Python dependency locks and installs hashed wheel dependencies. It builds [mnemosyne-native](https://github.com/onfire7777/Mnemosyne/tree/89d3488b22d0da992f6bfe1bd6d0008e19b68592/rust/mnemosyne-native) in Rust for both platforms. The optional SDK extras, pip, application installers, personal configuration and developer paths stay out of the package. The embedded CPython distribution includes native libraries such as SQLite. Only the memory service uses them. The [package inventory](../../src/bin/shared/memory_bundle.rs) checks file hashes and rejects links or live database files during assembly. Code signing and release validation remain separate.
+
+Run on an Apple Silicon build host with Rust, Git, [uv](https://github.com/astral-sh/uv) and the [Windows cross-linker](../WINDOWS_RELEASE.md). The tested uv version is 0.12.18 with the 20260901 CPython 3.14.7 builds. Use a new staging path outside this repository. Only `mac/mnemosyne` and `windows/mnemosyne` in that output are distributable service folders. Never publish the build area.
+
+```sh
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang
+cargo run --locked --bin memory_pack -- ../Mnemosyne ../memory-stage
+export BURNOS_TEST_MEMORY="$PWD/../memory-stage/mac/mnemosyne"
+export BURNOS_MODELS="$PWD/models"
+export BURNOS_QWEN="$BURNOS_MODELS/qwen3.gguf"
+cargo test --locked --release --lib memory::tests -- --include-ignored --test-threads=1
+cargo test --locked --release --test memory -- --include-ignored --test-threads=1
+cargo run --release --locked --bin burnos -- replay-memory ../fictional-profile "$BURNOS_QWEN" "$BURNOS_TEST_MEMORY" "memory status" "remember that my notebook is cobalt" "new conversation" "what color is my notebook" "show sources"
+```
+
+The offline `replay` command without a service remains a developer fixture with a simple local fact list. Use `replay-memory` or the full bundle to test Mnemosyne. [The integration tests](../../tests/memory.rs) create temporary stores and fictional conversations. The synthetic voice test uses Kokoro, Silero and Parakeet without microphone or speaker access. Spoken recognition and playback on a physical Windows device require a separate check.
+
+## Bring forward a stopped BurnOS database
+
+The active directory is `mnemosyne/memory` inside the [private 2.0 profile](../GETTING_STARTED.md). Its sibling `memory.runtime.json` holds service state. The optional [Rust offline importer](../../src/bin/memory_import.rs) accepts the legacy BurnOS SQLite layout only. It copies the database files, their write-ahead logs and runtime state from the stopped app. It compares the copied bytes with the original, opens only the staged copy twice and reports counts. It refuses existing destinations, extra tenants, live rollback journals, object stores or backup registries. For other layouts use Mnemosyne’s full migration workflow.
+
+Quit both versions and ensure no process has the legacy store open. Supply the directory containing the old `memory` folder. On Mac it is usually `~/Library/Application Support/BurnOS/BurnOS`. On Windows check `%LOCALAPPDATA%\BurnOS`. Never use a different client's memory directory. For a fresh Mac installation with no existing 2.0 memory, stage the copy before the first launch.
+
+```sh
+new="$HOME/Library/Application Support/BurnOS 2"
+old="$HOME/Library/Application Support/BurnOS/BurnOS"
+runtime="$HOME/Applications/BurnOS.app/Contents/Resources/mnemosyne"
+cargo run --locked --bin memory_import -- "$old" "$new/.memory-stage" "$runtime"
+```
+
+Verify the reported scope and database integrity. With both apps closed, rename the completed `.memory-stage` folder to `mnemosyne` only when that destination is absent. Retain the original as a separate rollback point. If a 2.0 store already exists, keep both stores separate until you have reviewed a merge and erasure history. No old credentials are copied.

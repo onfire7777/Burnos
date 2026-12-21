@@ -1,4 +1,7 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
+mod personal;
+pub(crate) use personal::declarative as is_statement;
+mod recall;
 use crate::{
     Result,
     brain::{self, Event, Request},
@@ -91,6 +94,7 @@ enum Action {
     Remember(String),
     Execute(Program, u64, PathBuf),
     Forget(String),
+    EraseMemory(crate::memory::Erasure),
     Clear,
     Skill(String, String, String),
     Desktop(crate::desktop::Proposal),
@@ -103,6 +107,7 @@ struct Pending {
     words: String,
 }
 pub struct Harness {
+    memory: recall::Recall,
     pub store: Store,
     pub muted: bool,
     pub dictating: bool,
@@ -150,9 +155,10 @@ impl Harness {
         }
         let (tx, rx) = mpsc::channel();
         Ok(Self {
+            memory: recall::Recall::default(),
             awake: store.data.wake.is_none(),
             input_off: store.data.input_off,
-            muted: store.data.input_off,
+            muted: store.data.input_off || store.data.muted,
             store,
             model: brain::start(model),
             tx,
@@ -178,7 +184,7 @@ impl Harness {
         &self.store.data
     }
     pub fn busy(&self) -> bool {
-        !self.running.is_empty()
+        !self.running.is_empty() || self.memory.busy()
     }
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -226,6 +232,7 @@ impl Harness {
         Ok(())
     }
     pub fn hard_stop(&mut self) -> Reply {
+        self.memory.interrupt();
         self.preview_voice = None;
         self.pending = None;
         self.epoch += 1;
@@ -255,6 +262,16 @@ impl Harness {
         self.bump_speech();
         self.pending = None;
         self.muted = !self.muted;
+        self.data().muted = self.muted;
+        if self.muted {
+            self.memory.interrupt();
+            if let Err(e) = self.stop_chat() {
+                return Reply::error(e);
+            }
+        }
+        if let Err(e) = self.store.save() {
+            return Reply::error(e);
+        }
         if self.muted {
             Reply::silent(Card::Caption, "Muted")
         } else {
@@ -372,6 +389,7 @@ impl Harness {
         let cancel = Arc::new(AtomicBool::new(false));
         self.running.insert(id, cancel.clone());
         let req = Request {
+            recollection: self.lookup(&job, &cancel),
             job: job.clone(),
             context,
             history: if job.role == Role::Talk {
@@ -497,6 +515,9 @@ impl Harness {
                     Status::Failed
                 };
                 job.result = answer.clone();
+                if job.role == Role::Talk {
+                    self.memory.sources = trace.clone();
+                }
                 job.evidence = trace;
                 job.progress.clear();
                 if let Some(t) = job
@@ -533,7 +554,14 @@ impl Harness {
                 if let Some(parent) = job.parent {
                     self.settle(parent, success, format!("Task {id} returned {answer}"))?;
                 }
-                if let Some(turn) = turn {
+                if let Some(turn) = turn
+                    && !self.muted
+                    && !self.dictating
+                    && self.pending.is_none()
+                    && self.awake
+                    && !self.input_off
+                {
+                    self.observe(&turn, id, run);
                     self.data().remember_turn(turn);
                 }
                 self.store.save()?;
@@ -554,6 +582,11 @@ impl Harness {
         {
             self.pending = None;
             return Some(Reply::silent(Card::Approval, "Request expired"));
+        }
+        match self.poll_memory() {
+            Ok(None) => {}
+            Ok(reply) => return reply,
+            Err(e) => return Some(Reply::error(e)),
         }
         while let Ok(event) = self.rx.try_recv() {
             match self.apply_event(event) {
@@ -681,6 +714,11 @@ impl Harness {
         {
             return Err("This task changed. No action taken.".into());
         }
+        if let Action::Remember(text) = &p.action
+            && self.memory.connected()
+        {
+            return self.save_approved(text.clone(), p.owner);
+        }
         let initial = self.profile().next_id;
         let outcome = self.perform(p.action);
         if let Some(owner) = p.owner {
@@ -740,6 +778,7 @@ impl Harness {
                     String::new(),
                 )
             }
+            Action::EraseMemory(preview) => self.erase_approved(preview),
             Action::Forget(needle) => {
                 let before = self.profile().facts.len();
                 self.data()
@@ -757,6 +796,7 @@ impl Harness {
                 let p = self.data();
                 p.history.clear();
                 p.chat_start = 0;
+                p.conversation += 1;
                 p.jobs.clear();
                 p.terminals.clear();
                 p.current = None;
@@ -765,7 +805,7 @@ impl Harness {
                 self.store.save()?;
                 Ok(Reply::new(
                     Card::Memory,
-                    "Conversation and task history cleared. Explicit memories kept.",
+                    "Local chat and task history cleared. Mnemosyne memories are separate.",
                 ))
             }
             Action::Skill(name, digest, goal) => {
@@ -1102,10 +1142,14 @@ impl Harness {
         self.start(job, None, self.context())
     }
     fn context(&self) -> String {
+        if !self.profile().memory_on {
+            return String::new();
+        }
         self.profile()
             .facts
             .iter()
             .rev()
+            .filter(|f| f.source == "explicit user request" && !sensitive(&normal(&f.text)))
             .take(8)
             .map(|f| clip(&f.text, 150))
             .collect::<Vec<_>>()
@@ -1457,7 +1501,7 @@ impl Harness {
         if line == "clear history" {
             return Ok(Some(self.review(
                 Action::Clear,
-                "Stop tasks and clear conversation, task and terminal history?".into(),
+                "Stop tasks and clear local chat, task and terminal history? Mnemosyne keeps its memories.".into(),
             )));
         }
         if line == "show history" || line.starts_with("search history for ") {
@@ -1559,6 +1603,9 @@ impl Harness {
     }
     pub fn hear(&mut self, raw: &str) -> Reply {
         let line = normal(raw);
+        if !self.muted && self.awake && !self.dictating && !line.is_empty() {
+            self.memory.turn += 1;
+        }
         let reply = self.route(&line, raw).unwrap_or_else(Reply::error);
         if !reply.text.is_empty()
             && !matches!(reply.card, Card::Approval | Card::Credential | Card::Error)
@@ -1629,6 +1676,10 @@ impl Harness {
             self.desktop.begin_dictation()?;
             self.awake = true;
             self.muted = false;
+            if self.data().muted {
+                self.data().muted = false;
+                self.store.save()?;
+            }
             self.dictating = true;
             self.pending = None;
             self.last_dictation.clear();
@@ -1642,6 +1693,10 @@ impl Harness {
         }
         if commands::read_back(control) {
             self.muted = false;
+            if self.data().muted {
+                self.data().muted = false;
+                self.store.save()?;
+            }
             self.awake = true;
             self.pending = None;
             return Ok(Reply::new(
@@ -1742,6 +1797,7 @@ impl Harness {
         }
         if line == "stop talking" || line == "be quiet" {
             self.stop_chat()?;
+            self.memory.interrupt();
             self.bump_speech();
             return Ok(Reply::quiet());
         }
@@ -1776,6 +1832,8 @@ impl Harness {
         ) {
             self.stop_chat()?;
             self.data().chat_start = self.profile().history.len();
+            self.data().conversation += 1;
+            self.memory.sources.clear();
             self.store.save()?;
             return Ok(Reply::new(
                 Card::Caption,
@@ -1791,25 +1849,11 @@ impl Harness {
                 "I'm BurnOS, your voice assistant. Ask a question or tell me what you want to work on.",
             ));
         }
-        if matches!(
-            line,
-            "what is my name" | "whats my name" | "do you know my name"
-        ) {
-            let name = self
-                .profile()
-                .facts
-                .iter()
-                .rev()
-                .map(|f| f.text.as_str())
-                .chain(
-                    self.profile()
-                        .recent_chat()
-                        .iter()
-                        .rev()
-                        .map(|d| d.request.as_str()),
-                )
-                .find_map(|s| normal(s).strip_prefix("my name is ").map(str::to_owned));
-            return Ok(Reply::new(Card::Memory,name.map_or_else(||"I don't know your name yet. Say remember that my name is, followed by your name.".to_owned(),|v|format!("You told me your name is {v}."))));
+        if self.memory.erasing() {
+            return Ok(Reply::silent(Card::Memory, "Finishing the memory removal…"));
+        }
+        if let Some(q) = personal::Question::parse(line) {
+            return self.ask_personal(q);
         }
         if matches!(
             line,
@@ -1842,6 +1886,9 @@ impl Harness {
             return Ok(Reply::quiet());
         }
         if let Some(r) = self.settings(line)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.memory_command(line, raw)? {
             return Ok(r);
         }
         if let Some(r) = self.records(line, raw)? {
@@ -1927,15 +1974,32 @@ impl Harness {
         self.new_job(question, Role::Talk, None, self.context())
     }
 }
-fn sensitive(line: &str) -> bool {
+pub(crate) fn sensitive(line: &str) -> bool {
     [
         "my api key is ",
-        "my password is ",
+        "password is ",
+        "password:",
+        "password=",
+        "my password ",
+        "passcode is ",
+        "secret key ",
+        "api key:",
+        "api_key=",
+        "api-key:",
+        "my api key ",
+        "access_token=",
+        "token is ",
+        "auth token ",
+        "xoxb-",
+        "xoxp-",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
         "bearer ",
         "sk-",
         "api key is ",
         "ghp_",
-        "github_pat_",
         "access token is ",
         "private key-----",
     ]
@@ -2058,7 +2122,10 @@ mod tests {
                 answer: "Nice to meet you.".into(),
             });
             assert_eq!(h.profile().recent_chat().len(), 1);
-            assert!(h.hear("What is my name?").text.contains("jules"));
+            assert_eq!(
+                h.hear("What is my name?").text,
+                "You told me, “My name is Jules.”"
+            );
             h.hear("remember that the garden is green");
             let count = h.profile().facts.len();
             assert_eq!(h.hear("Start a new conversation.").card, Card::Caption);
@@ -2312,6 +2379,23 @@ mod tests {
             assert_eq!(f.0.borrow().len(), 1);
         })
     }
+    #[test]
+    fn mute_survives_a_restart_and_unmute_reopens_conversation() {
+        let dir = fixture();
+        let mut h = open(&dir, Fake::default());
+        h.hear("mute");
+        drop(h);
+        let mut h = open(&dir, Fake::default());
+        assert!(h.muted && !h.input_off);
+        assert_eq!(h.hear("remember that my car is blue"), Reply::quiet());
+        h.hear("unmute");
+        drop(h);
+        let h = open(&dir, Fake::default());
+        assert!(!h.muted && h.profile().facts.is_empty());
+        drop(h);
+        fs::remove_dir_all(dir).unwrap()
+    }
+
     #[test]
     fn restart_isolation_and_erasure() {
         let dir = fixture();

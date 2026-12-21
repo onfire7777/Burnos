@@ -1,6 +1,7 @@
 //! A bounded, read-only Argus document. DOM values are untrusted text.
 //! No scripts, forms, browser profile, frame or subresource requests.
 mod guard;
+mod passage;
 use crate::{
     Result,
     tools::{Cancel, clip},

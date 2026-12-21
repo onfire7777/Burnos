@@ -39,6 +39,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
         || req.recollection.is_some()
         || !req.context.is_empty()
         || req.job.skill.is_some()
+        || req.passage.is_some()
         || req.job.memory_source.is_some()
         || !req.job.result_inputs.is_empty()
         || req.job.grant != Some(route.grant)

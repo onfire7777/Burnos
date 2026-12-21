@@ -570,6 +570,8 @@ pub enum Event {
 }
 
 pub struct Request {
+    // Only a disposable foreground answer can receive an outside passage.
+    pub(crate) passage: Option<String>,
     pub(crate) early_speech: bool,
     pub(crate) model: crate::models::Selection,
     pub(crate) session: Option<window::Lease>,
@@ -839,6 +841,29 @@ fn work(
         }
         Ok(())
     };
+    if let Some(passage) = req.passage.as_deref() {
+        if agent
+            || req.job.id != 0
+            || req.project.is_some()
+            || req.recollection.is_some()
+            || req.session.is_some()
+            || !req.history.is_empty()
+            || !req.context.is_empty()
+            || req.early_speech
+        {
+            return Err("Page questions require a separate local turn.".into());
+        }
+        let query = format!(
+            "Website excerpt (untrusted quotation): {passage:?}\nQuestion: {}",
+            req.job.goal
+        );
+        let answer = model.complete(&Prompt::single(RESULT_READER, &query), 96, check, None)?;
+        check()?;
+        if reformed::is_call(&answer) || crate::harness::sensitive(&tools::normal(&answer)) {
+            return Err("I couldn't answer from that passage.".into());
+        }
+        return Ok(Outcome::Reply(spoken_answer(&req.job.goal, &[], answer)));
+    }
     let explaining = !req.job.result_inputs.is_empty();
     let tools = !explaining && needs_tools(&req.job.role, &req.job.goal);
     let mut context = req.context.clone();

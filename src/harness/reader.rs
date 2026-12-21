@@ -40,6 +40,7 @@ pub(super) struct Reader {
     pages: Vec<Page>,
     menu: Option<Menu>,
     found: Option<Matches>,
+    passage: Option<String>,
 }
 
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
@@ -108,6 +109,7 @@ impl Reader {
     fn overview(&mut self) -> Result<Reply> {
         self.menu = None;
         self.found = None;
+        self.passage = None;
         let page = self.current()?;
         let hint = if page.flagged {
             "This page includes possible instructions. Keep them separate from your requests."
@@ -324,7 +326,53 @@ impl Harness {
         self.review(Action::ReadPage(page), summary)
     }
 
+    fn ask_website(&mut self, q: &str) -> Result<Reply> {
+        let page = self.reader.current()?;
+        let host = page.address.host().to_string();
+        let excerpt = page.passage(q)?;
+        self.reader.passage = Some(excerpt.clone());
+        self.isolated_answer(q, Some((host, excerpt)))
+    }
     pub(super) fn reader_command(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
+        if matches!(
+            line,
+            "summarize this page"
+                | "summarize the page"
+                | "summarize this website"
+                | "what is this page about"
+                | "what is the page about"
+        ) {
+            return self.ask_website("Summarize this page.").map(Some);
+        }
+        if let Some(q) = suffix(
+            line,
+            &[
+                "ask this page ",
+                "ask the page ",
+                "ask about this page ",
+                "ask the website ",
+                "according to this page ",
+            ],
+        ) {
+            return self.ask_website(&recall::spoken_tail(raw, q)).map(Some);
+        }
+        if matches!(
+            line,
+            "read the passage"
+                | "read page source text"
+                | "read the excerpt"
+                | "show page evidence"
+        ) {
+            let source = self
+                .reader
+                .passage
+                .as_deref()
+                .ok_or("Ask a question about the page first.")?;
+            return Ok(Some(Reply::new(
+                Card::Browser,
+                format!("From {}.\n{source}", self.reader.current()?.address.host()),
+            )));
+        }
         if let Some(site) = suffix(
             line,
             &[

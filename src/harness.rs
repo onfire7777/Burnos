@@ -594,6 +594,7 @@ impl Harness {
         let cancel = Arc::new(AtomicBool::new(false));
         self.running.insert(id, cancel.clone());
         let req = Request {
+            passage: None,
             early_speech: self.early_speech,
             model: if job.role == Role::Talk {
                 self.profile().chat_model.clone()

@@ -8,6 +8,7 @@ pub(super) struct Question {
     events: Receiver<Event>,
     cancel: Cancel,
     run: u64,
+    website: Option<String>,
 }
 
 impl Drop for Question {
@@ -66,6 +67,13 @@ impl Harness {
     }
 
     fn ask_over_playback(&mut self, text: &str) -> Result<Reply> {
+        self.isolated_answer(text, None)
+    }
+    pub(super) fn isolated_answer(
+        &mut self,
+        text: &str,
+        source: Option<(String, String)>,
+    ) -> Result<Reply> {
         if !self.available_for_question()
             || sensitive(&normal(text))
             || self.providers.contains_key(text)
@@ -85,8 +93,10 @@ impl Harness {
         job.status = Status::Running;
         let (tx, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        let (website, passage) = source.unzip();
         self.model.submit(Request {
-            early_speech: self.early_speech,
+            passage,
+            early_speech: self.early_speech && website.is_none(),
             model: self.profile().chat_model.clone(),
             session: None,
             job,
@@ -97,12 +107,21 @@ impl Harness {
             cancel: cancel.clone(),
             events: tx,
         });
+        let reading = website.is_some();
         self.question = Some(Question {
+            website,
             events,
             cancel,
             run,
         });
-        Ok(Reply::silent(Card::Caption, "Answering locally · Unsaved"))
+        Ok(Reply::silent(
+            if reading {
+                Card::Browser
+            } else {
+                Card::Caption
+            },
+            "Answering locally · Unsaved",
+        ))
     }
 
     pub(super) fn poll_question(&mut self) -> Option<Reply> {
@@ -117,7 +136,9 @@ impl Harness {
             match question.events.try_recv() {
                 Err(TryRecvError::Empty) => return None,
                 Ok(Event::Step(..)) => continue,
-                Ok(Event::Opening(0, run, words)) if run == attempt && self.early_speech => {
+                Ok(Event::Opening(0, run, words))
+                    if run == attempt && self.early_speech && question.website.is_none() =>
+                {
                     let mut r = Reply::new(Card::Caption, words);
                     r.delivery = speaker::Delivery::Opening(0, run);
                     return Some(r);
@@ -129,6 +150,11 @@ impl Harness {
                     answer,
                     ..
                 }) if run == attempt => {
+                    if let Some(host) = question.website.as_deref() {
+                        let r = Reply::new(Card::Browser, format!("From {host}. {answer}"));
+                        self.question.take();
+                        return Some(self.keep(r));
+                    }
                     self.question.take();
                     let mut r = Reply::new(Card::Caption, answer);
                     if self.early_speech {
@@ -139,7 +165,14 @@ impl Harness {
                 // Fail closed on an invalid response. In particular, no
                 // model output from this channel can become a tool proposal.
                 _ => {
+                    let page = question.website.is_some();
                     self.question.take();
+                    if page {
+                        return Some(Reply::new(
+                            Card::Browser,
+                            "I couldn't answer from that page. Say read the passage.",
+                        ));
+                    }
                     return Some(Reply::silent(Card::Caption, "I paused. Please ask again."));
                 }
             }
@@ -212,6 +245,7 @@ mod tests {
         fixture(|h| {
             let (tx, events) = mpsc::channel();
             h.question = Some(Question {
+                website: None,
                 run: 1,
                 events,
                 cancel: Arc::new(AtomicBool::new(false)),

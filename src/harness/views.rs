@@ -19,6 +19,7 @@ pub enum View {
         total: usize,
     },
     Controls(crate::desktop::Controls),
+    Grid(crate::desktop::Grid),
     Folders(FolderPage),
     Apps(FolderPage),
     Tasks(TaskPage),

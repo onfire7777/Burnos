@@ -12,6 +12,9 @@ pub(super) fn display(page: Controls) -> Reply {
 impl Harness {
     pub(super) fn control_command(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
         let plain = commands::polite(line);
+        if let Some(r) = self.grid_command(plain)? {
+            return Ok(Some(r));
+        }
         if matches!(
             plain,
             "show controls"
@@ -126,5 +129,123 @@ impl Harness {
             Card::Desktop,
             self.desktop.perform(&proposal)?,
         )))
+    }
+}
+
+fn grid_number(s: &str) -> Result<usize> {
+    let n = match s {
+        "top left" | "upper left" => 1,
+        "top" | "top middle" | "top center" | "too" | "to" => 2,
+        "top right" | "upper right" => 3,
+        "middle left" | "left" | "for" => 4,
+        "center" | "centre" | "middle" => 5,
+        "middle right" | "right" => 6,
+        "bottom left" | "lower left" => 7,
+        "bottom" | "bottom middle" | "bottom center" | "ate" => 8,
+        "bottom right" | "lower right" => 9,
+        _ => number(s)
+            .filter(|n| (1..=9).contains(n))
+            .ok_or("Say a square from one to nine.")? as usize,
+    };
+    Ok(n)
+}
+impl Harness {
+    fn grid_command(&mut self, s: &str) -> Result<Option<Reply>> {
+        use crate::desktop::Button;
+        let display = |grid: crate::desktop::Grid| {
+            let mut r = Reply::new(
+                Card::Desktop,
+                if grid.depth == 1 {
+                    "Window grid. Say zoom into five, click square two, or hide grid.".to_owned()
+                } else {
+                    format!(
+                        "Level {}. Say zoom into a number, click a square, or grid back.",
+                        grid.depth
+                    )
+                },
+            );
+            r.view = View::Grid(grid);
+            r
+        };
+        if matches!(
+            s,
+            "hide grid" | "hide the grid" | "clear grid" | "cancel grid" | "exit grid"
+        ) {
+            self.desktop.hide_grid();
+            return Ok(Some(Reply::silent(Card::Desktop, "Grid closed.")));
+        }
+        if matches!(
+            s,
+            "show grid"
+                | "show the grid"
+                | "mouse grid"
+                | "open grid"
+                | "show mouse grid"
+                | "reset grid"
+                | "show the mouse grid"
+                | "number the screen"
+        ) {
+            return self.desktop.show_grid().map(display).map(Some);
+        }
+        if matches!(
+            s,
+            "grid back" | "zoom out one level" | "back one grid level"
+        ) {
+            return self.desktop.navigate_grid(None).map(display).map(Some);
+        }
+        let active = self.desktop.has_grid();
+        if let Some(n) = suffix(
+            s,
+            &[
+                "zoom into square ",
+                "zoom in on square ",
+                "zoom to square ",
+                "grid square ",
+                "grid ",
+            ],
+        )
+        .or_else(|| {
+            if active {
+                suffix(
+                    s,
+                    &["zoom into ", "zoom in on ", "zoom to ", "square ", "cell "],
+                )
+                .or_else(|| number(s).map(|_| s))
+            } else {
+                None
+            }
+        }) {
+            return self
+                .desktop
+                .navigate_grid(Some(grid_number(n)?))
+                .map(display)
+                .map(Some);
+        }
+        for (verb, button) in [
+            ("click ", Button::Left),
+            ("right click ", Button::Right),
+            ("right-click ", Button::Right),
+            ("double click ", Button::Double),
+            ("double-click ", Button::Double),
+        ] {
+            if let Some(place) = s.strip_prefix(verb)
+                && let Some(square) = suffix(
+                    place,
+                    &["grid square ", "on square ", "square ", "grid ", "cell "],
+                )
+                .or_else(|| (active && grid_number(place).is_ok()).then_some(place))
+            {
+                let proposal = self.desktop.grid_click(grid_number(square)?, button)?;
+                let msg = proposal.summary();
+                if self.desktop.preview_only {
+                    return Ok(Some(Reply::new(
+                        Card::Desktop,
+                        format!("Preview only. {msg}"),
+                    )));
+                }
+                return Ok(Some(self.review(Action::Desktop(proposal), msg)));
+            }
+        }
+        Ok(None)
     }
 }

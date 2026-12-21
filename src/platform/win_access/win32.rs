@@ -280,3 +280,68 @@ impl Foreground {
         Ok(if zoom { "Sent zoom." } else { "Sent scroll." }.into())
     }
 }
+
+impl Foreground {
+    pub fn hit(&self, p: crate::desktop::Point) -> Result<(HWND, isize)> {
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT},
+            Graphics::Gdi::ScreenToClient,
+        };
+        self.check()?;
+        let mut xy = POINT { x: p.x, y: p.y };
+        let mut rc = RECT::default();
+        let mut pid = 0;
+        // SAFETY: borrowed HWNDs, stack-allocated outputs. Refuse chrome,
+        // disabled controls, occlusion by another window, and any different PID.
+        unsafe {
+            let handle = WindowFromPoint(xy);
+            if handle.is_null()
+                || GetAncestor(handle, GA_ROOT) != self.window
+                || GetWindowThreadProcessId(handle, &mut pid) == 0
+                || pid != self.pid as u32
+                || IsWindowEnabled(handle) == 0
+                || IsWindowVisible(handle) == 0
+                || ScreenToClient(handle, &mut xy) == 0
+                || GetClientRect(handle, &mut rc) == 0
+                || !(rc.left..rc.right).contains(&xy.x)
+                || !(rc.top..rc.bottom).contains(&xy.y)
+            {
+                return Err(CHANGED.into());
+            }
+            let x = i16::try_from(xy.x)?;
+            let y = i16::try_from(xy.y)?;
+            let offset = ((y as u16 as u32) << 16) | (x as u16 as u32);
+            Ok((handle, offset as isize))
+        }
+    }
+    pub fn click_at(
+        &self,
+        p: crate::desktop::Point,
+        handle: HWND,
+        offset: isize,
+        ticket: &Ticket,
+    ) -> Result<String> {
+        use crate::desktop::Button;
+        if self.hit(p)? != (handle, offset) || !ticket.start() {
+            return Err(CHANGED.into());
+        }
+        let (down, up, flag) = if p.button == Button::Right {
+            (WM_RBUTTONDOWN, WM_RBUTTONUP, 2)
+        } else {
+            (WM_LBUTTONDOWN, WM_LBUTTONUP, 1)
+        };
+        // SAFETY: only scalar client coordinates and button masks, addressed
+        // to the child we just rechecked. No global cursor or focus change.
+        unsafe {
+            if PostMessageW(handle, down, flag, offset) == 0
+                || PostMessageW(handle, up, 0, offset) == 0
+                || (p.button == Button::Double
+                    && (PostMessageW(handle, WM_LBUTTONDBLCLK, 1, offset) == 0
+                        || PostMessageW(handle, up, 0, offset) == 0))
+            {
+                return Err(UNKNOWN.into());
+            }
+        }
+        Ok("Sent the click to the selected window.".into())
+    }
+}

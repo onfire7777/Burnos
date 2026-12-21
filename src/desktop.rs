@@ -1,7 +1,9 @@
 //! Keep the target stable from proposal to dispatch. Only this layer can grant input.
 use crate::{Result, tools::clip};
 mod controls;
+mod grid;
 pub use controls::{Controls, Resolution};
+pub use grid::{Button, Grid, Point};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub pid: i32,
@@ -18,6 +20,7 @@ pub enum Command {
     Type(String),
     Press(String),
     Click(String),
+    Point(Point),
 }
 impl Command {
     pub fn parse(s: &str, raw: &str) -> Option<Self> {
@@ -94,6 +97,13 @@ impl Proposal {
                 }
             }
             Command::Press(t) => format!("Press {t}"),
+            Command::Point(p) => format!(
+                "{} the center of square {} at {}, {}",
+                p.button.verb(),
+                p.cell,
+                p.x,
+                p.y
+            ),
             x => format!("{x:?}"),
         };
         format!("{verb} in “{}”?", self.target.window)
@@ -126,6 +136,12 @@ pub struct Marker {
     pub bounds: Bounds,
 }
 pub trait Backend {
+    fn window_bounds(&mut self, _t: &Target) -> Result<Bounds> {
+        Err("This window has no grid available.".into())
+    }
+    fn pin_point(&mut self, _t: &Target, _point: Point) -> Result<()> {
+        Err("Cannot confirm that location.".into())
+    }
     fn locations(&mut self, _t: &Target, _indices: &[usize]) -> Result<Vec<Option<Bounds>>> {
         Ok(vec![])
     }
@@ -140,6 +156,7 @@ pub struct Desktop {
     dictation: Option<Target>,
     generation: u64,
     listing: Option<controls::Listing>,
+    grid: Option<grid::Navigation>,
 }
 impl Desktop {
     pub fn new(backend: impl Backend + 'static, preview_only: bool) -> Self {
@@ -150,6 +167,7 @@ impl Desktop {
             dictation: None,
             generation: 0,
             listing: None,
+            grid: None,
         }
     }
     pub(crate) fn with_launcher(mut self, launch: crate::platform::applications::Launch) -> Self {
@@ -185,6 +203,11 @@ impl Desktop {
         self.invalidate_list();
         if self.preview_only {
             return Err("Preview only. No input sent.".into());
+        }
+        if let Command::Point(point) = p.command
+            && self.backend.window_bounds(&p.target)? != point.window
+        {
+            return Err("The window moved. Say show grid.".into());
         }
         if self.backend.focus()? != p.target {
             return Err("Focus changed. No input sent.".into());

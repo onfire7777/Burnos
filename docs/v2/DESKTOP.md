@@ -47,6 +47,12 @@ Say **“Number the buttons”**, **“Highlight Save”** or **“Point to the 
 - These voice requests stay local. They can display and speak private titles or labels near other people. The list and direct typing request stay out of normal chat history and Mnemosyne. A model can separately propose a named desktop action for review. It cannot choose an index from this voice list.
 - Scroll, tab navigation and zoom commands act on the verified front target without a separate approval. Key presses, one-shot typing and clicks use a review. A submitted OS action does not establish that a form finished saving or a remote operation succeeded.
 
+## Pointing at a canvas
+
+Say “Show grid” to place a three by three guide over the front window. Say “Zoom into five” to subdivide its center, “Grid back” to go up one level or “Hide grid” to dismiss it. Say “Click square seven”, “Double click square seven” or “Right click square seven” and review the action. Each cell targets its midpoint. BurnOS rechecks the window, bounds and target before dispatch. Moving to a different window, resizing it or leaving the grid idle for 25 seconds invalidates the selection. Prefer a named control when it is available. A canvas can redraw within the same bounds.
+
+The [OpenSkyDrive grid](https://github.com/OpenSkyDrive/openskydrive/tree/4c9cf94161d269be00ad39b0f9fd826a53b798ab) informed the voice interaction. BurnOS divides the window in [Rust](../../src/desktop/grid.rs) without capturing or uploading its pixels.
+
 ## Verification
 
 ```sh

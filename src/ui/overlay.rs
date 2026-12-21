@@ -14,6 +14,10 @@ pub(crate) enum Overlay {
     #[default]
     Hidden,
     Caption(String),
+    Grid {
+        at: Instant,
+        grid: crate::desktop::Grid,
+    },
     Numbers {
         at: Instant,
         labels: Vec<Marker>,
@@ -26,6 +30,12 @@ impl Overlay {
         mode: Presentation,
         desktop: &mut crate::desktop::Desktop,
     ) -> Self {
+        if let View::Grid(grid) = r.view {
+            return Self::Grid {
+                at: Instant::now(),
+                grid,
+            };
+        }
         if let View::Controls(page) = &r.view {
             let labels = desktop.markers(page);
             if !labels.is_empty() {
@@ -46,12 +56,16 @@ impl Overlay {
         Self::Hidden
     }
     pub fn stale(&self, front: impl FnOnce(i32) -> bool) -> bool {
+        if let Self::Grid { at, grid } = self {
+            return at.elapsed() > Duration::from_secs(25) || !front(grid.pid);
+        }
         matches!(self,Self::Numbers{at,labels} if at.elapsed()>Duration::from_secs(8) ||
             labels.first().is_none_or(|m|!front(m.pid)))
     }
     pub fn paint(&self, painter: &Painter, screen: Bounds, scale: f32) -> Vec<Label> {
         match self {
             Overlay::Hidden => vec![],
+            Overlay::Grid { grid, .. } => grid_labels(painter.face, *grid, scale),
             Overlay::Caption(text) => vec![caption(painter.face, text, screen, scale)],
             Overlay::Numbers { labels, .. } => labels
                 .iter()
@@ -176,6 +190,69 @@ fn marker(face: &Font, m: &Marker, scale: f32) -> Label {
         y: b.y - ((pad + 4.) * unit).round() as i32,
         image,
     }
+}
+
+/// Narrow strips and small targets avoid allocating a full-display buffer.
+/// Coordinates are in the same units as the native hit test. Keep the
+/// actual click point free of number labels.
+fn grid_labels(face: &Font, grid: crate::desktop::Grid, scale: f32) -> Vec<Label> {
+    let mut labels = Vec::with_capacity(26);
+    let b = grid.area;
+    let unit = units(scale);
+    let w = b.w as f32 / unit;
+    let h = b.h as f32 / unit;
+    for i in 0..=3 {
+        let mut row = surface(w, 2., scale);
+        row.rect([0., 0., w, 2.], 0., [6, 19, 38], 143);
+        row.rect([0., 0., w, 1.], 0., ICE, 209);
+        labels.push(Label {
+            x: b.x,
+            y: b.y + i * b.h / 3,
+            image: row,
+        });
+        let mut col = surface(2., h, scale);
+        col.rect([0., 0., 2., h], 0., [6, 19, 38], 143);
+        col.rect([0., 0., 1., h], 0., ICE, 209);
+        labels.push(Label {
+            x: b.x + i * b.w / 3,
+            y: b.y,
+            image: col,
+        });
+    }
+    for i in 1..=9 {
+        let Some(cell) = b.cell(i) else { continue };
+        let (cx, cy) = cell.center();
+        let number = i.to_string();
+        let size = ((cell.w.min(cell.h) as f32 / unit) * 0.45).clamp(7., 33.);
+        let mut image = surface(size, size, scale);
+        image.rect([0., 0., size, size], size / 3., [8, 17, 36], 232);
+        image.rect([1., 1., size - 2., size - 2.], size / 3., ICE, 233);
+        let font_size = size * 0.62;
+        draw(
+            face,
+            &mut image,
+            &number,
+            [(size - width(face, &number, font_size)) / 2., size * 0.72],
+            font_size,
+            [8, 24, 43],
+        );
+        let x = cx - (size * unit * 0.5) as i32;
+        let y = cy
+            - (size * unit) as i32
+            - ((5. * unit) as i32).min((cell.h / 2 - ((size * unit) as i32)).max(0));
+        labels.push(Label { x, y, image });
+        if cell.h as f32 > size * unit * 2.5 {
+            let mut dot = surface(7., 7., scale);
+            dot.rect([0., 0., 7., 7.], 3.5, [9, 21, 35], 245);
+            dot.rect([1.5, 1.5, 4., 4.], 2., ICE, 255);
+            labels.push(Label {
+                x: cx - (3.5 * unit).round() as i32,
+                y: cy - (3.5 * unit).round() as i32,
+                image: dot,
+            });
+        }
+    }
+    labels
 }
 
 #[cfg(test)]

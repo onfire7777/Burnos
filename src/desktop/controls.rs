@@ -253,6 +253,7 @@ impl Desktop {
         self.invalidate_list();
         let target = self.available()?;
         match &command {
+            Command::Point(_) => return Err("Say show grid first.".into()),
             Command::Type(text) => {
                 if !target.editable {
                     return Err("Choose an editable text field first.".into());
@@ -289,6 +290,7 @@ impl Desktop {
     }
     pub(super) fn invalidate_list(&mut self) {
         self.listing = None;
+        self.grid = None;
         self.generation = self.generation.wrapping_add(1);
     }
 }

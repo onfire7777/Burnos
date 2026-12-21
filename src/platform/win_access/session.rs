@@ -29,6 +29,7 @@ use windows::{
     core::BSTR,
 };
 
+mod grid;
 type Node = IUIAutomationElement;
 const CHANGED: &str = "Focus changed or protected. No input sent.";
 const STALE: &str = "The control changed. Ask again to use the new control.";
@@ -78,6 +79,7 @@ pub(super) struct Session {
     cache: IUIAutomationCacheRequest,
     bound: Option<Binding>,
     controls: Option<Vec<Control>>,
+    pinned: Option<grid::Hit>,
 }
 
 impl Session {
@@ -113,11 +115,13 @@ impl Session {
                 cache,
                 bound: None,
                 controls: None,
+                pinned: None,
             })
         }
     }
 
     pub fn clear(&mut self) {
+        self.pinned = None;
         self.controls = None;
         self.bound = None;
     }
@@ -261,6 +265,7 @@ impl Session {
             .is_none_or(|old| old.target != next.target)
         {
             self.controls = None;
+            self.pinned = None;
         }
         let target = next.target.clone();
         self.bound = Some(next);
@@ -407,6 +412,7 @@ impl Session {
         let t = &proposal.target;
         let b = self.bound(t)?;
         let answer = match &proposal.command {
+            Command::Point(p) => self.click_at(t, *p, ticket)?,
             Command::Click(name) => {
                 let previous = self.controls.as_deref().ok_or(STALE)?;
                 let controls = self.tree(b, ticket)?;

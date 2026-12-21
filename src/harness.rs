@@ -1842,6 +1842,9 @@ impl Harness {
         {
             self.desktop.dismiss_controls();
         }
+        if !line.is_empty() && !matches!(reply.view, View::Grid(_)) {
+            self.desktop.hide_grid();
+        }
         if !self.replaying && !line.is_empty() && !recall::sources_command(&line) {
             self.memory.clear_selection();
         }

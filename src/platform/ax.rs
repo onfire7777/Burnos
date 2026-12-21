@@ -17,6 +17,7 @@ mod fixture;
 #[cfg(debug_assertions)]
 pub use fixture::test_local_controls;
 
+mod grid;
 mod selection;
 use selection::Selection;
 
@@ -168,6 +169,7 @@ pub struct Native {
     epoch: u64,
     selection: Option<Selection>,
     targets: Vec<(String, Owned)>,
+    pinned: Option<grid::Hit>,
 }
 impl Native {
     fn tree(&self) -> Result<Vec<(String, Owned)>> {
@@ -324,6 +326,20 @@ impl Backend for Native {
             .map(|(label, _)| label.clone())
             .collect())
     }
+    fn window_bounds(&mut self, t: &Target) -> Result<crate::desktop::Bounds> {
+        if t.secure || self.focus()? != *t {
+            return Err("Focus changed or protected.".into());
+        }
+        self.window
+            .as_ref()
+            .and_then(Owned::bounds)
+            .ok_or_else(|| "Unable to locate that window.".into())
+    }
+    fn pin_point(&mut self, t: &Target, p: crate::desktop::Point) -> Result<()> {
+        self.pinned = None;
+        self.pinned = Some(self.hit(t, p)?);
+        Ok(())
+    }
     fn locations(
         &mut self,
         t: &Target,
@@ -353,6 +369,7 @@ impl Backend for Native {
         }
         let pid = p.target.pid;
         match &p.command {
+            Command::Point(pick) => self.click_at(&p.target, *pick),
             Command::Click(label) => self.click(&p.target, label, p.selected_index()),
             Command::Type(text) => {
                 if !p.target.editable {
@@ -486,6 +503,7 @@ impl Native {
                 _ => true,
             }
         {
+            self.pinned = None;
             self.epoch = self.epoch.wrapping_add(1);
             self.targets.clear();
         }

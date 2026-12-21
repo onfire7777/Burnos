@@ -240,6 +240,7 @@ impl Harness {
     pub(super) fn keep(&mut self, mut reply: Reply) -> Reply {
         if matches!(reply.delivery, speaker::Delivery::Opening(..))
             || reply.text.is_empty()
+            || matches!(reply.view, View::Grid(_))
             || matches!(reply.card, Card::Approval | Card::Credential | Card::Error)
         {
             return reply;

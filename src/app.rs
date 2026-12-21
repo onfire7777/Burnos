@@ -68,6 +68,9 @@ impl App {
     fn show(&mut self, r: Reply) {
         self.menu_open = false;
         let mode = self.h.profile().presentation;
+        if !matches!(r.view, crate::harness::View::Grid(_)) {
+            self.h.desktop.hide_grid();
+        }
         self.overlay = Overlay::from_reply(&r, mode, &mut self.h.desktop);
         self.overlay_changed = true;
         if !self.testing
@@ -94,6 +97,11 @@ impl App {
             | Card::Credential => 30,
             Card::Terminal | Card::Task | Card::Note => 18,
             _ => (r.text.chars().count() / 12 + 3).clamp(4, 20),
+        };
+        let seconds = if matches!(r.view, crate::harness::View::Grid(_)) {
+            25
+        } else {
+            seconds
         };
         self.until = Instant::now() + Duration::from_secs(seconds as u64);
         self.reply = (!r.text.is_empty()).then_some(r);
@@ -533,6 +541,7 @@ pub fn run(options: Launch) -> Result<()> {
             if (app.reply.is_none() && !matches!(app.overlay, Overlay::Hidden))
                 || app.overlay.stale(|pid| window.in_front(pid))
             {
+                app.h.desktop.hide_grid();
                 app.overlay = Overlay::Hidden;
                 app.overlay_changed = true;
             }
@@ -540,6 +549,7 @@ pub fn run(options: Launch) -> Result<()> {
                 app.overlay_changed = false;
                 if let Err(err) = window.present_overlay(&app.overlay, &painter) {
                     eprintln!("Returning to the orb. Overlay unavailable. {err}");
+                    app.h.desktop.hide_grid();
                     app.overlay = Overlay::Hidden;
                     let _ = window.present_overlay(&app.overlay, &painter);
                 }

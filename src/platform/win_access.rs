@@ -140,6 +140,14 @@ impl Backend for Native {
         let target = target.clone();
         self.call(move |session, ticket| session.labels(ticket, &target))
     }
+    fn window_bounds(&mut self, t: &Target) -> Result<crate::desktop::Bounds> {
+        let t = t.clone();
+        self.call(move |session, ticket| session.window_bounds(&t, ticket))
+    }
+    fn pin_point(&mut self, t: &Target, p: crate::desktop::Point) -> Result<()> {
+        let t = t.clone();
+        self.call(move |session, ticket| session.pin_point(&t, p, ticket))
+    }
     fn locations(
         &mut self,
         target: &Target,

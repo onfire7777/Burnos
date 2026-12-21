@@ -14,3 +14,7 @@ pub enum Gesture {
 mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::Window;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::Window;

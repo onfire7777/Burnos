@@ -17,15 +17,15 @@ pub fn hash_file(path: &Path) -> Result<String> {
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
+#[cfg(any(target_os = "macos", windows))]
+pub mod app;
 pub mod brain;
 pub mod commands;
 pub mod desktop;
 pub mod harness;
 pub mod orb;
+pub mod platform;
 pub mod store;
 pub mod tools;
 pub mod ui;
-pub mod platform;
 pub mod voice;
-#[cfg(target_os="macos")]
-pub mod app;

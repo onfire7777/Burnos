@@ -101,10 +101,15 @@ impl Pages {
 
 impl Pending {
     pub(super) fn new(action: Action, summary: String) -> Self {
+        let deadline = if matches!(action, Action::Clarify(_)) {
+            60
+        } else {
+            30
+        };
         Self {
             action,
             owner: None,
-            expires: Instant::now() + Duration::from_secs(30),
+            expires: Instant::now() + Duration::from_secs(deadline),
             words: String::new(),
             pages: Pages::new(Reply::new(Card::Approval, summary)),
         }
@@ -214,6 +219,10 @@ impl Pending {
     }
 
     pub(super) fn present(&mut self, last: &mut String) -> Reply {
+        if let Action::Clarify(q) = &self.action {
+            self.words.clear();
+            return q.reply(self.owner);
+        }
         let mut reply = self.pages.render();
         let prompt = if matches!(reply.view, View::Page { more: true, .. }) {
             self.words.clear();
@@ -240,7 +249,7 @@ impl Harness {
     pub(super) fn keep(&mut self, mut reply: Reply) -> Reply {
         if matches!(reply.delivery, speaker::Delivery::Opening(..))
             || reply.text.is_empty()
-            || matches!(reply.view, View::Grid(_))
+            || matches!(reply.view, View::Grid(_) | View::Question { .. })
             || matches!(reply.card, Card::Approval | Card::Credential | Card::Error)
         {
             return reply;
@@ -265,7 +274,10 @@ impl Harness {
                 )?;
                 return Ok(Some(Reply::silent(Card::Approval, "Request expired")));
             }
-            if review.pages.move_to(dir) && !matches!(dir, Move::Repeat) {
+            if !matches!(review.action, Action::Clarify(_))
+                && review.pages.move_to(dir)
+                && !matches!(dir, Move::Repeat)
+            {
                 // Advancing through the review starts a new reading interval.
                 // No authority exists while another page remains unread.
                 review.expires = Instant::now() + Duration::from_secs(30);

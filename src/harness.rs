@@ -1,6 +1,7 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
 mod applications;
 mod browser;
+mod clarify;
 mod controls;
 mod conversation;
 mod foreground;
@@ -124,6 +125,8 @@ impl Reply {
 }
 #[derive(Clone, Debug)]
 enum Action {
+    Clarify(clarify::Question),
+    Directory(String),
     Edit(Edit),
     Project(projects::Change),
     Visit(crate::web::Site),
@@ -634,9 +637,22 @@ impl Harness {
         } else if let Some(route) = remote {
             brain::remote(req, route);
         } else if job.role == Role::Agent
+            && job.answers.is_empty()
+            && req.context.is_empty()
+            && job.result_inputs.is_empty()
+            && let Some(name) = clarify::folder_name(&job.goal)
+        {
+            let _ = self.tx.send(Event::Propose {
+                id: job.id,
+                run: job.run,
+                tool: brain::Tool::Mkdir { name },
+                trace: vec!["Project folder request".into()],
+            });
+        } else if job.role == Role::Agent
             && job.memory_source.is_none()
             && job.result_inputs.is_empty()
             && (job.skill.is_none() || req.context.is_empty())
+            && job.answers.is_empty()
             && providers::local_read(&task)
         {
             std::thread::spawn(move || {
@@ -758,8 +774,15 @@ impl Harness {
                 }
                 job.status = Status::Review;
                 Self::record_evidence(job, trace);
-                job.progress = "Awaiting review".into();
-                job.result = "Awaiting review. Resume the task if the request expired.".into();
+                let question = matches!(tool, brain::Tool::Clarify { .. })
+                    || matches!(&tool,brain::Tool::Mkdir{name} if name.is_empty());
+                job.progress = if question {
+                    "Waiting for your answer"
+                } else {
+                    "Awaiting review"
+                }
+                .into();
+                job.result = format!("{}. Resume the task if the request expired.", job.progress);
                 let child = job.parent.is_some();
                 if self.pending.is_some()
                     || self.muted
@@ -776,12 +799,22 @@ impl Harness {
                     return Ok(None);
                 }
                 self.store.save()?;
-                match self.propose_tool(tool, child) {
+                let proposal = match tool {
+                    brain::Tool::Clarify { question, choices } => clarify::Question::for_task(
+                        self.select(Some(id), false)?,
+                        &question,
+                        choices,
+                    )
+                    .map(|q| (Action::Clarify(q), String::new())),
+                    tool => self.propose_tool(tool, child),
+                };
+                match proposal {
                     Ok((action, summary)) => {
-                        let reply = self.review(action, format!("Task {id}. {summary}"));
-                        if let Some(p) = self.pending.as_mut() {
-                            p.owner = Some((id, run))
-                        }
+                        let reply = self.review_for(
+                            action,
+                            format!("Task {id}. {summary}"),
+                            Some((id, run)),
+                        );
                         Ok(Some(reply))
                     }
                     Err(e) => {
@@ -959,6 +992,15 @@ impl Harness {
                 let cwd = self.cwd();
                 Ok(self.terminal_action(program, id, cwd, follow_up))
             }
+            Tool::Mkdir { name } if name.trim().is_empty() => Ok((
+                Action::Clarify(clarify::Question::directory()),
+                String::new(),
+            )),
+            Tool::Mkdir { name } => {
+                let name = self.prepare_directory(&name)?;
+                let msg = format!("Create the folder “{name}”?");
+                Ok((Action::Directory(name), msg))
+            }
             Tool::Write { path, content } => {
                 let edit = Edit::write(&self.workspace, path, content)?;
                 if edit.before.is_some() {
@@ -993,12 +1035,19 @@ impl Harness {
         }
     }
     fn review(&mut self, action: Action, summary: String) -> Reply {
-        let summary = if matches!(action, Action::Execute(..) | Action::Edit(_)) {
+        self.review_for(action, summary, None)
+    }
+    fn review_for(&mut self, action: Action, summary: String, owner: Option<(u64, u64)>) -> Reply {
+        let summary = if matches!(
+            action,
+            Action::Execute(..) | Action::Edit(_) | Action::Directory(_)
+        ) {
             self.in_project(summary)
         } else {
             summary
         };
         let mut request = Pending::new(action, summary);
+        request.owner = owner;
         let r = request.present(&mut self.last_challenge);
         self.pending = Some(request);
         r
@@ -1054,6 +1103,8 @@ impl Harness {
     fn perform(&mut self, action: Action) -> Result<Reply> {
         match action {
             Action::Visit(site) => self.launch(crate::platform::applications::Request::Visit(site)),
+            Action::Clarify(_) => Err("A question cannot approve an action.".into()),
+            Action::Directory(name) => self.make_directory(&name),
             Action::QuickSearch(engine) => self.set_quick_search(Some(engine)),
             Action::Project(action) => self.apply_project(action),
             Action::Remember(text) => {
@@ -1971,6 +2022,9 @@ impl Harness {
             return Ok(reply);
         }
         if self.has_pending() {
+            if let Some(r) = self.answer_question(line, raw)? {
+                return Ok(r);
+            }
             if let Some(r) = self.rename_lesson(line)? {
                 return Ok(r);
             }
@@ -2138,6 +2192,9 @@ impl Harness {
                 Card::Welcome,
                 "I'm BurnOS, your voice assistant. Ask a question or tell me what you want to work on.",
             ));
+        }
+        if let Some(reply) = self.folder_command(if prefix.is_some() { line } else { raw })? {
+            return Ok(reply);
         }
         if let Some(r) = self.project_command(line)? {
             return Ok(r);
@@ -2703,6 +2760,70 @@ mod tests {
     fn approve(h: &mut Harness) -> Reply {
         let words = h.pending.as_ref().unwrap().words.clone();
         h.hear(&words)
+    }
+    #[test]
+    fn clarify_is_one_attempt_of_one_job_and_a_choice_is_never_approval() {
+        run(|h, _| {
+            let r=model_review(h,r#"{"name":"clarify","arguments":{"question":"Which file?","choices":["notes.md","report.txt"]}}"#).unwrap();
+            assert!(matches!(r.view, View::Question { .. }));
+            assert!(!r.spoken.contains("confirm"));
+            assert!(h.pending.as_ref().unwrap().words.is_empty());
+            assert_eq!(h.hear("repeat the question"), r);
+            assert_eq!(h.hear("yes"), r);
+            assert_eq!(h.hear("option six").card, Card::Error);
+            assert!(h.hear("option two").text.contains("Continuing task 1"));
+            let job = &h.profile().jobs[0];
+            assert_eq!(job.run, 2);
+            assert_eq!(job.answers[0].1, "report.txt");
+            assert!(!h.has_pending());
+            assert!(
+                h.apply_event(Event::Propose {
+                    id: 1,
+                    run: 1,
+                    tool: brain::Tool::Delegate {
+                        goal: "count files".into()
+                    },
+                    trace: vec![]
+                })
+                .unwrap()
+                .is_none()
+            );
+            assert!(!h.has_pending());
+            h.hard_stop();
+            assert!(
+                model_review(
+                    h,
+                    r#"{"tool":"clarify","question":"What is your password?"}"#
+                )
+                .is_err()
+            );
+        })
+    }
+    #[test]
+    fn clarify_folder_name_then_create_only_after_review() {
+        run(|h, _| {
+            let r = h.hear("Can you make a new folder for me?");
+            assert!(matches!(r.view, View::Question { .. }), "{r:?}");
+            assert_eq!(h.hear("Call it ../Outside.").card, Card::Error);
+            let r = h.hear("Call it Acme Clips.");
+            assert_eq!(r.card, Card::Approval, "{r:?}");
+            let path = h.workspace.join("Acme Clips");
+            assert!(!path.exists());
+            assert_eq!(approve(h).card, Card::Project);
+            assert!(path.is_dir());
+            assert_eq!(
+                h.hear("Create a folder called Acme Clips.").card,
+                Card::Error
+            );
+            h.hear("Start a local agent to create a folder");
+            wait(h);
+            assert!(h.has_pending());
+            let r = h.hear("Name it Sample.");
+            assert_eq!(r.card, Card::Approval);
+            h.hear("cancel");
+            assert!(!h.workspace.join("Sample").exists());
+            assert_eq!(h.profile().jobs.last().unwrap().status, Status::Cancelled);
+        })
     }
     #[test]
     fn cancelling_or_dismissing_a_review_ends_the_old_authority() {

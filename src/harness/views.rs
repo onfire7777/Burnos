@@ -20,6 +20,12 @@ pub enum View {
     },
     Controls(crate::desktop::Controls),
     Grid(crate::desktop::Grid),
+    Question {
+        label: String,
+        text: String,
+        choices: Vec<String>,
+        hint: &'static str,
+    },
     Folders(FolderPage),
     Apps(FolderPage),
     Tasks(TaskPage),

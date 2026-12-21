@@ -353,6 +353,7 @@ impl Harness {
             self.halt(job.id, true, true)?;
         }
         job.goal = goal.into();
+        job.answers.clear();
         let parent = job.parent;
         let result = self.start(job, None, String::new());
         if let Err(e) = &result

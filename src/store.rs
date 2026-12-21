@@ -57,6 +57,10 @@ pub enum FollowUp {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Job {
+    /// Bound to the live attempt and provider grant. Never restore a
+    /// pending question or answer automatically after a restart.
+    #[serde(skip)]
+    pub(crate) answers: Vec<(String, String)>,
     #[serde(skip)]
     pub(crate) follow_up: Option<FollowUp>,
     pub id: u64,
@@ -109,6 +113,7 @@ impl Job {
             created: now(),
             terminal: None,
             follow_up: None,
+            answers: vec![],
             parent: None,
             batch: None,
             cwd: PathBuf::new(),

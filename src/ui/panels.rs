@@ -218,6 +218,48 @@ impl Painter {
                 self.numbered(&mut s, &page.window, page.first, &page.labels);
                 Some(s)
             }
+            View::Question {
+                label,
+                text,
+                choices,
+                hint,
+            } => {
+                let lines = wrap(self.face, text, 17., W - 2. * EDGE);
+                let y0 = lines.len() as f32 * 22. + 4.;
+                let mut s = self.sheet(
+                    scale,
+                    "Question",
+                    &fit(self.face, label, 13., 174.),
+                    ICE,
+                    y0 + choices.len() as f32 * 36. + 4.,
+                    hint,
+                );
+                for (i, line) in lines.iter().enumerate() {
+                    draw(
+                        self.face,
+                        &mut s,
+                        line,
+                        [EDGE, 65. + 22. * i as f32],
+                        17.,
+                        WHITE,
+                    );
+                }
+                for (i, value) in choices.iter().enumerate() {
+                    let y = 56. + y0 + 36. * i as f32;
+                    s.rect([EDGE, y, 24., 24.], 7., ICE, 241);
+                    draw(
+                        self.face,
+                        &mut s,
+                        &(i + 1).to_string(),
+                        [EDGE + 7., y + 17.],
+                        14.,
+                        [10, 24, 41],
+                    );
+                    let label = fit(self.face, value, 15., W - 2. * EDGE - 38.);
+                    draw(self.face, &mut s, &label, [EDGE + 35., y + 17.], 15., WHITE);
+                }
+                Some(s)
+            }
             View::Folders(page) | View::Apps(page) => {
                 let aside = if page.names.is_empty() {
                     "No matches".to_owned()

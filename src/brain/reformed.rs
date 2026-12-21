@@ -2,6 +2,10 @@
 //! tool_call_args.rs is unchanged. guard.rs is the configured error guard
 //! from hermes-agent/src/agent_loop/runtime_state.rs with module visibility.
 mod guard;
+#[expect(
+    clippy::collapsible_if,
+    reason = "Keep the upstream Rust file byte-identical for updates."
+)]
 mod tool_call_args;
 
 use super::{Result, Tool};

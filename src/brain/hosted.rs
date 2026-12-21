@@ -52,7 +52,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
     let answer = route.answer(
         if tools { AGENT } else { TALK },
         &req.history,
-        &req.job.goal,
+        &req.resolved_goal(),
         agent,
         &req.cancel,
         |text| {

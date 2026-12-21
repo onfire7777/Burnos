@@ -86,6 +86,7 @@ impl App {
                 .say(self.h.profile(), &r.spoken, preview, r.delivery)
         }
         let seconds = match r.card {
+            Card::Task if matches!(r.view, crate::harness::View::Question { .. }) => 61,
             Card::Approval if self.h.has_pending() => 31,
             Card::Welcome
             | Card::Settings

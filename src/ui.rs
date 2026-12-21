@@ -596,6 +596,7 @@ pub fn preview(dir: &Path) -> Result<()> {
         ("providers", Card::Credential, "Connect an account"),
         ("cloud", Card::Cloud, "Cloud models"),
         ("skills", Card::Skill, "Saved skills"),
+        ("question", Card::Task, "Which files should I review first?"),
         ("skill-input", Card::Skill, "Which file should I read?"),
         ("voices", Card::Voice, "Voices"),
         (
@@ -647,6 +648,12 @@ pub fn preview(dir: &Path) -> Result<()> {
                 ],
                 hint: "Say “Open folder 1” or “Use folder 1”".into(),
             }),
+            Card::Task if name == "question" => View::Question {
+                label: "Task 3".into(),
+                text: "Which files should I review first?".into(),
+                choices: vec!["Recent changes".into(), "All files in this project".into()],
+                hint: "Say “Option two”, “Answer with …” or “Cancel”",
+            },
             Card::Task => {
                 use crate::{
                     harness::{TaskPage, TaskRow},

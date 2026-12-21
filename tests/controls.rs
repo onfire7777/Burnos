@@ -17,6 +17,8 @@ struct Window {
     browser: bool,
     shortcuts: Vec<Shortcut>,
     labels_read: usize,
+    fields_read: usize,
+    focused: Vec<(String, Option<usize>)>,
     presses: Vec<usize>,
     inserted: Vec<String>,
 }
@@ -41,11 +43,21 @@ impl Backend for Fixture {
             .map(str::to_owned)
             .to_vec())
     }
+    fn fields(&mut self, _: &Target) -> Result<Vec<String>> {
+        self.0.borrow_mut().fields_read += 1;
+        Ok(["Subject", "Search", "Title", "Search", "Notes"]
+            .map(str::to_owned)
+            .to_vec())
+    }
     fn dispatch(&mut self, proposal: &Proposal) -> Result<String> {
         assert_eq!(self.focus()?, proposal.target);
         let mut w = self.0.borrow_mut();
         assert!(!w.secure);
         match &proposal.command {
+            Command::FocusField(name) => {
+                w.focused.push((name.clone(), proposal.selected_index()));
+                w.focus += 1;
+            }
             Command::Click(label) => {
                 assert_eq!(label, "apply");
                 w.presses.push(
@@ -253,5 +265,114 @@ fn agent_shortcut_uses_a_review_even_when_direct_speech_can_run_it() -> Result<(
     assert!(w.borrow().shortcuts.is_empty());
     h.hear(&approval(&prompt));
     assert_eq!(w.borrow().shortcuts, [Shortcut::NewTab]);
+    Ok(())
+}
+
+#[test]
+fn fields_and_buttons_never_borrow_each_others_numbers() -> Result<()> {
+    let dir = ProfileDir::fresh("field-choices")?;
+    let w = Rc::new(RefCell::new(Window::default()));
+    let mut h = open(&dir, &w)?;
+    let c = list(h.hear("Show text fields"));
+    assert!(c.fields);
+    assert_eq!(c.total, 5);
+    assert_eq!(c.labels[1], "Search");
+    assert_eq!(h.hear("Click control two").card, Card::Error);
+    let c = list(h.hear("Show controls"));
+    assert!(!c.fields);
+    assert_eq!(h.hear("Focus field two").card, Card::Error);
+    let c = list(h.hear("Focus the search field"));
+    assert_eq!(c.labels, ["Search", "Search"]);
+    assert!(c.fields);
+    let r = h.hear("Focus field two");
+    assert_eq!(r.card, Card::Approval, "{r:?}");
+    assert!(r.text.contains("Focus field 2") && r.text.contains("Search"));
+    assert!(w.borrow().focused.is_empty());
+    assert_eq!(h.hear(&approval(&r)).card, Card::Desktop);
+    assert_eq!(w.borrow().focused, [("search".into(), Some(3))]);
+    assert!(w.borrow().inserted.is_empty());
+    assert!(w.borrow().presses.is_empty());
+    let r = h.hear("Type Orbit");
+    assert!(w.borrow().inserted.is_empty());
+    assert_eq!(h.hear(&approval(&r)).card, Card::Desktop);
+    assert_eq!(w.borrow().inserted, ["Orbit"]);
+    assert!(h.profile().history.is_empty());
+    Ok(())
+}
+
+#[test]
+fn fields_recheck_focus_and_protection_and_respect_the_current_page() -> Result<()> {
+    let dir = ProfileDir::fresh("field-scope")?;
+    let w = Rc::new(RefCell::new(Window::default()));
+    let mut h = open(&dir, &w)?;
+    w.borrow_mut().secure = true;
+    assert_eq!(h.hear("Where can I type").card, Card::Error);
+    assert_eq!(h.hear("Focus the subject field").card, Card::Error);
+    assert_eq!(w.borrow().fields_read, 0);
+    w.borrow_mut().secure = false;
+    list(h.hear("Show fields"));
+    assert_eq!(h.hear("Focus field five").card, Card::Error);
+    list(h.hear("Show fields"));
+    assert_eq!(list(h.hear("More fields")).labels, ["Notes"]);
+    let r = h.hear("Focus field number five");
+    w.borrow_mut().focus += 1;
+    assert_eq!(h.hear(&approval(&r)).card, Card::Error);
+    let r = h.hear("Focus the subject field");
+    w.borrow_mut().secure = true;
+    assert_eq!(h.hear(&approval(&r)).card, Card::Error);
+    assert!(w.borrow().focused.is_empty());
+    w.borrow_mut().secure = false;
+    let r = h.hear("Focus field called Subject");
+    assert_eq!(h.hear(&approval(&r)).card, Card::Desktop);
+    assert_eq!(w.borrow().focused, [("subject".into(), None)]);
+    assert!(w.borrow().inserted.is_empty());
+    Ok(())
+}
+
+#[test]
+fn local_agent_uses_the_same_field_review() -> Result<()> {
+    let dir = ProfileDir::fresh("field-agent")?;
+    let w = Rc::new(RefCell::new(Window::default()));
+    let mut h = open(&dir, &w)?;
+    let r = h.hear("Start a local agent to focus the subject field");
+    assert_eq!(r.card, Card::Task, "{r:?}");
+    let prompt = h.poll().expect("local action proposal");
+    assert!(
+        prompt.text.contains("subject") && prompt.text.contains("Practice"),
+        "{prompt:?}"
+    );
+    assert!(w.borrow().focused.is_empty());
+    h.hear(&approval(&prompt));
+    assert_eq!(w.borrow().focused, [("subject".into(), None)]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_MODELS"]
+fn spoken_browser_and_field_focus() -> Result<()> {
+    let dir = ProfileDir::fresh("field-voice")?;
+    let w = Rc::new(RefCell::new(Window {
+        browser: true,
+        ..Default::default()
+    }));
+    let mut h = open(&dir, &w)?;
+    let mut say = common::spoken(|h, line| {
+        let answer = h.hear(line);
+        eprintln!("{line} → {}", answer.text);
+        answer
+    })?;
+    assert_eq!(say(&mut h, "Open a new tab.")?.card, Card::Desktop);
+    assert_eq!(w.borrow().shortcuts, [Shortcut::NewTab]);
+    assert!(list(say(&mut h, "Show text fields.")?).fields);
+    let r = say(&mut h, "Focus field two.")?;
+    assert_eq!(r.card, Card::Approval);
+    assert_eq!(say(&mut h, &approval(&r))?.card, Card::Desktop);
+    assert_eq!(w.borrow().focused, [("search".into(), Some(1))]);
+    let r = say(&mut h, "Type blue sky.")?;
+    assert_eq!(r.card, Card::Approval);
+    say(&mut h, &approval(&r))?;
+    assert_eq!(w.borrow().inserted.len(), 1);
+    assert!(w.borrow().inserted[0].to_lowercase().contains("blue sky"));
+    assert!(h.profile().history.is_empty());
     Ok(())
 }

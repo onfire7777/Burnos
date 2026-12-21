@@ -104,7 +104,8 @@ pub(super) fn direct_agent(goal: &str) -> Option<Tool> {
                     },
                     capture_after,
                 },
-                Command::Click(_)
+                Command::FocusField(_)
+                | Command::Click(_)
                 | Command::Zoom(_)
                 | Command::SwitchTab(_)
                 | Command::Shortcut(_) => {
@@ -278,11 +279,15 @@ impl Harness {
                 .find(|j| (j.id, j.run) == key)
                 .ok_or("Task expired.")?;
             job.status = Status::Review;
-            job.progress = "App opened. Awaiting a separate click review".into();
+            job.progress = "Awaiting a separate desktop review".into();
             job.result = job.progress.clone();
             if let Err(e) = self.store.save() {
                 self.pending = None;
-                self.end_chain(key, Status::Paused, "Stopped before the click.".into());
+                self.end_chain(
+                    key,
+                    Status::Paused,
+                    "Stopped before the next desktop action.".into(),
+                );
                 return Err(e);
             }
         } else if let Some(receipt) = flight.receipt {
@@ -301,7 +306,7 @@ impl Harness {
                     ..
                 })) => (
                     Status::Paused,
-                    "Several controls matched. No click was sent.",
+                    "Several controls matched. Choose a specific target.",
                 ),
                 _ => (
                     Status::Unconfirmed,

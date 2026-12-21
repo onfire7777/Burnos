@@ -23,12 +23,16 @@ pub enum Command {
     Type(String),
     Press(String),
     Click(String),
+    FocusField(String),
     Point(Point),
 }
 impl Command {
     pub fn parse(s: &str, raw: &str) -> Option<Self> {
         if let Some(shortcut) = Shortcut::parse(s) {
             return Some(Self::Shortcut(shortcut));
+        }
+        if let Some(field) = field_request(s) {
+            return Some(Self::FocusField(field.to_owned()));
         }
         Some(match s {
             "scroll up" => Self::Scroll(5),
@@ -68,6 +72,17 @@ impl Command {
         })
     }
 }
+fn field_request(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix("focus ")?.trim_start_matches("the ");
+    let name = rest
+        .strip_prefix("text field ")
+        .or_else(|| rest.strip_prefix("field "))
+        .map(|s| s.strip_prefix("called ").unwrap_or(s))
+        .or_else(|| rest.strip_suffix(" text field"))
+        .or_else(|| rest.strip_suffix(" field"))?;
+    (!name.trim().is_empty()).then_some(name)
+}
+
 #[derive(Debug, Clone)]
 pub struct Proposal {
     pub target: Target,
@@ -94,6 +109,13 @@ impl Proposal {
     pub fn summary(&self) -> String {
         let verb = match &self.command {
             Command::Type(t) => format!("Type “{t}”"),
+            Command::FocusField(t) => {
+                if let Some(s) = &self.selected {
+                    format!("Focus field {}, “{}”", s.number, s.label)
+                } else {
+                    format!("Focus the “{t}” field")
+                }
+            }
             Command::Click(t) => {
                 if let Some(s) = &self.selected {
                     let specific = if s.count > 1 {
@@ -167,6 +189,10 @@ pub trait Backend {
     }
     fn focus(&mut self) -> Result<Target>;
     fn labels(&mut self, t: &Target) -> Result<Vec<String>>;
+    /// Only public editor labels. A field's value must never be a fallback name.
+    fn fields(&mut self, _target: &Target) -> Result<Vec<String>> {
+        Err("This app doesn't expose editable fields.".into())
+    }
     /// After invalidating prior proposals, sample an entirely new control tree.
     fn refresh(&mut self, target: &Target) -> Result<Vec<String>> {
         self.labels(target)

@@ -621,6 +621,7 @@ pub fn preview(dir: &Path) -> Result<()> {
             "Captain. Every local answer. Short answers.",
         ),
         ("controls", Card::Desktop, "Review · Calendar"),
+        ("fields", Card::Desktop, "Text fields"),
         ("page-controls", Card::Browser, "Page controls"),
         (
             "folders",
@@ -764,7 +765,15 @@ pub fn preview(dir: &Path) -> Result<()> {
                     ],
                 })
             }
+            Card::Desktop if name == "fields" => View::Controls(crate::desktop::Controls {
+                fields: true,
+                window: "New event".into(),
+                first: 1,
+                total: 3,
+                labels: ["Title", "Location", "Notes"].map(str::to_owned).to_vec(),
+            }),
             Card::Desktop => View::Controls(crate::desktop::Controls {
+                fields: false,
                 window: "Calendar — December".into(),
                 first: 1,
                 total: 9,

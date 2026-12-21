@@ -9,10 +9,26 @@ pub(in crate::harness) enum Inspect {
     Find(String),
     Changed,
     Activate(String),
+    Fields,
+    Focus(String),
 }
 impl Inspect {
     fn parse(s: &str) -> Option<Self> {
+        if let Some(Command::FocusField(name)) = Command::parse(s, s) {
+            return (!sensitive(&name)
+                && name.len() <= 96
+                && !name.contains(" then ")
+                && !name.contains(" and ")
+                && number(&name).is_none())
+            .then_some(Self::Focus(name));
+        }
         match s {
+            "show fields"
+            | "show text fields"
+            | "show me the fields"
+            | "show the text fields"
+            | "list fields"
+            | "show editable fields" => Some(Self::Fields),
             "show the controls"
             | "show controls"
             | "show buttons"
@@ -42,7 +58,7 @@ impl Inspect {
         }
     }
     fn query(&self) -> &str {
-        if let Self::Find(q) | Self::Activate(q) = self {
+        if let Self::Find(q) | Self::Activate(q) | Self::Focus(q) = self {
             q
         } else {
             ""
@@ -51,6 +67,8 @@ impl Inspect {
     pub(in crate::harness) fn hint(&self) -> String {
         match self {
             Self::Activate(name) => format!(" Then find “{name}” for a separate click review."),
+            Self::Focus(name) => format!(" Then find “{name}” for a separate focus review."),
+            Self::Fields => " Then show editable fields.".to_string(),
             Self::List => " Then show controls.".to_string(),
             Self::Find(q) => format!(" Then check for “{q}”."),
             Self::Changed => " Then check what changed.".to_string(),
@@ -186,7 +204,8 @@ impl Harness {
         let (current, labels, controls) = match self.desktop.observe(
             o.pid,
             o.check.query(),
-            matches!(o.check, Inspect::Activate(_)),
+            matches!(o.check, Inspect::Activate(_) | Inspect::Focus(_)),
+            matches!(o.check, Inspect::Fields | Inspect::Focus(_)),
         ) {
             Ok(Some(s)) => s,
             Ok(None) if now < o.expires => {
@@ -220,7 +239,20 @@ impl Harness {
                     Err(e) => Reply::error(e),
                 });
             }
-            if !matches!(o.check, Inspect::Activate(_)) {
+            if matches!(o.check, Inspect::Focus(_)) && page.total == 1 {
+                return Some(
+                    match self.desktop.propose(Command::FocusField("one".into())) {
+                        Ok(proposal) => self.review_desktop(proposal, None),
+                        Err(e) => Reply::error(e),
+                    },
+                );
+            }
+            if matches!(o.check, Inspect::Fields) {
+                self.verify_computer(format!(
+                    "Found {} editable fields in the requested app.",
+                    page.total
+                ));
+            } else if !matches!(o.check, Inspect::Activate(_) | Inspect::Focus(_)) {
                 self.verify_computer(format!(
                     "Found {} controls in the requested app.",
                     page.total
@@ -236,6 +268,9 @@ impl Harness {
         let msg = match o.check {
             Inspect::Find(q) | Inspect::Activate(q) => {
                 format!("I couldn't verify a control matching “{q}”. Say show controls.")
+            }
+            Inspect::Fields | Inspect::Focus(_) => {
+                "I couldn't identify an editable field. Say show fields or show grid.".to_string()
             }
             Inspect::Changed if o.before.is_some() => {
                 "I couldn't confirm a change in the window or controls.".to_string()
@@ -291,6 +326,7 @@ mod tests {
         changed: Cell<bool>,
         switch_during_read: Cell<bool>,
         clicks: Cell<usize>,
+        focuses: Cell<usize>,
     }
     impl Backend for Rc<TestWindow> {
         fn focus(&mut self) -> Result<Target> {
@@ -309,6 +345,13 @@ mod tests {
             }
             Ok(self.selection.get().to_owned())
         }
+        fn fields(&mut self, _: &Target) -> Result<Vec<String>> {
+            self.reads.set(self.reads.get() + 1);
+            if self.switch_during_read.get() {
+                self.pid.set(100);
+            }
+            Ok(vec!["Search".into(), "Notes".into(), "Notes".into()])
+        }
         fn labels(&mut self, _: &Target) -> Result<Vec<String>> {
             self.reads.set(self.reads.get() + 1);
             if self.switch_during_read.get() {
@@ -320,7 +363,11 @@ mod tests {
                 vec!["Save".into(), "Cancel".into()]
             })
         }
-        fn dispatch(&mut self, _: &Proposal) -> Result<String> {
+        fn dispatch(&mut self, p: &Proposal) -> Result<String> {
+            if matches!(p.command, Command::FocusField(_)) {
+                self.focuses.set(self.focuses.get() + 1);
+                return Ok("Field focused.".into());
+            }
             self.clicks.set(self.clicks.get() + 1);
             Ok("Sent".into())
         }
@@ -357,6 +404,64 @@ mod tests {
         let approval = h.poll().expect("Expected native task proposal");
         assert_eq!(approval.card, Card::Approval, "{approval:?}");
         approval
+    }
+
+    #[test]
+    fn launch_only_searches_fields_in_the_requested_app() -> Result<()> {
+        let (mut h, w) = harness()?;
+        w.pid.set(100);
+        h.hear("Open Discord and show text fields");
+        wait_for_launch(&mut h);
+        assert!(tick(&mut h).is_none());
+        assert_eq!(w.reads.get(), 0);
+        w.pid.set(42);
+        assert!(matches!(
+            tick(&mut h).unwrap().view,
+            View::Controls(Controls {
+                fields: true,
+                total: 3,
+                ..
+            })
+        ));
+        h.hear("Open Discord and focus the notes field");
+        wait_for_launch(&mut h);
+        assert!(matches!(
+            tick(&mut h).unwrap().view,
+            View::Controls(Controls {
+                fields: true,
+                total: 2,
+                ..
+            })
+        ));
+        assert!(h.pending.is_none());
+        h.hear("Focus field two");
+        w.secure.set(true);
+        let words = h.pending.as_ref().unwrap().words.clone();
+        assert_eq!(h.hear(&words).card, Card::Error);
+        assert_eq!(w.focuses.get(), 0);
+        assert_eq!(w.clicks.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn agent_checks_the_launched_app_then_requests_a_fresh_field_review() -> Result<()> {
+        let (mut h, w) = harness()?;
+        let first = start_agent(&mut h, "open Discord and focus the search field");
+        assert!(first.text.contains("separate focus"));
+        approve(&mut h);
+        wait_for_launch(&mut h);
+        let r = tick(&mut h).unwrap();
+        assert_eq!(r.card, Card::Approval);
+        assert!(r.text.contains("Search"));
+        assert_eq!(h.pending.as_ref().unwrap().owner, Some((1, 1)));
+        assert_eq!(w.focuses.get(), 0);
+        approve(&mut h);
+        assert_eq!(w.focuses.get(), 1);
+        assert_eq!(w.clicks.get(), 0);
+        let job = &h.profile().jobs[0];
+        assert_eq!(job.status, Status::Finished);
+        assert!(!job.result.contains("Search"));
+        Ok(())
     }
 
     #[test]

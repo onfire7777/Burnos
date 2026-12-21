@@ -59,10 +59,18 @@ struct Binding {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
+    Focus,
     Invoke,
     Select,
     Toggle(ToggleState),
     Expand,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    Buttons,
+    Browser,
+    Fields,
 }
 
 struct Control {
@@ -288,10 +296,10 @@ impl Session {
     }
 
     fn tree(&self, b: &Binding, ticket: &Ticket) -> Result<Vec<Control>> {
-        self.scan(b, ticket, false)
+        self.scan(b, ticket, Scan::Buttons)
     }
 
-    fn scan(&self, b: &Binding, ticket: &Ticket, browser_chrome: bool) -> Result<Vec<Control>> {
+    fn scan(&self, b: &Binding, ticket: &Ticket, scan: Scan) -> Result<Vec<Control>> {
         let mut parents = VecDeque::from([b.window.clone()]);
         let mut remaining = MAX_NODES;
         let mut controls = vec![];
@@ -324,11 +332,23 @@ impl Session {
                         continue;
                     }
                     let role = node.CachedControlType()?;
-                    if browser_chrome && role == UIA_DocumentControlTypeId {
+                    if scan == Scan::Browser && role == UIA_DocumentControlTypeId {
                         // Never use a web page's own button as the browser toolbar.
                         continue;
                     }
-                    if !node.CachedIsOffscreen()?.as_bool()
+                    if scan == Scan::Fields {
+                        if role == UIA_EditControlTypeId
+                            && !node.CachedIsOffscreen()?.as_bool()
+                            && let Some(label) = self.field_label(&node, b, ticket)?
+                        {
+                            controls.push(Control {
+                                node: node.clone(),
+                                label,
+                                role,
+                                action: Action::Focus,
+                            });
+                        }
+                    } else if !node.CachedIsOffscreen()?.as_bool()
                         && let Some(action) = action_for(&node, role)?
                         && let Some(label) = label(&node, b.os.pid)?
                     {
@@ -354,6 +374,31 @@ impl Session {
             }
         }
         Ok(controls)
+    }
+
+    fn field_label(&self, node: &Node, b: &Binding, ticket: &Ticket) -> Result<Option<String>> {
+        // SAFETY: no Value, selection, name or help text is requested on the
+        // Edit itself. A missing password property is insufficient evidence.
+        unsafe {
+            if !public_edit(node)
+                || node.CurrentProcessId()? != b.os.pid
+                || !node.CurrentIsEnabled()?.as_bool()
+                || node.CurrentIsOffscreen()?.as_bool()
+                || !node.CurrentIsKeyboardFocusable()?.as_bool()
+                || writable_value(node).is_err()
+                || self.path(node, &b.window, b.os.pid, ticket)?.1
+            {
+                return Ok(None);
+            }
+            if let Ok(caption) = node.CurrentLabeledBy()
+                && caption.CurrentControlType()? == UIA_TextControlTypeId
+                && !self.path(&caption, &b.window, b.os.pid, ticket)?.1
+                && let Some(name) = label(&caption, b.os.pid)?
+            {
+                return Ok(Some(name));
+            }
+        }
+        Ok(Some("Text field".into()))
     }
 
     fn same_control(&self, old: &Control, new: &Control) -> Result<bool> {
@@ -413,9 +458,26 @@ impl Session {
         self.controls = None;
         self.labels(ticket, target)
     }
+    pub fn fields(&mut self, ticket: &Ticket, target: &Target) -> Result<Vec<String>> {
+        // A fresh field discovery starts a new desktop generation.
+        self.controls = None;
+        self.verify(target, ticket)?;
+        let fields = self.scan(self.bound(target)?, ticket, Scan::Fields)?;
+        self.verify(target, ticket)?;
+        let labels = fields.iter().map(|c| c.label.clone()).collect();
+        self.controls = Some(fields);
+        Ok(labels)
+    }
     pub fn labels(&mut self, ticket: &Ticket, target: &Target) -> Result<Vec<String>> {
         self.verify(target, ticket)?;
         let controls = self.tree(self.bound(target)?, ticket)?;
+        if self
+            .controls
+            .as_ref()
+            .is_some_and(|c| c.iter().all(|n| n.action == Action::Focus))
+        {
+            self.controls = None;
+        }
         // A later description must not silently retarget an outstanding
         // approval to a replacement with an identical spoken label.
         if let Some(previous) = &self.controls {
@@ -479,9 +541,14 @@ impl Session {
                 b.os.shortcut(*op, ticket)?
             }
             Command::Point(p) => self.click_at(t, *p, ticket)?,
-            Command::Click(name) => {
+            Command::Click(name) | Command::FocusField(name) => {
                 let previous = self.controls.as_deref().ok_or(STALE)?;
-                let controls = self.tree(b, ticket)?;
+                let scan = if matches!(proposal.command, Command::FocusField(_)) {
+                    Scan::Fields
+                } else {
+                    Scan::Buttons
+                };
+                let controls = self.scan(b, ticket, scan)?;
                 let old = if let Some(index) = proposal.selected_index() {
                     if previous.len() != controls.len() {
                         return Err(STALE.into());
@@ -560,7 +627,7 @@ impl Session {
             return Err(CHANGED.into());
         }
         let missing = "I couldn't identify one new-tab button in the browser toolbar.";
-        let controls = self.scan(b, ticket, true)?;
+        let controls = self.scan(b, ticket, Scan::Browser)?;
         let mut matched = None;
         for control in &controls {
             if control.role != UIA_ButtonControlTypeId
@@ -603,9 +670,15 @@ impl Session {
             }
             self.verify(&b.target, ticket)?;
             // SAFETY: use the retained element itself, never a new hit by name.
-            if unsafe { node.CurrentControlType()? } != control.role
-                || label(node, b.os.pid)?.as_deref() != Some(&control.label)
-            {
+            if unsafe { node.CurrentControlType()? } != control.role {
+                return Err(STALE.into());
+            }
+            let current_label = if control.action == Action::Focus {
+                self.field_label(node, b, ticket)?
+            } else {
+                label(node, b.os.pid)?
+            };
+            if current_label.as_deref() != Some(&control.label) {
                 return Err(STALE.into());
             }
             b.os.check()?;
@@ -619,6 +692,24 @@ impl Session {
         // ran, so it never triggers another pattern or a coordinate click.
         unsafe {
             match control.action {
+                Action::Focus => {
+                    start()?;
+                    node.SetFocus().map_err(|_| UNKNOWN)?;
+                    let current = self.ui.GetFocusedElement().map_err(|_| UNKNOWN)?;
+                    let os = Foreground::current().map_err(|_| UNKNOWN)?;
+                    if os.pid != b.os.pid
+                        || os.window != b.os.window
+                        || !self.same(node, &current)?
+                        || !public_edit(&current)
+                        || !current.CurrentHasKeyboardFocus()?.as_bool()
+                        || os.edit()? == Edit::Protected
+                    {
+                        return Err(
+                            "I couldn't verify focus. Check the field before typing.".into()
+                        );
+                    }
+                    Ok("Field focused. Say type, then the text.".into())
+                }
                 Action::Invoke => {
                     let p = node
                         .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?;

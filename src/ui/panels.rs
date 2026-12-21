@@ -304,17 +304,34 @@ impl Painter {
             View::Controls(page) => {
                 let hi = (page.first + page.labels.len()).saturating_sub(1);
                 let aside = format!("{}–{} of {}", page.first, hi, page.total);
-                let tail = if page.more() {
+                let tail = if page.fields {
+                    if page.more() {
+                        "More fields"
+                    } else if page.first > 1 {
+                        "Previous fields"
+                    } else {
+                        "Show fields"
+                    }
+                } else if page.more() {
                     "More controls"
                 } else if page.first > 1 {
                     "Previous controls"
                 } else {
                     "Show controls"
                 };
-                let footer = format!("Say “Click control {}” or “{tail}”", page.first);
+                let verb = if page.fields {
+                    "Focus field"
+                } else {
+                    "Click control"
+                };
+                let footer = format!("Say “{verb} {}” or “{tail}”", page.first);
                 let mut s = self.sheet(
                     scale,
-                    "Controls",
+                    if page.fields {
+                        "Text fields"
+                    } else {
+                        "Controls"
+                    },
                     &aside,
                     ICE,
                     36. + page.labels.len() as f32 * 37.,
@@ -600,6 +617,7 @@ mod tests {
                     lines: vec!["sample output".repeat(40); 5],
                 },
                 View::Controls(crate::desktop::Controls {
+                    fields: false,
                     window: "x".repeat(220),
                     first: 125,
                     total: 150,

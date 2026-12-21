@@ -21,6 +21,7 @@ struct Sample {
     window: Retained<Obj>,
     choices: Vec<Retained<Obj>>,
     text: Retained<Obj>,
+    search: Retained<Obj>,
     password: Retained<Obj>,
 }
 
@@ -52,7 +53,13 @@ impl Sample {
                 choices.push(button);
             }
             let text: Allocated<Obj> = msg_send![class!(NSTextField), alloc];
-            let text: Retained<Obj> = msg_send![text,initWithFrame:rect(15.,49.,310.,26.)];
+            let text: Retained<Obj> = msg_send![text,initWithFrame:rect(15.,49.,145.,26.)];
+            let _: () = msg_send![&*text,setPlaceholderString:&*key("Subject")];
+            let search: Allocated<Obj> = msg_send![class!(NSTextField), alloc];
+            let search: Retained<Obj> = msg_send![search,initWithFrame:rect(170.,49.,155.,26.)];
+            let _: () = msg_send![&*search,setPlaceholderString:&*key("Search")];
+            let _: () = msg_send![&*search,setStringValue:&*key("Unlisted value")];
+            let _: () = msg_send![&*view,addSubview:&*search];
             let _: () = msg_send![&*view,addSubview:&*text];
             let password: Allocated<Obj> = msg_send![class!(NSSecureTextField), alloc];
             let password: Retained<Obj> = msg_send![password,initWithFrame:rect(15.,14.,310.,26.)];
@@ -64,6 +71,7 @@ impl Sample {
                 window,
                 choices,
                 text,
+                search,
                 password,
             }
         }
@@ -103,6 +111,33 @@ struct Local {
     bound: Vec<(String, Retained<Obj>)>,
 }
 impl Local {
+    fn editors(&self) -> Vec<(String, Retained<Obj>)> {
+        let mut results = vec![];
+        for field in [
+            &self.sample.text,
+            &self.sample.search,
+            &self.sample.password,
+        ] {
+            // SAFETY: local NSTextField instances owned by this test.
+            unsafe {
+                let cell: Retained<Obj> = msg_send![&**field, cell];
+                let role: Retained<NSString> = msg_send![&*cell, accessibilityRole];
+                let sub: Option<Retained<NSString>> = msg_send![&*cell, accessibilitySubrole];
+                if !protected(
+                    &role.to_string(),
+                    &sub.map(|s| s.to_string()).unwrap_or_default(),
+                ) {
+                    let name: Option<Retained<NSString>> = msg_send![&**field, placeholderString];
+                    results.push((
+                        name.map(|s| s.to_string())
+                            .unwrap_or_else(|| "Text field".into()),
+                        field.clone(),
+                    ));
+                }
+            }
+        }
+        results
+    }
     fn discover(&self) -> Result<Vec<(String, Retained<Obj>)>> {
         let mut results = vec![];
         for button in &self.sample.choices {
@@ -127,12 +162,15 @@ impl Backend for Local {
         let field = unsafe {
             let regular: *mut Obj = msg_send![&*self.sample.text, currentEditor];
             let secure: *mut Obj = msg_send![&*self.sample.password, currentEditor];
-            match (regular.is_null(), secure.is_null()) {
-                (false, true) => &self.sample.text,
-                (true, false) => &self.sample.password,
+            let search: *mut Obj = msg_send![&*self.sample.search, currentEditor];
+            match (regular.is_null(), secure.is_null(), search.is_null()) {
+                (false, true, true) => &self.sample.text,
+                (true, false, true) => &self.sample.password,
+                (true, true, false) => &self.sample.search,
                 _ => return Err("Expected one active editor.".into()),
             }
         };
+        let search = std::ptr::eq(field, &self.sample.search);
         let cell: Retained<Obj> = unsafe { msg_send![&**field, cell] };
         let field = &cell;
         let (role, sub, title) = unsafe {
@@ -151,7 +189,7 @@ impl Backend for Local {
         } else {
             // SAFETY: only read the ordinary field's selected range.
             let range: NSRange = unsafe { msg_send![&*cell, accessibilitySelectedTextRange] };
-            format!("{role} {}+{}", range.location, range.length)
+            format!("{role} {search} {}+{}", range.location, range.length)
         };
         Ok(Target {
             pid: std::process::id() as i32,
@@ -172,6 +210,10 @@ impl Backend for Local {
         };
         Ok(value.ok_or("Missing selected text.")?.to_string())
     }
+    fn fields(&mut self, _: &Target) -> Result<Vec<String>> {
+        self.bound = self.editors();
+        Ok(self.bound.iter().map(|(s, _)| s.clone()).collect())
+    }
     fn labels(&mut self, _: &Target) -> Result<Vec<String>> {
         self.bound = self.discover()?;
         Ok(self.bound.iter().map(|(s, _)| s.clone()).collect())
@@ -181,6 +223,24 @@ impl Backend for Local {
             return Err("Check fixture focus.".into());
         }
         match &p.command {
+            Command::FocusField(label) => {
+                let fresh = self.editors();
+                let index =
+                    checked_control(&self.bound, &fresh, label, p.selected_index(), |x, y| {
+                        std::ptr::eq(&**x, &**y)
+                    })?;
+                let target = &fresh[index].1;
+                // SAFETY: the fixture retains this specific public text field.
+                unsafe {
+                    let ok: bool = msg_send![&*self.sample.window,makeFirstResponder:&**target];
+                    self.sample.pump();
+                    let editor: *mut Obj = msg_send![&**target, currentEditor];
+                    if !ok || editor.is_null() {
+                        return Err("Failed to focus the fixture.".into());
+                    }
+                }
+                Ok("Field focused.".into())
+            }
             Command::Click(label) => {
                 let new = self.discover()?;
                 let index =
@@ -252,11 +312,22 @@ pub fn test_local_controls() -> Result<()> {
             let _: bool = msg_send![&*window.window,makeFirstResponder:&*window.password];
             window.pump();
             assert!(desktop.describe().is_err());
+            assert!(desktop.fields("").is_err());
             assert!(desktop.selected_text().is_err());
             assert!(desktop.perform(&focus).is_err());
             let _: bool = msg_send![&*window.window,makeFirstResponder:&*window.text];
         }
         window.pump();
+        let page = desktop.fields("")?;
+        assert_eq!(page.labels, ["Subject", "Search"]);
+        let search = desktop.propose(Command::FocusField("two".into()))?;
+        desktop.perform(&search)?;
+        assert!(desktop.perform(&search).is_err());
+        // SAFETY: only verifying that focusing left the fixture's value alone.
+        let existing: Retained<NSString> = unsafe { msg_send![&*window.search, stringValue] };
+        assert_eq!(existing.to_string(), "Unlisted value");
+        let back = desktop.propose(Command::FocusField("subject".into()))?;
+        desktop.perform(&back)?;
         let text = desktop.propose(Command::Type("Orbit café".into()))?;
         eprintln!("{}", desktop.perform(&text)?);
         window.pump();
@@ -295,7 +366,7 @@ pub fn test_local_controls() -> Result<()> {
             );
         }
         eprintln!(
-            "AppKit click, single use, changed target, secure field, selected text, caret and insertion checked."
+            "AppKit click, single use, changed target, field focus, secure field, selected text, caret and insertion checked."
         );
         Ok(())
     })

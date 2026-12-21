@@ -12,6 +12,7 @@ const STALE: &str = "Those controls changed or expired. Say show controls again.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Controls {
+    pub fields: bool,
     pub window: String,
     pub first: usize,
     pub labels: Vec<String>,
@@ -26,7 +27,11 @@ impl Controls {
         for (i, label) in self.labels.iter().enumerate() {
             lines.push(format!("{}. {}", self.first + i, clip(label, 48)))
         }
-        let next = if self.more() {
+        let next = if self.fields && self.more() {
+            ". Say more fields for the next page."
+        } else if self.fields {
+            ". Say focus field and its number."
+        } else if self.more() {
             ". Say more controls for the next page."
         } else {
             ". Say click control and its number."
@@ -44,6 +49,7 @@ pub(crate) struct Selection {
 }
 
 pub(super) struct Listing {
+    fields: bool,
     created: Instant,
     target: Target,
     labels: Vec<String>,
@@ -85,6 +91,7 @@ impl Listing {
             .into());
         }
         Ok(Self {
+            fields: false,
             created: Instant::now(),
             target,
             labels,
@@ -92,9 +99,21 @@ impl Listing {
             page: 0,
         })
     }
+    fn fields(target: Target, labels: Vec<String>, query: &str, exact: bool) -> Result<Self> {
+        let mut result = Self::new(target, labels, query, exact).map_err(|_| {
+            if query.is_empty() {
+                "I couldn't find any accessible, editable fields here."
+            } else {
+                "I couldn't match that field. Say show fields."
+            }
+        })?;
+        result.fields = true;
+        Ok(result)
+    }
     pub(super) fn page(&self) -> Controls {
         let start = self.page * ROWS;
         Controls {
+            fields: self.fields,
             window: self.target.window.clone(),
             first: start + 1,
             total: self.positions.len(),
@@ -179,6 +198,19 @@ impl Desktop {
         Ok(t)
     }
 
+    pub fn fields(&mut self, query: &str) -> Result<Controls> {
+        self.invalidate_list();
+        let target = self.available()?;
+        let labels = self.backend.fields(&target)?;
+        if self.available()? != target {
+            return Err(STALE.into());
+        }
+        let listing = Listing::fields(target, labels, query, false)?;
+        let page = listing.page();
+        self.listing = Some(listing);
+        Ok(page)
+    }
+
     pub fn controls(&mut self, query: &str) -> Result<Controls> {
         self.invalidate_list();
         let target = self.available()?;
@@ -196,17 +228,27 @@ impl Desktop {
         pid: i32,
         query: &str,
         exact: bool,
+        fields: bool,
     ) -> Result<Option<Snapshot>> {
         self.invalidate_list();
         let target = self.available()?;
         if pid <= 0 || target.pid != pid {
             return Ok(None);
         }
-        let labels = self.backend.refresh(&target)?;
+        let labels = if fields {
+            self.backend.fields(&target)?
+        } else {
+            self.backend.refresh(&target)?
+        };
         if self.available()? != target {
             return Ok(None);
         }
-        let listing = Listing::new(target.clone(), labels.clone(), query, exact).ok();
+        let listing = if fields {
+            Listing::fields(target.clone(), labels.clone(), query, exact)
+        } else {
+            Listing::new(target.clone(), labels.clone(), query, exact)
+        }
+        .ok();
         let page = listing.as_ref().map(Listing::page);
         self.listing = listing;
         Ok(Some((target, labels, page)))
@@ -275,11 +317,27 @@ impl Desktop {
     }
 
     pub fn choose(&mut self, spoken: &str) -> Result<Proposal> {
+        self.choose_from(spoken, false)
+    }
+
+    fn choose_from(&mut self, spoken: &str, fields: bool) -> Result<Proposal> {
         let listing = self.checked_list()?;
+        if listing.fields != fields {
+            return Err(if fields {
+                "Say show fields before choosing a field number."
+            } else {
+                "Say show controls before choosing a button."
+            }
+            .into());
+        }
         let selected = listing.select(spoken)?;
         let target = listing.target.clone();
-        let observed_labels = Some(std::mem::take(&mut listing.labels));
-        let command = Command::Click(normal(&selected.label));
+        let observed_labels = (!fields).then(|| std::mem::take(&mut listing.labels));
+        let command = if fields {
+            Command::FocusField(normal(&selected.label))
+        } else {
+            Command::Click(normal(&selected.label))
+        };
         self.listing = None;
         Ok(Proposal {
             command,
@@ -290,6 +348,27 @@ impl Desktop {
         })
     }
     pub fn resolve(&mut self, command: Command) -> Result<Resolution> {
+        if let Command::FocusField(request) = &command {
+            let n = request.trim_start_matches("number ");
+            if number(n).is_some()
+                || matches!(
+                    n,
+                    "first"
+                        | "second"
+                        | "third"
+                        | "fourth"
+                        | "fifth"
+                        | "sixth"
+                        | "seventh"
+                        | "eighth"
+                        | "too"
+                        | "to"
+                        | "for"
+                )
+            {
+                return self.choose_from(n, true).map(Resolution::Action);
+            }
+        }
         self.invalidate_list();
         let target = self.available()?;
         let mut observed_labels = None;
@@ -303,6 +382,23 @@ impl Desktop {
                 if text.chars().any(char::is_control) {
                     return Err("Control characters are not typed".into());
                 }
+            }
+            Command::FocusField(text) => {
+                if text.trim().is_empty() {
+                    return Err("Name a field to focus.".into());
+                }
+                let labels = self.backend.fields(&target)?;
+                if self.available()? != target {
+                    return Err(STALE.into());
+                }
+                let listing = Listing::fields(target.clone(), labels, text, true)?;
+                if listing.positions.len() > 1 {
+                    let page = listing.page();
+                    self.listing = Some(listing);
+                    return Ok(Resolution::Choose(page));
+                }
+                // Observation compares button labels. Field names stay local
+                // to the focus request and are not a baseline for buttons.
             }
             Command::Click(text) => {
                 if text.trim().is_empty() {

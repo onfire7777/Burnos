@@ -23,6 +23,30 @@ impl Harness {
         }
         if matches!(
             plain,
+            "show fields"
+                | "show text fields"
+                | "show me the text fields"
+                | "list fields"
+                | "where can i type"
+                | "show editable fields"
+                | "number the text fields"
+        ) {
+            self.stop_chat()?;
+            return self.desktop.fields("").map(display).map(Some);
+        }
+        if let Some(query) = suffix(
+            plain,
+            &[
+                "find fields for ",
+                "show fields for ",
+                "find text fields for ",
+            ],
+        ) {
+            self.stop_chat()?;
+            return self.desktop.fields(query).map(display).map(Some);
+        }
+        if matches!(
+            plain,
             "show controls"
                 | "show the controls"
                 | "show buttons"
@@ -67,6 +91,9 @@ impl Harness {
         if matches!(
             plain,
             "next controls"
+                | "more fields"
+                | "next fields"
+                | "previous fields"
                 | "more controls"
                 | "show more controls"
                 | "previous controls"

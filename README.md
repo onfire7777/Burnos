@@ -26,6 +26,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Show providers” · “Cloud status” · “Use local” | [Optional cloud chat or agents](docs/v2/CLOUD.md). Keep voice and memory on this device. |
 | “Show voices” · “Preview Bella” · “Keep this voice” | Hear one of the eleven original neural voices before saving a change. |
 | “Open settings” · “Set volume to fifty” | Change the local voice or orb and see the result. |
+| “Show text fields” · “Focus field two” · “Type blue sky” | [Choose an editor by voice](docs/v2/DESKTOP.md#choose-a-field). Review the field and the text separately. |
 | “Show controls” · “Click control two” | [Choose a button by voice](docs/v2/DESKTOP.md). Review the exact match in the current window. |
 | “Open Discord” · “Show apps” | [Open an installed app](docs/v2/DESKTOP.md#open-an-app) by name or choose from the orb. |
 | “Add to my plan count the files” · “Work on item one” | [Organize a project by voice](docs/v2/TASKS.md#make-a-plan-by-voice), review the local agent launch, then ask for the result. |

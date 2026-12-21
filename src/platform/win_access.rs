@@ -147,6 +147,10 @@ impl Backend for Native {
         let target = target.clone();
         self.call(move |session, ticket| session.refresh(ticket, &target))
     }
+    fn fields(&mut self, target: &Target) -> Result<Vec<String>> {
+        let target = target.clone();
+        self.call(move |session, ticket| session.fields(ticket, &target))
+    }
     fn labels(&mut self, target: &Target) -> Result<Vec<String>> {
         let target = target.clone();
         self.call(move |session, ticket| session.labels(ticket, &target))

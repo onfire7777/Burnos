@@ -36,6 +36,7 @@ unsafe extern "C" {
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: Ref;
     fn CFRelease(obj: Ref);
     fn CFRetain(obj: Ref) -> Ref;
     fn CFEqual(a: Ref, b: Ref) -> u8;
@@ -172,7 +173,7 @@ pub struct Native {
     pinned: Option<grid::Hit>,
 }
 impl Native {
-    fn tree(&self) -> Result<Vec<(String, Owned)>> {
+    fn tree(&self, fields: bool) -> Result<Vec<(String, Owned)>> {
         let deadline = Instant::now() + Duration::from_millis(280);
         let mut queue = VecDeque::from(
             self.window
@@ -201,7 +202,11 @@ impl Native {
                 continue;
             }
             let role = node.text("AXRole").unwrap_or_default();
-            if matches!(
+            if matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox") {
+                if fields && let Some(label) = field_label(&node, &role) {
+                    hits.push((label, node));
+                }
+            } else if matches!(
                 role.as_str(),
                 "AXButton"
                     | "AXLink"
@@ -212,7 +217,8 @@ impl Native {
                     | "AXTab"
                     | "AXDisclosureTriangle"
             ) {
-                if node.boolean("AXEnabled") == Some(true)
+                if !fields
+                    && node.boolean("AXEnabled") == Some(true)
                     && let Some(label) = node
                         .text("AXTitle")
                         .or_else(|| node.text("AXDescription"))
@@ -240,8 +246,49 @@ impl Native {
         }
         Ok(hits)
     }
+    fn snapshot(&mut self, t: &Target, fields: bool) -> Result<Vec<String>> {
+        if &self.focus()? != t || t.secure {
+            return Err("Window changed or protected.".into());
+        }
+        self.targets.clear();
+        let targets = self.tree(fields)?;
+        if &self.focus()? != t {
+            return Err("The window changed while I was reading it.".into());
+        }
+        let labels = targets.iter().map(|(label, _)| label.clone()).collect();
+        self.targets = targets;
+        Ok(labels)
+    }
+    fn focus_field(&mut self, t: &Target, label: &str, selected: Option<usize>) -> Result<String> {
+        let found = self.tree(true)?;
+        let chosen = checked_control(&self.targets, &found, label, selected, Owned::same)?;
+        let (name, field) = &found[chosen];
+        let changed = "The field changed. I left it alone.";
+        let role = field.text("AXRole").ok_or(changed)?;
+        if field_label(field, &role).as_ref() != Some(name) || &self.focus()? != t {
+            return Err(changed.into());
+        }
+        // SAFETY: retained AX node, checked public editor in this window. No
+        // click, value read or typing. The system owns the CFBoolean constant.
+        let confirmed = unsafe {
+            AXUIElementSetAttributeValue(field.0, ptr(&key("AXFocused")), kCFBooleanTrue) == 0
+        };
+        let unconfirmed = "I couldn't verify focus. Check the field before typing.";
+        if !confirmed {
+            return Err(unconfirmed.into());
+        }
+        let active = self.focus().map_err(|_| unconfirmed)?;
+        if active.secure
+            || !active.editable
+            || active.pid != t.pid
+            || !self.focus.as_ref().is_some_and(|node| node.same(field))
+        {
+            return Err(unconfirmed.into());
+        }
+        Ok("Field focused. Say type, then the text.".into())
+    }
     fn click(&mut self, t: &Target, label: &str, selected: Option<usize>) -> Result<String> {
-        let found = self.tree()?;
+        let found = self.tree(false)?;
         let changed = "The control changed. No click sent.";
         let chosen = checked_control(&self.targets, &found, label, selected, Owned::same)?;
         let button = &found[chosen].1;
@@ -257,6 +304,26 @@ impl Native {
         Ok(format!("Pressed {label}."))
     }
 }
+fn field_label(node: &Owned, role: &str) -> Option<String> {
+    if !matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox")
+        || protected(role, &node.text("AXSubrole").unwrap_or_default())
+        || node.boolean("AXContainsProtectedContent") == Some(true)
+        || node.boolean("AXHidden") == Some(true)
+        || node.boolean("AXEnabled") != Some(true)
+        || !node.settable("AXSelectedText")
+        || !node.settable("AXFocused")
+    {
+        return None;
+    }
+    // Never use AXValue or AXSelectedText as a fallback for a missing name.
+    Some(
+        node.text("AXTitle")
+            .or_else(|| node.text("AXPlaceholderValue"))
+            .or_else(|| node.text("AXDescription"))
+            .unwrap_or_else(|| "Text field".to_owned()),
+    )
+}
+
 fn protected(role: &str, subrole: &str) -> bool {
     [role, subrole]
         .iter()
@@ -371,20 +438,10 @@ impl Backend for Native {
         Ok(text)
     }
     fn labels(&mut self, t: &Target) -> Result<Vec<String>> {
-        if &self.focus()? != t || t.secure {
-            return Err("Window changed or protected.".into());
-        }
-        self.targets.clear();
-        let targets = self.tree()?;
-        if &self.focus()? != t {
-            return Err("The window changed while I was reading it.".into());
-        }
-        self.targets = targets;
-        Ok(self
-            .targets
-            .iter()
-            .map(|(label, _)| label.clone())
-            .collect())
+        self.snapshot(t, false)
+    }
+    fn fields(&mut self, t: &Target) -> Result<Vec<String>> {
+        self.snapshot(t, true)
     }
     fn window_bounds(&mut self, t: &Target) -> Result<crate::desktop::Bounds> {
         if t.secure || self.focus()? != *t {
@@ -430,6 +487,7 @@ impl Backend for Native {
         let pid = p.target.pid;
         match &p.command {
             Command::Point(pick) => self.click_at(&p.target, *pick),
+            Command::FocusField(label) => self.focus_field(&p.target, label, p.selected_index()),
             Command::Click(label) => self.click(&p.target, label, p.selected_index()),
             Command::Type(text) => {
                 if !p.target.editable {

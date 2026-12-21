@@ -211,6 +211,7 @@ fn target_binding() {
     );
     fixture.message(3);
     assert!(desktop.describe().is_err());
+    assert!(desktop.fields("").is_err());
     assert!(desktop.selected_text().is_err());
     assert!(desktop.propose(Command::Type("wrong".into())).is_err());
     fixture.message(1);
@@ -221,6 +222,13 @@ fn target_binding() {
     let insert = fixture.proposal(&mut desktop, Command::Type("🎙é".into()));
     desktop.perform(&insert).unwrap();
     assert_eq!(fixture.message(7), 1);
+    let page = desktop.fields("").unwrap();
+    assert_eq!(page.total, 2, "password editor must be excluded");
+    assert!(page.labels.iter().all(|s| !s.contains("🎙")));
+    let field = fixture.proposal(&mut desktop, Command::FocusField("two".into()));
+    desktop.perform(&field).unwrap();
+    assert_eq!(fixture.message(7), 1, "focusing must not change text");
+    fixture.message(1);
     let first = fixture.proposal(&mut desktop, click());
     fixture.message(4);
     fixture.message(5); // Only the second button remains visible.

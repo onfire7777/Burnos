@@ -490,7 +490,7 @@ impl Harness {
                 };
                 if forget {
                     let review = format!(
-                        "Remove {} from recent projects and clear its task and terminal history? The files will stay.",
+                        "Remove {} from recent projects and clear its plan, task and terminal history? The files will stay.",
                         self.projects.review_path(&choice)
                     );
                     self.review(Action::Project(Change::Forget(choice)), review)

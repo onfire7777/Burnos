@@ -9,6 +9,8 @@ const LIMIT: usize = 8;
 pub struct Projects {
     pub(crate) active: Option<Folder>,
     parked: Vec<Log>,
+    #[serde(default)]
+    pub(crate) plan: plan::Plan,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -17,6 +19,8 @@ struct Log {
     jobs: Vec<Job>,
     terminals: BTreeMap<u64, Terminal>,
     current: Option<u64>,
+    #[serde(default)]
+    plan: plan::Plan,
 }
 
 impl Projects {
@@ -36,6 +40,7 @@ impl Projects {
         Ok(())
     }
     pub(crate) fn clear_history(&mut self) {
+        self.plan.items.clear();
         self.parked.clear()
     }
 }
@@ -71,6 +76,7 @@ impl Profile {
             jobs,
             terminals: std::mem::take(&mut self.terminals),
             current: self.current.take(),
+            plan: std::mem::take(&mut self.projects.plan),
         };
         logs.insert(0, log);
         self.jobs = talk;
@@ -79,6 +85,7 @@ impl Profile {
             self.jobs.sort_unstable_by_key(|j| j.id);
             self.terminals = log.terminals;
             self.current = log.current;
+            self.projects.plan = log.plan;
         }
         Ok(())
     }

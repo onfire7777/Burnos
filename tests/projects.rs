@@ -249,3 +249,76 @@ fn paged_folder_choices_require_a_visible_number() -> Result<()> {
     assert!(h.profile().history.is_empty());
     Ok(())
 }
+
+#[test]
+fn plans_and_their_linked_results_are_scoped_to_the_selected_project() -> Result<()> {
+    let dir = ProfileDir::fresh("plans")?;
+    let mut h = open(&dir)?;
+    let folder = h.workspace.join("Demo");
+    fs::create_dir(&folder)?;
+    fs::write(folder.join("sample.txt"), "sample")?;
+    assert!(
+        hear(&mut h, "Add to my plan Read the handbook")
+            .text
+            .contains("handbook")
+    );
+    hear(&mut h, "Show project folders");
+    let r = hear(&mut h, "Use folder one");
+    approve(&mut h, r);
+    assert!(hear(&mut h, "Show my plan").text.contains("empty"));
+    assert!(
+        hear(&mut h, "Add to my plan Count files")
+            .text
+            .contains("Count files")
+    );
+    let r = hear(&mut h, "Work on item one");
+    assert!(h.profile().jobs.is_empty());
+    assert!(approve(&mut h, r).text.contains("1 visible file"));
+    assert!(
+        hear(&mut h, "Read item result one")
+            .text
+            .contains("1 visible file")
+    );
+    drop(h);
+    let mut h = open(&dir)?;
+    let r = hear(&mut h, "Show my plan");
+    assert!(r.text.contains("handbook") && !r.text.contains("Count files"));
+    assert_eq!(hear(&mut h, "Read result for item one").card, Card::Error);
+    hear(&mut h, "Recent projects");
+    let r = hear(&mut h, "Use project one");
+    approve(&mut h, r);
+    assert!(hear(&mut h, "Read item one").text.contains("Task 1"));
+    assert!(
+        hear(&mut h, "Read result for item one")
+            .text
+            .contains("1 visible file")
+    );
+    let r = hear(&mut h, "Use private workspace");
+    approve(&mut h, r);
+    hear(&mut h, "Recent projects");
+    let r = hear(&mut h, "Forget project one");
+    approve(&mut h, r);
+    let profile = fs::read_to_string(dir.0.join("profile.json"))?;
+    assert!(!profile.contains("Count files") && profile.contains("handbook"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_MODELS"]
+fn spoken_checklist_runs_one_reviewed_worker() -> Result<()> {
+    let dir = ProfileDir::fresh("spoken-plan")?;
+    let mut h = open(&dir)?;
+    fs::write(h.workspace.join("a.txt"), "A")?;
+    let mut say = common::spoken(hear)?;
+    let r = say(&mut h, "Add to my plan count the files.")?;
+    assert!(matches!(r.view, View::Plan { .. }), "{r:?}");
+    let r = say(&mut h, "Work on item one.")?;
+    assert!(h.profile().jobs.is_empty());
+    let r = say(&mut h, &approval(&r))?;
+    assert!(r.text.contains("1 visible file"), "{r:?}");
+    let r = say(&mut h, "Read the result for item one.")?;
+    assert!(r.text.contains("1 visible file"), "{r:?}");
+    say(&mut h, "Complete item one.")?;
+    assert!(say(&mut h, "Show my plan.")?.text.contains("Completed"));
+    Ok(())
+}

@@ -251,6 +251,11 @@ impl Harness {
             self.readback = None;
         }
     }
+    pub(super) fn plan_readback(&self) -> bool {
+        self.readback
+            .as_ref()
+            .is_some_and(|p| matches!(p.source.view, View::Plan { .. }))
+    }
     pub(super) fn web_readback(&self) -> bool {
         self.readback
             .as_ref()
@@ -316,6 +321,18 @@ impl Harness {
                 Move::Repeat => None,
             };
             return self.applications.page(direction).map(Some);
+        }
+        if let View::Plan { page, filter } = &pages.source.view {
+            let start = page.first.saturating_sub(1);
+            let offset = match dir {
+                Move::Next => start + page.rows.len(),
+                Move::Previous => start.saturating_sub(plan::ROWS),
+                Move::Repeat => start,
+            };
+            let filter = *filter;
+            let r = self.plan_page(filter, offset)?;
+            self.readback = Some(Pages::new(r.clone()));
+            return Ok(Some(r));
         }
         if matches!(pages.source.view, View::Tasks(_)) {
             let next = match dir {

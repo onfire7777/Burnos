@@ -36,6 +36,10 @@ pub enum View {
     Apps(FolderPage),
     Website(FolderPage),
     Tasks(TaskPage),
+    Plan {
+        page: TaskPage,
+        filter: Option<crate::store::plan::Progress>,
+    },
     Process {
         task: u64,
         terminal: u64,

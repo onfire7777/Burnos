@@ -10,6 +10,7 @@ mod interruption;
 mod lifecycle;
 mod model_picker;
 mod personal;
+mod plan;
 mod processes;
 mod projects;
 mod providers;
@@ -133,6 +134,7 @@ enum Action {
     Directory(String),
     Edit(Edit),
     Project(projects::Change),
+    Plan(Box<plan::Review>),
     Visit(crate::web::Site),
     ReadPage(reader::Visit),
     QuickSearch(crate::web::Engine),
@@ -483,7 +485,8 @@ impl Harness {
         let direct = role == Role::Agent
             && (providers::local_read(&normal(goal))
                 || reader::direct_agent(goal).is_some()
-                || computer::direct_agent(goal).is_some());
+                || computer::direct_agent(goal).is_some()
+                || plan::direct_agent(goal).is_some());
         let provider = self
             .providers
             .route(&role)
@@ -681,14 +684,17 @@ impl Harness {
             && job.answers.is_empty()
             && req.context.is_empty()
             && job.result_inputs.is_empty()
-            && let Some(tool) =
-                reader::direct_agent(&job.goal).or_else(|| computer::direct_agent(&job.goal))
+            && let Some(tool) = reader::direct_agent(&job.goal)
+                .or_else(|| computer::direct_agent(&job.goal))
+                .or_else(|| plan::direct_agent(&job.goal))
         {
             let label = if matches!(
                 tool,
                 brain::Tool::ComputerUse(_) | brain::Tool::Desktop { .. }
             ) {
                 "Desktop request"
+            } else if matches!(tool, brain::Tool::Todo(_)) {
+                "Plan request"
             } else {
                 "Website request"
             };
@@ -1096,6 +1102,7 @@ impl Harness {
                 let msg = edit.preview();
                 Ok((Action::Edit(edit), msg))
             }
+            Tool::Todo(request) => self.propose_todo(request),
             Tool::Desktop { action } => self.propose_native_command(&action),
             Tool::Delegate { goal } if !child && !goal.trim().is_empty() && goal.len() <= 512 => {
                 let msg = format!("Start a subagent to {goal}?");
@@ -1166,6 +1173,14 @@ impl Harness {
                     });
                 }
                 Ok(Reply {
+                    view: View::Plan { page, .. },
+                    ..
+                }) => self.settle(
+                    owner,
+                    true,
+                    format!("Reviewed project plan. {} items in this view.", page.total),
+                )?,
+                Ok(Reply {
                     view: View::Controls(page),
                     ..
                 }) => self.settle(
@@ -1198,6 +1213,7 @@ impl Harness {
             Action::Clarify(_) => Err("A question cannot approve an action.".into()),
             Action::Directory(name) => self.make_directory(&name),
             Action::QuickSearch(engine) => self.set_quick_search(Some(engine)),
+            Action::Plan(review) => self.apply_plan(*review),
             Action::Project(action) => self.apply_project(action),
             Action::Remember(text) => {
                 if self.profile().facts.len() >= 500 {
@@ -1839,7 +1855,7 @@ impl Harness {
         if line == "clear history" {
             return Ok(Some(self.review(
                 Action::Clear,
-                "Stop tasks and clear local chat, recent projects, task and terminal history in all folders? Project files and Mnemosyne memories stay.".into(),
+                "Stop tasks and clear local chat, recent projects, plans, task and terminal history in all folders? Project files and Mnemosyne memories stay.".into(),
             )));
         }
         if line == "show history" || line.starts_with("search history for ") {
@@ -2377,6 +2393,9 @@ impl Harness {
             "read the result back" => "read the result",
             other => other,
         };
+        if let Some(r) = self.plan_command(line, raw)? {
+            return Ok(r);
+        }
         if let Some(r) = self.tasks(task_line, raw)? {
             return Ok(r);
         }

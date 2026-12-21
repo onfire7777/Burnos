@@ -1,6 +1,7 @@
 //! Versioned, isolated per-user state. A crash must never replay a side effect.
 use crate::Result;
 pub(crate) mod mirror;
+pub mod plan;
 mod projects;
 pub(crate) use mirror::copied_request;
 use serde::{Deserialize, Serialize};

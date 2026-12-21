@@ -214,11 +214,12 @@ impl Painter {
                 }
                 Some(s)
             }
-            View::Tasks(page) => {
+            View::Tasks(page) | View::Plan { page, .. } => {
                 use crate::store::Status;
                 let hi = (page.first + page.rows.len()).saturating_sub(1);
                 let aside = format!("{}–{hi} of {}", page.first, page.total);
                 let id = page.rows.first()?.id;
+                let planning = matches!(reply.view, View::Plan { .. });
                 let tail = if hi < page.total {
                     "More tasks".to_owned()
                 } else if page.first > 1 {
@@ -226,7 +227,23 @@ impl Painter {
                 } else {
                     format!("Review task {id}")
                 };
-                let hint = format!("Say “Read task {id}” or “{tail}”");
+                let hint = if planning {
+                    let action = if hi < page.total {
+                        "Next page".to_string()
+                    } else if let Some(item) = page.rows.iter().find(|i| i.status == Status::Paused)
+                    {
+                        format!("Work on item {}", item.id)
+                    } else if let Some(active) =
+                        page.rows.iter().find(|i| i.state.starts_with("Task "))
+                    {
+                        format!("Read result for item {}", active.id)
+                    } else {
+                        "Add to my plan".to_string()
+                    };
+                    format!("Say “Read item {id}” or “{action}”")
+                } else {
+                    format!("Say “Read task {id}” or “{tail}”")
+                };
                 let mut s = self.sheet(
                     scale,
                     page.title,
@@ -238,6 +255,7 @@ impl Painter {
                 for (i, item) in page.rows.iter().enumerate() {
                     let y = 66. + i as f32 * 52.;
                     let color = match item.status {
+                        Status::Paused if planning && item.role == "High" => AMBER,
                         Status::Finished => MINT,
                         Status::Failed | Status::Review | Status::Unconfirmed => AMBER,
                         Status::Paused | Status::Cancelled => DIM,
@@ -250,7 +268,11 @@ impl Painter {
                         s.rect([EDGE + 2., y + 2., 10., 1.5], 0., RULE, 190);
                     }
                     s.rect([x, y - 9., 7., 7.], 3.5, color, 255);
-                    let mut label = format!("Task {} · {}", item.id, item.role);
+                    let mut label = if planning {
+                        format!("Item {} · {} priority", item.id, item.role)
+                    } else {
+                        format!("Task {} · {}", item.id, item.role)
+                    };
                     if let Some(p) = item.parent
                         && !page.rows[..i].iter().any(|r| r.id == p)
                     {

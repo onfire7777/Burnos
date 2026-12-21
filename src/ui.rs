@@ -597,6 +597,7 @@ pub fn preview(dir: &Path) -> Result<()> {
         ("cloud", Card::Cloud, "Cloud models"),
         ("skills", Card::Skill, "Saved skills"),
         ("question", Card::Task, "Which files should I review first?"),
+        ("plan", Card::Task, "Project plan"),
         ("skill-input", Card::Skill, "Which file should I read?"),
         ("voices", Card::Voice, "Voices"),
         (
@@ -648,6 +649,61 @@ pub fn preview(dir: &Path) -> Result<()> {
                 ],
                 hint: "Say “Open folder 1” or “Use folder 1”".into(),
             }),
+            Card::Task if name == "plan" => {
+                use crate::{
+                    harness::{TaskPage, TaskRow},
+                    store::Status,
+                };
+                let rows = [
+                    (
+                        2,
+                        "High",
+                        "Check the Windows release",
+                        "Task 9 · Finished",
+                        Status::Running,
+                    ),
+                    (
+                        4,
+                        "High",
+                        "Summarize this week's changes",
+                        "Pending",
+                        Status::Paused,
+                    ),
+                    (
+                        3,
+                        "Medium",
+                        "Organize the sample files",
+                        "Pending",
+                        Status::Paused,
+                    ),
+                    (
+                        1,
+                        "Medium",
+                        "Review the voice commands",
+                        "Completed",
+                        Status::Finished,
+                    ),
+                ]
+                .into_iter()
+                .map(|(id, role, goal, state, status)| TaskRow {
+                    id,
+                    role,
+                    parent: None,
+                    goal: goal.into(),
+                    state: state.into(),
+                    status,
+                })
+                .collect();
+                View::Plan {
+                    page: TaskPage {
+                        title: "Project plan",
+                        first: 1,
+                        total: 4,
+                        rows,
+                    },
+                    filter: None,
+                }
+            }
             Card::Task if name == "question" => View::Question {
                 label: "Task 3".into(),
                 text: "Which files should I review first?".into(),

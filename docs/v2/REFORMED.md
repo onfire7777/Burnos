@@ -52,3 +52,7 @@ The [Reformed computer_use handler](https://github.com/yungSNAT/reformed-agent/b
 ## Selected memory fields
 
 When a speaker chooses one memory and asks to write just its name into a named new file, the [local agent](../../src/harness/recall/brief.rs) extracts a single clear name from the verified original text, including its casing and accents. An ambiguous statement stops at that step. The first review grants one-time access to the chosen statement. The second shows the proposed file and contents. File paths come from the voice request. Only a source identifier goes in the task evidence.
+
+## Project plans
+
+The [upstream todo tool](https://github.com/yungSNAT/reformed-agent/blob/55c54496cd0cc8c1352593de6758a9d0cb9f23b0/crates/hermes-tools/src/tools/todo.rs#L55-L143) supplies the create, update and list shapes, three priorities and three states. The [Rust representation](../../src/store/plan.rs) gives every entry a stable number within its project. The [voice controller](../../src/harness/plan.rs) rechecks the project and item on approval, links one reviewed goal to an actual agent task and keeps completion under the user's control. The [orb panel and spoken commands](TASKS.md#make-a-plan-by-voice) work offline. Plan state lives with the project's existing task history.

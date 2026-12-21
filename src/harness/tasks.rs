@@ -186,7 +186,7 @@ impl Harness {
         Ok(job)
     }
 
-    fn task_action(&mut self, id: u64, action: &str) -> Result<Reply> {
+    pub(super) fn task_action(&mut self, id: u64, action: &str) -> Result<Reply> {
         let job = self.select(Some(id), false)?;
         match action {
             "stop" | "pause" | "cancel" => {

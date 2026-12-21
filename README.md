@@ -30,6 +30,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Start an agent to count the files” · “Show tasks” | Give a local worker a goal and follow its progress. |
 | “Start an agent to answer this question. Why is the sky blue?” | Ask a background question without granting access to tools. Ask another question while it works. [See the timing checks](docs/v2/LATENCY.md#voice-priority-during-agent-work). |
 | “Remember that the test color is blue” | Save an explicit fact in this profile. |
+| “Always call me Captain” · “Keep your answers short” | [Set local voice preferences](docs/v2/MEMORY.md#local-voice-preferences). Say “Show my voice preferences” to see them. |
 | “Show my preferences” · “Correct preference one to I prefer detailed answers” | Review the old and new wording and confirm or cancel by voice. |
 | “Teach a skill called inventory to count files” · “Use saved skill one” | Save [reusable instructions](docs/v2/MEMORY.md#saved-skills) in Mnemosyne, review the skill and give it to a local agent. |
 | “Read more” · “Previous page” · “Repeat that” | Navigate a long answer, terminal result or edit review. Confirmation appears on the last page of a review. |

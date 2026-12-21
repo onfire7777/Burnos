@@ -3,7 +3,10 @@
 mod dispatch;
 mod hosted;
 mod opening;
+mod style;
 pub(crate) use hosted::remote;
+pub use style::Style;
+pub(crate) use style::address;
 pub(crate) mod window;
 use crate::{
     Result,
@@ -34,6 +37,8 @@ const BLOCK: usize = 32;
 const BACKGROUND_BLOCK: usize = 8;
 const MAX_INPUT: usize = 4096;
 const HISTORY_BUDGET: usize = 1536;
+
+type Preview<'a> = &'a mut dyn FnMut(&str) -> bool;
 
 struct Prepared {
     ids: Vec<usize>,
@@ -209,7 +214,7 @@ impl Brain {
     ) -> Result<Prepared> {
         check()?;
         let slot = match prompt.instruction {
-            TALK => &self.talk,
+            TALK | BRIEF | DETAILED => &self.talk,
             AGENT => &self.agent,
             _ => return Err("Unknown local instruction".into()),
         };
@@ -222,7 +227,7 @@ impl Brain {
             .get()
             .filter(|p| p.ids.len() < ids.len() && ids.starts_with(&p.ids));
         let reused = session
-            .filter(|_| prompt.instruction == TALK)
+            .filter(|_| matches!(prompt.instruction, TALK | BRIEF | DETAILED))
             .and_then(|window| window.take(&self.identity, &ids, fixed.map_or(0, |p| p.ids.len())));
         let (offset, mut cache) = if let Some(cached) = reused {
             cached
@@ -287,7 +292,7 @@ impl Brain {
         limit: usize,
         check: impl Fn() -> Result<()>,
         session: Option<&window::Lease>,
-        preview: Option<&Request>,
+        preview: Option<Preview<'_>>,
     ) -> Result<String> {
         if let Some(value) = self.decode(prompt, limit, &check, session, preview, None)? {
             return Ok(value);
@@ -312,7 +317,7 @@ impl Brain {
         limit: usize,
         check: &impl Fn() -> Result<()>,
         session: Option<&window::Lease>,
-        mut preview: Option<&Request>,
+        mut preview: Option<Preview<'_>>,
         sampling: Option<&frink_inference::models::SamplingParams>,
     ) -> Result<Option<String>> {
         use frink_inference::models::{PenaltyWindow, Sampler};
@@ -345,7 +350,7 @@ impl Brain {
                 break;
             }
             out.push(id as u32);
-            if prompt.instruction == TALK && repeating(&out) {
+            if matches!(prompt.instruction, TALK | BRIEF | DETAILED) && repeating(&out) {
                 if allow_early && preview.is_none() {
                     return Err("I lost the rest of that reply. Could you rephrase that?".into());
                 }
@@ -357,9 +362,9 @@ impl Brain {
             {
                 return Err("Repeated response stopped".into());
             }
-            if let Some(request) = preview
+            if let Some(offer) = preview.as_mut()
                 && out.len() >= 4
-                && opening::offer(request, &self.tokens.decode(&out))
+                && offer(&self.tokens.decode(&out))
             {
                 preview = None;
             }
@@ -376,7 +381,9 @@ impl Brain {
             return Err("No speakable answer".into());
         }
         check()?;
-        if let Some(window) = session.filter(|_| prompt.instruction == TALK) {
+        if let Some(window) =
+            session.filter(|_| matches!(prompt.instruction, TALK | BRIEF | DETAILED))
+        {
             window.save(&self.identity, ids, cache);
         }
         Ok(Some(visible.to_owned()))
@@ -394,7 +401,17 @@ fn repeating(tokens: &[u32]) -> bool {
             tail[size..] == tail[..2 * size]
         })
 }
-const TALK: &str = "You are BurnOS, an English-speaking voice assistant written in Rust. Give a direct answer in one or two short, natural spoken sentences. No markdown. You cannot take actions in this conversation. Never claim to have run a tool, modified a file or verified an outcome.";
+macro_rules! voice_prompt {
+    ($length:literal) => {
+        concat!("You are BurnOS, an English-speaking voice assistant written in Rust. ",$length," No markdown. You cannot take actions in this conversation. Never claim to have run a tool, modified a file or verified an outcome.")
+    };
+}
+const TALK: &str =
+    voice_prompt!("Give a direct answer in one or two short, natural spoken sentences.");
+const BRIEF: &str = voice_prompt!("Give a direct, concise answer in one short spoken sentence.");
+const DETAILED: &str = voice_prompt!(
+    "Answer naturally in three or four spoken sentences. Explain the reason and include a concrete example when useful."
+);
 const AGENT: &str = r#"You are BurnOS. To act, output exactly ONE JSON object. Examples:
 {"tool":"list","path":""}
 {"tool":"read","path":"notes.md"}
@@ -503,6 +520,7 @@ pub enum Event {
         id: u64,
         run: u64,
         success: bool,
+        style: Style,
         answer: String,
         trace: Vec<String>,
     },
@@ -551,16 +569,21 @@ impl Request {
                 trace,
             ),
             Ok(Outcome::Reply(answer)) => self.finish(Ok(answer), trace),
+            Ok(Outcome::Spoken(answer, style)) => self.deliver(Ok(answer), trace, style),
             Err(e) => self.finish(Err(e), trace),
         }
     }
     pub fn finish(self, result: Result<String>, trace: Vec<String>) {
+        self.deliver(result, trace, Style::default())
+    }
+    fn deliver(self, result: Result<String>, trace: Vec<String>, style: Style) {
         let success = result.is_ok();
         let answer = result.unwrap_or_else(|e| e.to_string());
         let _ = self.events.send(Event::Done {
             id: self.job.id,
             run: self.job.run,
             success,
+            style,
             answer: clip(&answer, tools::OUTPUT),
             trace,
         });
@@ -661,6 +684,7 @@ fn spoken_answer(goal: &str, history: &[Dialogue], answer: String) -> String {
 
 enum Outcome {
     Reply(String),
+    Spoken(String, Style),
     Review(Tool),
 }
 fn work(
@@ -684,16 +708,20 @@ fn work(
     };
     let tools = needs_tools(&req.job.role, &req.job.goal);
     let mut context = req.context.clone();
-    if !agent
-        && let Some(ticket) = &req.recollection
+    let mut style = Style::default();
+    let mut pending = req.recollection.as_ref().filter(|_| !agent);
+    if let Some(ticket) = pending
         && let Ok(Ok(crate::memory::Reply::Hits(hits))) =
             ticket.recv_timeout(Duration::from_millis(125))
     {
+        pending = None;
+        style = Style::from_hits(&hits, &req.history, &req.job.goal);
         for h in hits
             .iter()
             .filter(|h| {
                 let text = h.text.trim();
-                crate::harness::is_statement(text)
+                crate::memory::Choice::parse(text).is_none()
+                    && crate::harness::is_statement(text)
                     && !req.history.iter().any(|d| d.request == text)
                     && !crate::store::same_answer(text, &req.job.goal)
             })
@@ -716,6 +744,11 @@ fn work(
             req.job.goal
         )
     };
+    let (instruction, limit) = if agent {
+        (if tools { AGENT } else { TALK }, 224)
+    } else {
+        style.local_answer(&req.job.goal)
+    };
     for round in 0..=3 {
         check()?;
         req.step(if round == 0 {
@@ -723,17 +756,31 @@ fn work(
         } else {
             "Reviewing evidence"
         });
+        let mut first = |partial: &str| {
+            style.late_address(&mut pending, &req.history);
+            let complete = opening::offer(req, partial, style.address.as_deref());
+            if complete {
+                // An opening may already be on its way to the speaker.
+                // Freeze presentation for the rest of the same answer.
+                pending = None;
+            }
+            complete
+        };
         let mut answer = model.generate(
             &Prompt {
-                instruction: if tools { AGENT } else { TALK },
+                instruction,
                 background: agent,
                 question: &question,
                 history: &req.history,
             },
-            if agent { 224 } else { 112 },
+            limit,
             check,
             req.session.as_ref(),
-            (!agent && req.early_speech).then_some(req),
+            if !agent && req.early_speech {
+                Some(&mut first)
+            } else {
+                None
+            },
         )?;
         check()?;
         // A repeated answer can be legitimate. Check it without previous
@@ -745,7 +792,7 @@ fn work(
             })
         {
             req.step("Checking the latest question");
-            answer = model.complete(&Prompt::single(TALK, &question), 112, check, None)?;
+            answer = model.complete(&Prompt::single(instruction, &question), limit, check, None)?;
             check()?;
         }
         if !agent && !req.history.is_empty() {
@@ -753,6 +800,8 @@ fn work(
         }
         if !agent {
             answer = spoken_answer(&req.job.goal, &req.history, answer);
+            style.late_address(&mut pending, &req.history);
+            return Ok(Outcome::Spoken(answer, style));
         }
         if !tools || !(answer.starts_with('{') || answer.starts_with("```")) {
             return Ok(Outcome::Reply(answer));

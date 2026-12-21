@@ -611,6 +611,11 @@ pub fn preview(dir: &Path) -> Result<()> {
             Card::Terminal,
             "Terminal 1\nsrc/\nCargo.toml\nCargo.lock\nREADME.md",
         ),
+        (
+            "voice-preferences",
+            Card::Memory,
+            "Captain. Every local answer. Short answers.",
+        ),
         ("process", Card::Terminal, "Task 4 running in terminal 1."),
         ("answer", Card::Caption, "The last test passed."),
         (
@@ -687,6 +692,9 @@ pub fn preview(dir: &Path) -> Result<()> {
             },
             Card::Voice => View::voices(&p, Some(1)),
             Card::Settings => View::settings(&p),
+            Card::Memory => {
+                View::voice_preferences("Captain".into(), "Every local answer", "Short")
+            }
             Card::Conversation => View::context(1, 4, 16, "Mnemosyne for chats and saves"),
             _ => View::Standard,
         };

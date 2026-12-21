@@ -24,6 +24,9 @@ use std::{
 
 mod context;
 mod revision;
+mod voice;
+pub(crate) use voice::Choice;
+pub use voice::Setting;
 pub mod skills;
 pub(crate) use context::contains_topic;
 pub use revision::Revision;
@@ -98,6 +101,8 @@ pub enum Operation {
     },
     Recent,
     Preferences,
+    VoicePreference(Setting),
+    VoicePreferences,
     Proposals,
     Preview(String),
     Erase(Erasure),
@@ -119,6 +124,9 @@ pub enum Reply {
         tools: usize,
     },
     Saved(String),
+    CurrentChoice(Hit),
+    ChangeChoice(Revision),
+    VoicePreference(Setting, Option<Hit>),
     Revised {
         prior: Hit,
         current: Hit,
@@ -343,11 +351,24 @@ fn preference(v: &Value, tenant: &str, owner: &str) -> Option<Hit> {
     }
     // A preference must have readable, user-supplied evidence. Never promote
     // inferred profile entries or policy instructions into user statements.
-    let cid = v["source_evidence_cids"].as_array()?.first()?.as_str()?;
+    let [entry] = v["source_evidence_cids"].as_array()?.as_slice() else {
+        return None;
+    };
+    let cid = entry.as_str()?;
     if cid.len() != 64 || !cid.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let text = string(v, "statement").ok()?;
+    // Original desktop clients marked model-formatted orders with this
+    // prefix. Only the two local, typed settings may cross that boundary.
+    let text = if let Some(words) = text.strip_prefix("Standing instruction: ") {
+        Choice::parse(words)?;
+        words
+    } else if normal(text).starts_with("standing instruction") {
+        return None;
+    } else {
+        text
+    };
     if crate::harness::sensitive(&normal(text)) {
         return None;
     }
@@ -370,7 +391,7 @@ impl Server {
             .filter_map(|p| preference(p, &self.tenant, &self.owner))
             .collect::<Vec<_>>();
         visible.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        Ok(visible)
+        self.source_choices(visible)
     }
     fn open(dir: &Path, root: &Path) -> Result<Self> {
         store::private_dir(root)?;
@@ -507,6 +528,9 @@ impl Server {
                 {
                     return Err("Use a short, non-sensitive fact".into());
                 }
+                if !reviewed && let Some(answer) = self.check_replacement(&text)? {
+                    return Ok(answer);
+                }
                 let actor = if reviewed { "assistant" } else { "user" };
                 let source = if reviewed {
                     "burnos_approved_proposal"
@@ -527,7 +551,7 @@ impl Server {
                     return Err("Memory did not confirm the save".into());
                 }
                 let cid = id(&data, "cid")?;
-                if !reviewed && normal(&text).starts_with("i prefer ") {
+                if !reviewed && voice::explicit(&text) {
                     let active = self.set_preference(&cid, &text).unwrap_or(false);
                     return Ok(Reply::Preference { cid, active });
                 }
@@ -582,10 +606,39 @@ impl Server {
                             }
                         }
                     } else {
-                        context::relevant(&query, evidence, preferences);
+                        let address = voice::choice(&preferences, Setting::Address);
+                        let length = voice::choice(&preferences, Setting::Length);
+                        // Only verified choices can affect presentation. Keep
+                        // these words out of the model's background data.
+                        evidence.retain(|h| Choice::parse(&h.text).is_none());
+                        context::relevant(
+                            &query,
+                            evidence,
+                            preferences
+                                .into_iter()
+                                .filter(|h| Choice::parse(&h.text).is_none())
+                                .collect(),
+                        );
+                        evidence.extend(address);
+                        evidence.extend(length);
                     }
                 }
                 Ok(result)
+            }
+            Operation::VoicePreferences => {
+                let entries = self.preferences()?;
+                let chosen = [
+                    voice::choice(&entries, Setting::Address),
+                    voice::choice(&entries, Setting::Length),
+                ];
+                Ok(Reply::Hits(chosen.into_iter().flatten().collect()))
+            }
+            Operation::VoicePreference(setting) => {
+                let entries = self.preferences()?;
+                Ok(Reply::VoicePreference(
+                    setting,
+                    voice::choice(&entries, setting),
+                ))
             }
             Operation::Preferences => Ok(Reply::Hits(
                 self.preferences()?.into_iter().take(8).collect(),

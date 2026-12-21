@@ -23,6 +23,7 @@ pub(crate) fn remote(req: Request, route: Route) {
             id,
             run,
             success: false,
+            style: Default::default(),
             answer: "Couldn't start a provider request.".into(),
             trace: vec![],
         });
@@ -53,7 +54,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
         agent,
         &req.cancel,
         |text| {
-            if early && opening::offer(req, text) {
+            if early && opening::offer(req, text, None) {
                 early = false
             }
         },

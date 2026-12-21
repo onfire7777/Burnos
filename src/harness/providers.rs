@@ -873,6 +873,7 @@ mod tests {
         let j = &h.profile().jobs[0];
         assert_eq!(j.status, Status::Cancelled);
         let late = Event::Done {
+            style: Default::default(),
             id: j.id,
             run: j.run,
             success: true,

@@ -302,6 +302,7 @@ mod tests {
                     folder: "Project/".repeat(40),
                     lines: vec!["sample output".repeat(40); 5],
                 },
+                View::voice_preferences("W".repeat(35), "First local answer", "Detailed"),
                 View::context(713, 38, 40, "Mnemosyne for explicit saves"),
             ] {
                 let r = Reply {

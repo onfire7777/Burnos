@@ -42,7 +42,7 @@ impl Revision {
 }
 
 impl Server {
-    fn source_record(&mut self, cid: &str) -> Result<Hit> {
+    pub(super) fn source_record(&mut self, cid: &str) -> Result<Hit> {
         let data = self.invoke("get", json!({"id":cid,"branch":"main","max_sensitivity":0}))?;
         let r = &data["record"];
         if data["kind"] != "evidence"
@@ -128,14 +128,15 @@ impl Server {
         if linked.len() > 1
             || linked.iter().any(|entry| {
                 entry["source_evidence_cids"] != json!([prior.id])
-                    || entry["statement"] != prior.text
-                    || preference(entry, &self.tenant, &self.owner).is_none()
+                    || preference(entry, &self.tenant, &self.owner).is_none_or(|p| {
+                        !voice::same_words(&p.text, &prior.text) || p.text.ends_with('…')
+                    })
             })
             || (prior.kind == Origin::Preference && linked.is_empty())
         {
             return Err("This preference needs a fresh review.".into());
         }
-        let update_profile = !linked.is_empty() || normal(&replacement).starts_with("i prefer ");
+        let update_profile = !linked.is_empty() || voice::explicit(&replacement);
         let receipt = self.invoke(
             "supersede",
             json!({

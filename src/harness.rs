@@ -736,6 +736,7 @@ impl Harness {
             }
             Event::Done {
                 success,
+                style,
                 answer,
                 trace,
                 ..
@@ -750,7 +751,10 @@ impl Harness {
                 job.result = answer.clone();
                 if job.role == Role::Talk {
                     self.memory.clear_selection();
+                    // The name and delivery style affect presentation only.
+                    // Changing either must preserve unrelated conversation turns.
                     self.memory.sources = trace.clone();
+                    self.memory.sources.extend(style.sources);
                 }
                 Self::record_evidence(job, trace);
                 job.progress.clear();
@@ -770,7 +774,7 @@ impl Harness {
                     Role::Talk => {
                         let mut r = Reply::new(
                             if success { Card::Caption } else { Card::Error },
-                            answer.clone(),
+                            brain::address(&answer, style.address.as_deref()),
                         );
                         if success && self.early_speech {
                             r.delivery = speaker::Delivery::Finish(id, run);
@@ -2148,6 +2152,9 @@ impl Harness {
         if let Some(r) = self.saved_skill_command(line, raw)? {
             return Ok(r);
         }
+        if let Some(reply) = self.voice_preference(line, raw)? {
+            return Ok(reply);
+        }
         if let Some(q) = personal::Question::parse(line) {
             return self.ask_personal(q);
         }
@@ -2463,6 +2470,7 @@ mod tests {
             let text = "Mars is a planet. It has two moons.";
             let r = h
                 .apply_event(Event::Done {
+                    style: Default::default(),
                     id,
                     run: attempt,
                     success: true,
@@ -2521,6 +2529,7 @@ mod tests {
             assert_eq!(h.select(Some(id), false).unwrap().status, Status::Cancelled);
             assert!(
                 h.apply_event(Event::Done {
+                    style: Default::default(),
                     id,
                     run: 1,
                     success: true,
@@ -2609,6 +2618,7 @@ mod tests {
             assert!(h.busy());
             h.hear("tell task one to count files");
             let stale = Event::Done {
+                style: Default::default(),
                 id: 1,
                 run: 1,
                 success: true,

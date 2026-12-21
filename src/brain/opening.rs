@@ -89,7 +89,7 @@ fn allowed(phrase: &str, question: &str, history: &[Dialogue]) -> bool {
         .any(|d| comparable(&d.answer).starts_with(&key))
 }
 
-pub(super) fn offer(req: &Request, partial: &str) -> bool {
+pub(super) fn offer(req: &Request, partial: &str, name: Option<&str>) -> bool {
     if req.job.role != Role::Talk || req.check().is_err() {
         return true;
     }
@@ -97,9 +97,11 @@ pub(super) fn offer(req: &Request, partial: &str) -> bool {
         return partial.len() >= 160;
     };
     if allowed(phrase, &req.job.goal, &req.history) {
-        let _ = req
-            .events
-            .send(Event::Opening(req.job.id, req.job.run, phrase.to_owned()));
+        let _ = req.events.send(Event::Opening(
+            req.job.id,
+            req.job.run,
+            address(phrase, name),
+        ));
     }
     true
 }

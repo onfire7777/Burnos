@@ -37,6 +37,8 @@ The preview uses the system font and writes sample PNGs. The benchmark measures 
 cargo run --release --locked --bin burnos -- replay test-profile models/qwen3.gguf "I am ready" "open settings" "open a terminal" "list files" "show tasks"
 ```
 
+Say “Show my voice preferences” to see your [nickname and local answer length](v2/MEMORY.md#local-voice-preferences). Say “Always call me Captain” and ask “What is the capital of Japan?” Then try “Show sources”.
+
 ## Review and stop work by voice
 
 “Show tasks” lists recent requests and their status. Follow with “Read task two” for the result, “Review task two” for evidence or “Tell task two to count files” to change an active worker's goal. “Stop task two” cancels that worker and its active delegation. “Stop everything” also interrupts voice output. A process might have changed files before it stopped.

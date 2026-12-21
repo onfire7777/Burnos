@@ -634,3 +634,136 @@ fn one_selected_quote_goes_to_a_local_agent_after_review() -> Result<()> {
     assert!(hear(&mut h, "Review task one").text.contains(short));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires BURNOS_MODELS, BURNOS_QWEN and BURNOS_TEST_MEMORY"]
+fn voice_preferences_apply_across_chats_and_restart_without_becoming_prompts() -> Result<()> {
+    let dir = ProfileDir::fresh("preferences")?;
+    let model = PathBuf::from(std::env::var("BURNOS_QWEN")?);
+    let mut say = voice_loop()?;
+    let mut h = dir.open(model.clone())?;
+    let first = say(&mut h, "Always call me Captain.")?;
+    assert!(first.text.to_lowercase().contains("captain"), "{first:?}");
+    let source = hear(&mut h, "Show sources").text;
+    let id = source.split_once("Source ").unwrap().1;
+    let direct = say(&mut h, "What do you call me?")?;
+    assert!(direct.text.to_lowercase().contains("captain"));
+    assert!(hear(&mut h, "Show sources").text.contains(id));
+    let again = hear(&mut h, "Always call me Captain");
+    assert!(!h.has_pending() && again.text.to_lowercase().contains("captain"));
+    let review = say(&mut h, "Always call me Skipper.")?;
+    assert_eq!(review.card, Card::Approval);
+    hear(&mut h, "Cancel");
+    assert!(!h.has_pending());
+    let brief = say(&mut h, "Keep your answers short.")?;
+    assert!(brief.text.contains("short"), "{brief:?}");
+    assert!(h.profile().history.is_empty());
+    h.enable_early_speech();
+    let preferences = say(&mut h, "Show my voice preferences.")?;
+    assert!(
+        preferences.text.contains("Captain")
+            && preferences.text.contains("Short")
+            && matches!(preferences.view, burnos::harness::View::Facts { .. })
+    );
+    let card = say(&mut h, "What is the capital of Japan?")?;
+    let text = card.text.to_lowercase();
+    assert!(
+        text.starts_with("captain, ") && text.contains("tokyo"),
+        "{card:?}"
+    );
+    assert!(
+        !h.profile().history[0]
+            .answer
+            .to_lowercase()
+            .contains("captain")
+    );
+    assert!(
+        !h.profile().jobs[0]
+            .result
+            .to_lowercase()
+            .contains("captain")
+    );
+    let sources = hear(&mut h, "Show sources");
+    assert!(
+        sources.text.contains(id) && sources.text.matches("Source ").count() == 2,
+        "{sources:?}"
+    );
+    hear(&mut h, "New conversation");
+    drop(h);
+
+    let mut h = dir.open(model.clone())?;
+    assert!(
+        say(&mut h, "How should you address me?")?
+            .text
+            .to_lowercase()
+            .contains("captain")
+    );
+    let reply = say(&mut h, "What is the capital of Germany?")?;
+    assert!(
+        reply.text.to_lowercase().starts_with("captain, ") && reply.text.contains("Berlin"),
+        "{reply:?}"
+    );
+    // Personalized output never becomes the model's conversational primer.
+    assert!(
+        h.profile()
+            .history
+            .iter()
+            .all(|t| !t.answer.to_lowercase().contains("captain"))
+    );
+    let other = ProfileDir::fresh("other-voice")?;
+    let mut isolated = other.open(other.0.join("no-model"))?;
+    assert!(
+        hear(&mut isolated, "What is my nickname?")
+            .text
+            .contains("don't have")
+    );
+    drop(isolated);
+    let review = say(&mut h, "Always call me Skipper.")?;
+    let accept = approval(&review);
+    assert!(say(&mut h, &accept)?.text.contains("Updated"));
+    assert!(
+        h.profile()
+            .recent_chat()
+            .iter()
+            .any(|turn| turn.answer.contains("Berlin")),
+        "Changing a salutation must not invalidate the answer it introduced"
+    );
+    let updated = hear(&mut h, "Show my preferences");
+    assert!(
+        updated.text.to_lowercase().contains("skipper")
+            && !updated.text.to_lowercase().contains("captain")
+    );
+    let replacement = hear(&mut h, "How should you address me?").text;
+    assert!(replacement.to_lowercase().contains("skipper"));
+    assert!(!hear(&mut h, "Show sources").text.contains(id));
+    hear(&mut h, "Pause memory");
+    assert!(hear(&mut h, "What do you call me?").text.contains("paused"));
+    assert!(
+        !hear(&mut h, "Name three colors.")
+            .text
+            .to_lowercase()
+            .contains("skipper")
+    );
+    hear(&mut h, "Resume memory");
+    let forget = approval(&hear(&mut h, "Forget about Skipper."));
+    assert!(hear(&mut h, &forget).text.contains("Removed"));
+    drop(h);
+    let mut h = dir.open(model)?;
+    assert!(
+        hear(&mut h, "What is my nickname?")
+            .text
+            .contains("don't have")
+    );
+    assert!(
+        hear(&mut h, "How long should your answers be?")
+            .text
+            .contains("short")
+    );
+    let reply = hear(&mut h, "What is the capital of Japan?");
+    assert!(
+        reply.text.contains("Tokyo")
+            && !reply.text.to_lowercase().contains("skipper")
+            && !reply.text.to_lowercase().contains("captain")
+    );
+    Ok(())
+}

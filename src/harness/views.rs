@@ -84,6 +84,16 @@ impl View {
         }
     }
 
+    pub(crate) fn voice_preferences(name: String, usage: &str, length: &str) -> Self {
+        Self::Facts {
+            rows: vec![
+                ("Call me", name),
+                ("Use my name", usage.to_owned()),
+                ("Answers", length.to_owned()),
+            ],
+            hint: "Say “Call me Alex” or “Keep your answers short”",
+        }
+    }
     pub(crate) fn context(active: u64, n: usize, limit: usize, memory: &str) -> Self {
         Self::Facts {
             rows: vec![

@@ -9,6 +9,7 @@ BurnOS keeps the active conversation in Rust and uses [Mnemosyne](https://github
 | “Memory status” | Check the packaged service, its version and the current recording mode. |
 | “Remember that my notebook is blue” | Save your words. “What color is my notebook?” asks for the original statement. |
 | “What do you remember about my notebook?” | Look up matching statements. “Show sources” gives dates and short evidence identifiers. |
+| “Always call me Captain” · “Keep your answers short” | [Personalize local chat](#local-voice-preferences). Say “Show my voice preferences” to see the settings. |
 | “Remember that I prefer short summaries” | Save the statement and link an explicit profile preference to its evidence. “Show my preferences” reads active, sourced preferences. |
 | “Correct that to my notebook is green” | After saving or hearing one statement, review its exact replacement. Say the full confirmation shown, or “Cancel”. |
 | “Show my preferences” · “Correct preference one to I prefer detailed answers” | Select the numbered item. “Show memories” and “Correct memory two to …” also work. |
@@ -27,6 +28,22 @@ BurnOS keeps the active conversation in Rust and uses [Mnemosyne](https://github
 | “Clear history” | Review a separate request to clear this profile’s chat, terminal and task history. This leaves Mnemosyne and files alone. |
 
 An eligible completed chat goes to Mnemosyne by default. The app excludes literal dictation, raw microphone audio, settings, terminal output and jobs from automatic chat capture. Secret detection is a guard against common patterns. Never dictate a password, key or other sensitive material. See [local data and controls](../PRIVACY.md). Topic removal covers the active store and matching local chat turns. Copies in the former app, independent backups, files, other user profiles or separate devices are outside that operation.
+
+## Local voice preferences
+
+<p align="center"><img src="../assets/voice-preferences.png" width="375" alt="The Memory card shows Captain, every local answer, and short answers above the orb"></p>
+
+Say **“Call me Alex”** to hear the name in the first local model answer of a fresh chat. **“Always call me Captain”** uses it in every local model answer. Try **“What do you call me?”** or **“How should you address me?”** to hear the current setting. A nickname is separate from a fact about your name. Use one or two short words. The assistant rejects ambiguous requests such as “Call me tomorrow” as nickname settings.
+
+Say **“Keep your answers short”**, **“Give me detailed answers”** or **“Use normal answers”**. A fixed local instruction asks for one sentence, three or four sentences with a reason, or the default one or two. These are model preferences. Actual lengths vary. A specific request for a short or more detailed answer can override the default for that turn.
+
+A change to an existing choice shows a review. Say the confirmation phrase or “Cancel”. **“Stop using my nickname”** changes how BurnOS addresses you. To remove matching evidence instead, use **“Forget about Captain”** and check the proposed matches. “Show sources” after a local answer identifies preferences used to deliver it. Changing the nickname preserves unrelated conversation context.
+
+The [original profile code](https://github.com/onfire7777/Burnos/blob/fffce3370c91e6aef34798e32a56e3b0c794fd6d/agent.cpp#L3082-L3136) prioritized standing instructions. The [old write path](https://github.com/onfire7777/Burnos/blob/fffce3370c91e6aef34798e32a56e3b0c794fd6d/agent.cpp#L3188-L3221) linked each instruction to the speaker. The [Rust adapter](../../src/memory/voice.rs) recognizes the old label only for supported choices and checks that a single readable user source says the same thing. A mismatched source, another profile or a model suggestion cannot set these options.
+
+[Presentation](../../src/brain/style.rs) happens locally. BurnOS keeps the added nickname out of model prompts, turn history, automatic captures, agent goals and provider requests. A cold service may miss the 125 ms lookup window. While the decoder works, BurnOS can still use a verified name received before the first spoken phrase. It never delays speech for a late name or changes the answer style halfway through. A late fact or length preference waits for another lookup.
+
+The [voice test](../../tests/memory.rs) runs on a disposable profile with generated speech, the local recognizer and real memory service. It exercises cancellation, correction, isolation, pause, erasure and restart. The separate old-format test uses a timestamped user statement, a mismatched source and an unsupported standing instruction.
 
 ## Give a local agent one memory
 

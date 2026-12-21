@@ -6,11 +6,13 @@ use crate::memory::{self, Operation as Op, Reply as Answer};
 use crate::store::Observation;
 use std::collections::VecDeque;
 mod brief;
+mod choices;
 mod delivery;
 mod past;
 mod skills;
 
 enum Inquiry {
+    VoicePreferences,
     Personal(Question),
     Topic(String),
     Brief(String),
@@ -105,6 +107,7 @@ impl Harness {
         };
         let question = match (&action, question) {
             (Op::Recall(topic), None) => Some(Inquiry::Topic(topic.to_owned())),
+            (Op::VoicePreferences, None) => Some(Inquiry::VoicePreferences),
             (_, question) => question,
         };
         let progress = match &action {
@@ -250,8 +253,20 @@ impl Harness {
             let answer = result.map_err(
                 |_| "Memory could not confirm that request. Check memory status and review again.",
             )?;
+            if let Answer::ChangeChoice(change) = answer {
+                let summary = change.review();
+                return Ok(Some(self.review(Action::ReviseMemory(change), summary)));
+            }
             if let Some(text) = request.saved_words {
                 let (id, kind) = match &answer {
+                    Answer::CurrentChoice(previous) => {
+                        let setting = memory::Choice::parse(&previous.text)
+                            .ok_or("Preference unavailable.")?
+                            .setting();
+                        return self
+                            .describe_choice(setting, Some(previous.clone()))
+                            .map(Some);
+                    }
                     Answer::Saved(cid) => (cid, memory::Origin::User),
                     Answer::Preference { cid, active } => (
                         cid,
@@ -271,6 +286,10 @@ impl Harness {
                 }]);
             }
             let mut reply = match answer {
+                Answer::VoicePreference(setting, hit) => self.describe_choice(setting, hit)?,
+                Answer::CurrentChoice(_) | Answer::ChangeChoice(_) => {
+                    return Err("Unexpected preference receipt.".into());
+                }
                 Answer::Ready { tools } => {
                     let status = if !self.profile().memory_on {
                         "paused"
@@ -364,12 +383,24 @@ impl Harness {
                 }
                 Answer::Preference { cid, active } => {
                     self.memory.sources = vec![format!("Your preference. Source {}", &cid[..12])];
+                    let description = active
+                        .then(|| {
+                            self.memory
+                                .selected
+                                .as_ref()?
+                                .1
+                                .first()
+                                .and_then(|h| memory::Choice::parse(&h.text))
+                        })
+                        .flatten();
                     Reply::new(
                         Card::Memory,
-                        if active {
-                            "Saved your preference."
+                        if let Some(choice) = description {
+                            choice.describe()
+                        } else if active {
+                            "Saved your preference.".into()
                         } else {
-                            "Saved your words, but couldn't confirm the profile update."
+                            "Saved your words, but couldn't confirm the profile update.".into()
                         },
                     )
                 }
@@ -383,6 +414,11 @@ impl Harness {
                         return Err("That task changed. Choose the source again.".into());
                     };
                     self.start_brief(source, goal)?
+                }
+                Answer::Hits(hits)
+                    if matches!(request.question, Some(Inquiry::VoicePreferences)) =>
+                {
+                    self.present_voice_preferences(hits)
                 }
                 Answer::Hits(mut hits) => {
                     hits.retain(|h| h.kind != memory::Origin::User || declarative(&h.text));

@@ -565,6 +565,14 @@ pub enum Tool {
     Terminal {
         command: String,
         #[serde(default)]
+        workdir: Option<String>,
+        #[serde(default)]
+        timeout: Option<u64>,
+        #[serde(default)]
+        background: bool,
+        #[serde(default)]
+        pty: bool,
+        #[serde(default)]
         follow_up: Option<crate::store::FollowUp>,
     },
     Write {
@@ -629,6 +637,12 @@ impl Tool {
 
 #[derive(Debug)]
 pub enum Event {
+    Input {
+        id: u64,
+        run: u64,
+        closed: bool,
+        ok: bool,
+    },
     Usage(u64, u64, crate::usage::Sample),
     Opening(u64, u64, String),
     Step(u64, u64, String),

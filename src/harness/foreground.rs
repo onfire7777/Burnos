@@ -41,6 +41,10 @@ impl Harness {
                 }
                 return Ok(None);
             }
+            Event::Input { .. } if occupied => {
+                self.apply_event(event)?;
+                return Ok(None);
+            }
             Event::Done { id, run, .. } if occupied || self.has_pending() => {
                 notice = Some((*id, *run));
             }

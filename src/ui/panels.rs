@@ -413,6 +413,7 @@ impl Painter {
                 Some(s)
             }
             View::Process {
+                accepts_input,
                 task,
                 terminal,
                 seconds,
@@ -421,13 +422,18 @@ impl Painter {
                 lines,
             } => {
                 let aside = format!("Running  ·  {:02}:{:02}", seconds / 60, seconds % 60);
+                let hint = if *accepts_input {
+                    format!("Say “Send to terminal {terminal}” or “Close input”")
+                } else {
+                    format!("Say “Read the last lines” or “Stop task {task}”")
+                };
                 let mut s = self.sheet(
                     scale,
                     &format!("Terminal {terminal}"),
                     &aside,
                     MINT,
                     174.,
-                    &format!("Say “Read the last lines” or “Stop task {task}”"),
+                    &hint,
                 );
                 draw(
                     self.face,
@@ -609,6 +615,7 @@ mod tests {
                     ],
                 }),
                 View::Process {
+                    accepts_input: true,
                     task: 938,
                     terminal: 12,
                     seconds: 126,

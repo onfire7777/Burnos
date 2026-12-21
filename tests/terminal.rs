@@ -200,3 +200,79 @@ fn quit_while_project_is_running() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires BURNOS_MODELS and the macOS cat program"]
+fn voice_drives_an_interactive_program_and_reports_usage() -> Result<()> {
+    let dir = ProfileDir::fresh("pipe-voice")?;
+    let mut h = Harness::open(
+        &dir.0,
+        dir.0.join("absent"),
+        None,
+        Desktop::new(Detached, true),
+    )?;
+    let mut say = common::spoken(|h, transcript| {
+        let r = h.hear(transcript);
+        eprintln!("{transcript} → {}", r.text);
+        r
+    })?;
+    let mut review = |h: &mut Harness, phrase: &str| -> Result<Reply> {
+        let r = say(h, phrase)?;
+        assert_eq!(r.card, Card::Approval, "{phrase} {r:?}");
+        say(
+            h,
+            &format!(
+                "Confirm {}.",
+                approval(&r).strip_prefix("confirm ").unwrap()
+            ),
+        )
+    };
+    let r = review(&mut h, "Start interactive program cat.")?;
+    assert_eq!(r.card, Card::Terminal, "{r:?}");
+    let start = Instant::now();
+    loop {
+        h.poll();
+        if matches!(
+            h.hear("Watch terminal one").view,
+            View::Process {
+                accepts_input: true,
+                ..
+            }
+        ) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        review(&mut h, "Send to terminal one blue sky.")?.card,
+        Card::Terminal
+    );
+    let start = Instant::now();
+    while h.profile().jobs[0].progress != "Input sent." {
+        h.poll();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(review(&mut h, "Close input.")?.card, Card::Terminal);
+    let start = Instant::now();
+    while h.busy() {
+        h.poll();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(h.profile().jobs[0].status, Status::Finished);
+    assert!(
+        h.profile().jobs[0]
+            .result
+            .to_lowercase()
+            .contains("blue sky")
+    );
+    let usage = say(&mut h, "Show task one context.")?;
+    assert!(usage.text.contains("without calling a model"));
+    let review = say(&mut h, "Run program Rust C double dash version.")?;
+    assert!(review.text.contains("rustc --version"), "{review:?}");
+    h.hear("cancel");
+    Ok(())
+}

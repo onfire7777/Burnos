@@ -14,7 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 mod output;
+mod program;
 pub(crate) use output::Monitor;
+pub(crate) use program::ordinary as ordinary_terminal_text;
 pub const OUTPUT: usize = 12 * 1024;
 pub fn clip(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -482,6 +484,10 @@ pub type Cancel = Arc<AtomicBool>;
 pub struct Program {
     name: String,
     args: Vec<String>,
+    pinned: Option<program::Location>,
+    pub(crate) directory: Option<PathBuf>,
+    pub(crate) interactive: bool,
+    timeout: Duration,
 }
 impl Program {
     pub(crate) fn review(&self, terminal: u64, cwd: &Path) -> String {
@@ -490,10 +496,20 @@ impl Program {
         } else {
             format!("workspace/{}", cwd.display())
         };
-        format!(
+        let mut message = format!(
             "Run {} in terminal {terminal} at {folder}? Project code will have your account's access.",
             self.display()
-        )
+        );
+        if let Some(target) = &self.pinned {
+            message.push_str(&format!("\nProgram file {}.", target.path.display()));
+        }
+        if self.interactive {
+            message.push_str(" Keep input open for reviewed text.");
+        }
+        if self.timeout != Duration::from_secs(180) {
+            message.push_str(&format!(" Time limit {} seconds.", self.timeout.as_secs()));
+        }
+        message
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -505,41 +521,11 @@ impl Program {
             "git status" => "git status --short",
             other => other,
         };
-        let mut words = line.split_whitespace();
-        let name = words.next().ok_or("Name a program")?;
-        let args: Vec<_> = words.map(str::to_string).collect();
-        let verb = args.first().map(String::as_str).unwrap_or_default();
-        if !matches!(
-            (name, verb),
-            (
-                "cargo",
-                "test" | "check" | "build" | "fmt" | "clippy" | "--version"
-            ) | ("git", "status" | "diff" | "log" | "branch" | "--version")
-                | ("rustc", "--version")
-        ) || !args[1.min(args.len())..].iter().all(|s| {
-            matches!(
-                s.as_str(),
-                "--short"
-                    | "--stat"
-                    | "--check"
-                    | "--locked"
-                    | "--offline"
-                    | "--oneline"
-                    | "--list"
-                    | "--lib"
-                    | "--release"
-                    | "--all-targets"
-            )
-        }) {
-            return Err("Available programs are Cargo build, check, test, format or Clippy, Git status, diff, log or branch list, and version checks.".into());
+        let program = Self::words(line)?;
+        if !program.project_tool() {
+            return Err("Choose a project command, or say run program and name the installed tool yourself.".into());
         }
-        if verb == "fmt" && !args.iter().any(|s| s == "--check") {
-            return Err("Only cargo fmt --check is available".into());
-        }
-        Ok(Self {
-            name: name.into(),
-            args,
-        })
+        Ok(program)
     }
 
     /// A Finder launch has a small PATH. Use installed programs at absolute
@@ -550,16 +536,16 @@ impl Program {
         let mut folders: Vec<_> = std::env::split_paths(&path)
             .filter(|p| p.is_absolute() && !p.starts_with(root))
             .collect();
-        if matches!(self.name.as_str(), "cargo" | "rustc")
-            && let Some(dir) = std::env::var_os("CARGO_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .or_else(|| std::env::home_dir().map(|d| d.join(".cargo")))
+        if let Some(dir) = std::env::var_os("CARGO_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::home_dir().map(|d| d.join(".cargo")))
         {
             folders.push(dir.join("bin"));
         }
         #[cfg(target_os = "macos")]
-        folders.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+        folders
+            .extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
         #[cfg(windows)]
         if self.name == "git"
             && let Some(base) = std::env::var_os("ProgramFiles")
@@ -578,6 +564,9 @@ impl Program {
                     self.name
                 )
             })?;
+        if let Some(reviewed) = &self.pinned {
+            reviewed.recheck(&program)?;
+        }
         let mut command = Command::new(program);
         let dirs = folders
             .into_iter()
@@ -625,7 +614,10 @@ impl Program {
         Ok(command)
     }
     pub fn display(&self) -> String {
-        format!("{} {}", self.name, self.args.join(" "))
+        shlex::try_join(
+            std::iter::once(self.name.as_str()).chain(self.args.iter().map(String::as_str)),
+        )
+        .expect("Program words never contain NUL")
     }
 }
 pub fn execute(p: &Program, root: &Path, cwd: &Path, cancel: &Cancel) -> Result<(bool, String)> {
@@ -644,13 +636,17 @@ pub(crate) fn execute_with_output(
     let mut cmd = p.command(root)?;
     cmd.args(&p.args)
         .current_dir(resolve(root, cwd)?)
-        .stdin(Stdio::null())
+        .stdin(if p.interactive {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("CARGO_TERM_COLOR", "never");
-    output::run(&mut cmd, cancel, monitor, Duration::from_secs(180))
+    output::run(&mut cmd, cancel, monitor, p.timeout)
 }
 #[cfg(test)]
 mod tests {

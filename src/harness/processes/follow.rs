@@ -3,7 +3,7 @@
 use super::*;
 
 impl FollowUp {
-    fn parse(s: &str) -> Option<Self> {
+    pub(super) fn parse(s: &str) -> Option<Self> {
         let s = s.strip_prefix("then ").unwrap_or(s);
         Some(match s {
             "explain the failures"
@@ -66,7 +66,7 @@ impl Harness {
         cwd: PathBuf,
         follow: Option<FollowUp>,
     ) -> (Action, String) {
-        let mut summary = program.review(id, &cwd);
+        let mut summary = program.review(id, program.directory.as_deref().unwrap_or(&cwd));
         if let Some(intent) = follow {
             summary.push(' ');
             summary.push_str(intent.review());

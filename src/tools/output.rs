@@ -1,5 +1,7 @@
 //! One reader per pipe on the terminal worker itself. Output is bounded,
 //! so even an abandoned pipe cannot strand another thread or the UI.
+mod input;
+pub(super) mod scrub;
 use super::*;
 use crate::platform::process::Process;
 use std::{collections::VecDeque, io, sync::Mutex};
@@ -14,12 +16,14 @@ const TURN: usize = 128 * 1024;
 pub(crate) struct Monitor {
     pub(crate) started: Instant,
     text: Arc<Mutex<String>>,
+    input: input::Port,
 }
 impl Default for Monitor {
     fn default() -> Self {
         Self {
             started: Instant::now(),
             text: Arc::default(),
+            input: input::Port::default(),
         }
     }
 }
@@ -31,11 +35,17 @@ impl Monitor {
 
 #[derive(Default)]
 struct Capture {
+    records: scrub::Records,
+    bytes: Budget,
+}
+
+#[derive(Default, Clone)]
+struct Budget {
     head: Vec<u8>,
     tail: VecDeque<u8>,
     clipped: bool,
 }
-impl Capture {
+impl Budget {
     fn add(&mut self, data: &[u8]) {
         let split = (HEAD - self.head.len()).min(data.len());
         self.head.extend_from_slice(&data[..split]);
@@ -57,6 +67,17 @@ impl Capture {
         let s = String::from_utf8_lossy(&bytes)
             .replace(|c: char| c.is_control() && !['\n', '\t'].contains(&c), " ");
         clip(s.trim_end(), OUTPUT / 2 - 40)
+    }
+}
+
+impl Capture {
+    fn add(&mut self, data: &[u8]) {
+        self.records.push(data, |s| self.bytes.add(s));
+    }
+    fn text(&self) -> String {
+        let mut final_bytes = self.bytes.clone();
+        final_bytes.add(self.records.remaining().as_bytes());
+        final_bytes.text()
     }
     fn drain(&mut self, reader: &mut impl Pipe) -> io::Result<usize> {
         let mut total = 0;
@@ -135,9 +156,11 @@ impl<T: Read + std::os::windows::io::AsRawHandle> Pipe for T {
         self.read(&mut buf[..size])
     }
 }
-fn render(out: &Capture, err: &Capture) -> String {
-    let a = out.text();
-    let b = err.text();
+fn render(out: &Capture, err: &Capture, finished: bool) -> String {
+    // Only expose terminated records while the process is running.
+    let text = |s: &Capture| if finished { s.text() } else { s.bytes.text() };
+    let a = text(out);
+    let b = text(err);
     if a.is_empty() {
         b
     } else if b.is_empty() {
@@ -156,6 +179,9 @@ pub(super) fn run(
         return Err("Stopped before launch".into());
     }
     let mut process = Process::launch(cmd)?;
+    if let Some(input) = process.child.stdin.take() {
+        monitor.input.attach(input, cancel.clone())?;
+    }
     let mut out = process
         .child
         .stdout
@@ -190,15 +216,15 @@ pub(super) fn run(
             // from an unrelated process that retained a duplicate handle.
             stdout.drain(&mut out)?;
             stderr.drain(&mut err)?;
-            let message = format!("{status}\n{}", render(&stdout, &stderr));
+            let message = format!("{status}\n{}", render(&stdout, &stderr, true));
             return Ok((status.success(), clip(&message, OUTPUT)));
         }
         changed |= bytes > 0;
         if changed && published.is_none_or(|at| at.elapsed() >= Duration::from_millis(120)) {
             let snapshot = if recent_stdout {
-                render(&stderr, &stdout)
+                render(&stderr, &stdout, false)
             } else {
-                render(&stdout, &stderr)
+                render(&stdout, &stderr, false)
             };
             *monitor.text.lock().unwrap_or_else(|p| p.into_inner()) = snapshot;
             published = Some(Instant::now());
@@ -252,6 +278,11 @@ mod tests {
             return;
         }
         match mode.as_str() {
+            "input" => {
+                let mut buffer = String::new();
+                std::io::stdin().read_to_string(&mut buffer).unwrap();
+                println!("accepted {buffer:?}");
+            }
             "leaf" => {
                 fs::write("in-child", "running").unwrap();
                 std::thread::sleep(Duration::from_millis(1350));
@@ -285,6 +316,33 @@ mod tests {
             }
             _ => panic!("unrecognized test"),
         }
+    }
+    #[test]
+    fn reviewed_input_pipe_can_close_without_killing_the_process() -> Result<()> {
+        let root = crate::store::fixture();
+        crate::store::private_dir(&root)?;
+        fs::write(root.join("own-fixture"), "")?;
+        let mut cmd = fixture("input", &root);
+        cmd.stdin(Stdio::piped());
+        let monitor = Monitor::default();
+        let m = monitor.clone();
+        let runner = std::thread::spawn(move || {
+            run(&mut cmd, &Cancel::default(), &m, Duration::from_secs(8))
+        });
+        let start = Instant::now();
+        while !monitor.accepts_input() && start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        for data in [Some(b"one ".to_vec()), Some(b"line\n".to_vec()), None] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            monitor.submit_input(data, move |ok| tx.send(ok).unwrap())?;
+            assert!(rx.recv_timeout(Duration::from_secs(2))?);
+        }
+        assert!(!monitor.accepts_input());
+        let (ok, text) = runner.join().unwrap()?;
+        assert!(ok && text.contains("one line"), "{text}");
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
     #[test]
     fn root_exit_and_stop_close_descendants_and_return_current_output() -> Result<()> {

@@ -112,10 +112,10 @@ impl Reader {
 
 impl Harness {
     pub(crate) fn page_control_command(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
-        let line = commands::polite(line);
-        if let Some(reply) = self.live_command(line, raw)? {
+        if let Some(reply) = self.live_command(commands::lead(line), raw)? {
             return Ok(Some(reply));
         }
+        let line = commands::polite(line);
         if let Some(site) = suffix(line, SNAPSHOTS) {
             let url = PageUrl::spoken(&recall::spoken_tail(raw, site))?;
             return Ok(Some(self.request_visit(Visit {

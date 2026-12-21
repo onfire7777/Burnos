@@ -2,7 +2,10 @@
 //! in RAM, and no process output ever routes through the command parser.
 use super::*;
 mod follow;
+mod input;
+mod launch;
 pub(super) use follow::diagnostic;
+pub(super) use input::Entry;
 
 /// Cancellation stays asynchronous while the orb is in use. On shutdown
 /// the last worker must be allowed to drop its process group before the
@@ -58,6 +61,17 @@ pub(super) fn version_request(line: &str) -> Option<&'static str> {
         "rust" | "rust c" | "rustc" => Some("rustc --version"),
         "git" => Some("git --version"),
         "cargo" => Some("cargo --version"),
+        "python" | "python three" | "python 3" => Some(if cfg!(windows) {
+            "python --version"
+        } else {
+            "python3 --version"
+        }),
+        "node" | "node js" | "node.js" => Some("node --version"),
+        "go" | "golang" => Some("go version"),
+        "deno" => Some("deno --version"),
+        "bun" => Some("bun --version"),
+        "dot net" | ".net" => Some("dotnet --version"),
+        "uv" | "u v" => Some("uv --version"),
         _ => None,
     }
 }
@@ -98,6 +112,7 @@ impl Harness {
         }
         reply.view = View::Process {
             task: job.id,
+            accepts_input: monitor.accepts_input(),
             terminal,
             seconds,
             program: job.goal.clone(),
@@ -115,6 +130,7 @@ impl Harness {
         let View::Process {
             task,
             seconds,
+            accepts_input,
             lines,
             ..
         } = &mut reply.view
@@ -125,6 +141,7 @@ impl Harness {
             return false;
         };
         *seconds = m.started.elapsed().as_secs();
+        *accepts_input = m.accepts_input();
         *lines = last_lines(&m.current(), 5);
         true
     }

@@ -17,6 +17,8 @@ argus-dom = { path = "vendor/argus-dom" }
 argus-html = { path = "vendor/argus-html" }
 iri-string = "=0.7.16"
 rayon = "1.12"
+regex = "=1.13.2"
+shlex = "=2.0.1"
 loqui-g2p = "=0.4.0"
 capta = "0.2.0"
 sonora-aec3 = "=0.3.0"

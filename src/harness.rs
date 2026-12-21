@@ -144,6 +144,7 @@ enum Action {
     Delegate(String),
     Remember(String),
     Execute(Program, u64, PathBuf, Option<FollowUp>),
+    Input(processes::Entry),
     EraseMemory(crate::memory::Erasure),
     EraseSelected(crate::memory::Hit),
     ReviseMemory(crate::memory::Revision),
@@ -533,7 +534,10 @@ impl Harness {
             .unwrap_or_default();
         let mut job = Job::new(id, role, goal);
         job.terminal = terminal;
-        job.cwd = cwd;
+        job.cwd = program
+            .as_ref()
+            .and_then(|p| p.directory.clone())
+            .unwrap_or(cwd);
         match input {
             JobInput::Local => {}
             JobInput::Terminal(follow) => job.follow_up = follow,
@@ -808,6 +812,7 @@ impl Harness {
     fn apply_event(&mut self, event: Event) -> Result<Option<Reply>> {
         let (id, run) = match &event {
             Event::Opening(id, run, _)
+            | Event::Input { id, run, .. }
             | Event::Usage(id, run, _)
             | Event::Step(id, run, _)
             | Event::Done { id, run, .. }
@@ -823,6 +828,26 @@ impl Harness {
             return Ok(None);
         };
         match event {
+            Event::Input { closed, ok, .. } => {
+                if job.role != Role::Terminal {
+                    return Ok(None);
+                }
+                let message = if !ok {
+                    "I couldn’t confirm the input. Check the terminal."
+                } else if closed {
+                    "Input closed."
+                } else {
+                    "Input sent."
+                };
+                job.progress = message.into();
+                if self.muted || !self.awake || self.dictating || self.pending.is_some() {
+                    return Ok(None);
+                }
+                Ok(Some(Reply::new(
+                    Card::Terminal,
+                    format!("Task {id}. {message}"),
+                )))
+            }
             Event::Usage(_, _, sample) => {
                 if !job.direct
                     && job.role != Role::Terminal
@@ -1097,8 +1122,24 @@ impl Harness {
         use brain::Tool;
         self.projects.check()?;
         match tool {
-            Tool::Terminal { command, follow_up } => {
-                let program = Program::parse(command.trim())?;
+            Tool::Terminal {
+                command,
+                follow_up,
+                workdir,
+                timeout,
+                pty,
+                background: _,
+            } => {
+                if pty {
+                    return Err(
+                        "This program needs a console. Use a non-interactive command.".into(),
+                    );
+                }
+                if self.providers.contains_key(&command) {
+                    return Err("Keep credentials out of terminal commands.".into());
+                }
+                let mut program = Program::parse(command.trim())?;
+                program.settings(&self.workspace, workdir, timeout)?;
                 let id = if let Some(id) = self.profile().current {
                     id
                 } else {
@@ -1272,6 +1313,7 @@ impl Harness {
                     format!("Saved and verified {}.", edit.name),
                 ))
             }
+            Action::Input(entry) => self.send_input(entry),
             Action::Execute(program, id, cwd, follow) => {
                 if self.profile().current != Some(id) || self.cwd() != cwd {
                     return Err("Terminal changed. Please ask again.".into());
@@ -2324,6 +2366,12 @@ impl Harness {
         }
         if let Some(r) = self.records(line, raw)? {
             return Ok(r);
+        }
+        if let Some(reply) = self.input_command(line, raw)? {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.launch_command(line, raw)? {
+            return Ok(reply);
         }
         if let Some(reply) = self.terminal_follow_up(line)? {
             return Ok(reply);

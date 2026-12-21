@@ -3,6 +3,13 @@
 use crate::tools::normal;
 
 pub fn polite(line: &str) -> &str {
+    let s = lead(line);
+    s.strip_suffix(" please")
+        .or_else(|| s.strip_suffix(" now"))
+        .unwrap_or(s)
+}
+/// Preserve trailing words inside a literal payload such as terminal input.
+pub(crate) fn lead(line: &str) -> &str {
     let mut s = line;
     for options in [
         &[
@@ -22,9 +29,7 @@ pub fn polite(line: &str) -> &str {
             s = rest;
         }
     }
-    s.strip_suffix(" please")
-        .or_else(|| s.strip_suffix(" now"))
-        .unwrap_or(s)
+    s
 }
 fn activity(s: &str) -> bool {
     let mut s = s.strip_suffix(" mode").unwrap_or(s);

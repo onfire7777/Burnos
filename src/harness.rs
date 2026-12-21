@@ -114,6 +114,7 @@ enum Action {
     Execute(Program, u64, PathBuf),
     Forget(String),
     EraseMemory(crate::memory::Erasure),
+    ReviseMemory(crate::memory::Revision),
     Clear,
     Skill(String, String, String),
     Desktop(crate::desktop::Proposal),
@@ -557,6 +558,7 @@ impl Harness {
                 };
                 job.result = answer.clone();
                 if job.role == Role::Talk {
+                    self.memory.clear_selection();
                     self.memory.sources = trace.clone();
                 }
                 job.evidence = trace;
@@ -794,6 +796,7 @@ impl Harness {
                 )
             }
             Action::EraseMemory(preview) => self.erase_approved(preview),
+            Action::ReviseMemory(change) => self.revise_approved(change),
             Action::Forget(needle) => {
                 self.session.clear();
                 let before = self.profile().facts.len();
@@ -1647,6 +1650,9 @@ impl Harness {
         }
         self.replaying = false;
         let reply = self.route(&line, raw).unwrap_or_else(Reply::error);
+        if !self.replaying && !line.is_empty() && !recall::sources_command(&line) {
+            self.memory.clear_selection();
+        }
         if self.replaying {
             reply
         } else {
@@ -1907,8 +1913,8 @@ impl Harness {
                 "I'm BurnOS, your voice assistant. Ask a question or tell me what you want to work on.",
             ));
         }
-        if self.memory.erasing() {
-            return Ok(Reply::silent(Card::Memory, "Finishing the memory removal…"));
+        if self.memory.changing() {
+            return Ok(Reply::silent(Card::Memory, "Finishing the memory update…"));
         }
         if let Some(q) = personal::Question::parse(line) {
             return self.ask_personal(q);

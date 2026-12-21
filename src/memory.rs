@@ -22,12 +22,17 @@ use std::{
     time::Duration,
 };
 
+mod revision;
+pub use revision::Revision;
+
 pub const REVISION: &str = "89d3488b22d0da992f6bfe1bd6d0008e19b68592";
 pub const VERSION: &str = "1.7.0+89d3488b";
 const TENANT: &str = "burnos";
 const OWNER: &str = "owner";
 const REQUIRED: &[&str] = &[
     "capture",
+    "supersede",
+    "get",
     "observe_turn",
     "search",
     "list_memories",
@@ -86,6 +91,7 @@ pub enum Operation {
     Proposals,
     Preview(String),
     Erase(Erasure),
+    Revise(Revision),
     Observe {
         session: String,
         id: String,
@@ -100,6 +106,11 @@ pub enum Reply {
         tools: usize,
     },
     Saved(String),
+    Revised {
+        prior: Hit,
+        current: Hit,
+        active: bool,
+    },
     Preference {
         cid: String,
         active: bool,
@@ -426,7 +437,9 @@ impl Server {
         args["tenant_id"] = json!(self.tenant);
         args["user_id"] = json!(self.owner);
         let (role, tier) = match name {
-            "search" | "list_memories" | "profile_context" | "working_query" => ("reader", 1),
+            "get" | "search" | "list_memories" | "profile_context" | "working_query" => {
+                ("reader", 1)
+            }
             "capture" if args["actor"] == "assistant" => ("agent", 2),
             // Only the direct "remember" path carries user-authored words.
             // A model suggestion stays at 2 even after explicit approval.
@@ -434,6 +447,7 @@ impl Server {
                 ("agent", 0)
             }
             "profile_record_explicit" => ("agent", 0),
+            "supersede" if args["actor"] == "user" => ("agent", 0),
             "observe_turn" => ("agent", 1),
             "forget_matching" => ("consolidator", 0),
             _ => return Err("Unsupported memory operation".into()),
@@ -487,20 +501,12 @@ impl Server {
                 }
                 let cid = id(&data, "cid")?;
                 if !reviewed && normal(&text).starts_with("i prefer ") {
-                    let active = (|| -> Result<bool> {
-                        if !self.preferences()?.iter().any(|p| p.id == cid) {
-                            self.invoke(
-                                "profile_record_explicit",
-                                json!({"statement":text,"source_evidence_cids":[cid]}),
-                            )?;
-                        }
-                        Ok(self.preferences()?.iter().any(|p| p.id == cid))
-                    })()
-                    .unwrap_or(false);
+                    let active = self.set_preference(&cid, &text).unwrap_or(false);
                     return Ok(Reply::Preference { cid, active });
                 }
                 Ok(Reply::Saved(cid))
             }
+            Operation::Revise(change) => self.revise(change),
             Operation::Observe {
                 session,
                 id,

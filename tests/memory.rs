@@ -241,6 +241,27 @@ fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
             .text
             .contains("Conversation 1")
     );
+    round(&mut h, "What is my cat called?")?;
+    let change = round(&mut h, "Correct that to my cat is named Mango.")?;
+    let words = approval(&change);
+    assert!(change.text.to_lowercase().contains("mango"), "{change:?}");
+    assert!(hear(&mut h, &words).text.contains("Updated"));
+    assert!(
+        h.profile()
+            .recent_chat()
+            .iter()
+            .all(|d| !d.request.to_lowercase().contains("pepper"))
+    );
+    let updated = round(&mut h, "What is my cat called?")?;
+    assert!(updated.text.to_lowercase().contains("mango"), "{updated:?}");
+    let proof = round(&mut h, "Show sources.")?;
+    assert_ne!(proof.text, source);
+    assert!(proof.text.contains("Source "));
+    assert!(
+        hear(&mut h, "What was my last question?")
+            .text
+            .contains("later corrected")
+    );
     let prompt = round(&mut h, "Forget about Pepper.")?;
     let words = approval(&prompt);
     assert!(hear(&mut h, &words).text.contains("Removed"));
@@ -252,6 +273,20 @@ fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
     );
     assert_eq!(hear(&mut h, "Resume conversation one.").card, Card::Error);
     assert!(
+        hear(&mut h, "What is my cat called?")
+            .text
+            .to_lowercase()
+            .contains("mango")
+    );
+    let erase = approval(&hear(&mut h, "Forget about Mango."));
+    assert!(hear(&mut h, &erase).text.contains("Removed"));
+    assert!(
+        !hear(&mut h, "What is my cat called?")
+            .text
+            .to_lowercase()
+            .contains("mango")
+    );
+    assert!(
         h.profile()
             .history
             .iter()
@@ -262,6 +297,98 @@ fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
             .jobs
             .iter()
             .all(|j| !j.goal.to_lowercase().contains("pepper"))
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a packaged test service at BURNOS_TEST_MEMORY"]
+fn reviewed_corrections_survive_restart_and_leave_other_sources_alone() -> Result<()> {
+    let dir = ProfileDir::fresh("correction")?;
+    let open = || dir.open(dir.0.join("no-model"));
+    let mut h = open()?;
+    hear(&mut h, "Please remember that my bicycle is purple.");
+    let pending = hear(&mut h, "Correct that to my bicycle is green.");
+    assert!(pending.text.contains("purple") && pending.text.contains("green"));
+    let declined = approval(&pending);
+    hear(&mut h, "Cancel");
+    assert_eq!(hear(&mut h, &declined).card, Card::Error);
+    assert!(
+        hear(&mut h, "What color is my bicycle?")
+            .text
+            .contains("purple")
+    );
+    let old_citation = hear(&mut h, "Show sources").text;
+    let words = approval(&hear(&mut h, "Correct that to my bicycle is teal."));
+    assert!(hear(&mut h, &words).text.contains("Updated"));
+    assert_eq!(hear(&mut h, &words).card, Card::Error);
+    assert!(
+        hear(&mut h, "What color is my bicycle?")
+            .text
+            .contains("teal")
+    );
+    let citation = hear(&mut h, "Show sources").text;
+    assert_ne!(citation, old_citation);
+    hear(&mut h, "Keep in mind that I prefer black tea.");
+    hear(&mut h, "Can you remember that I prefer short responses?");
+    let two = hear(&mut h, "Show my preferences").text;
+    assert!(
+        two.starts_with("1. I prefer short") && two.contains("2. I prefer black tea"),
+        "{two}"
+    );
+    assert_eq!(
+        hear(&mut h, "Correct that to I prefer red ink").card,
+        Card::Error
+    );
+    hear(&mut h, "Show my preferences");
+    assert_eq!(
+        hear(&mut h, "Correct memory zero to I prefer black tea").card,
+        Card::Error
+    );
+    hear(&mut h, "Show my preferences");
+    hear(&mut h, "What is your name?");
+    assert_eq!(
+        hear(&mut h, "Correct memory one to I prefer red ink").card,
+        Card::Error
+    );
+    hear(&mut h, "Show my preferences");
+    let words = approval(&hear(
+        &mut h,
+        "Correct preference one to I prefer detailed answers.",
+    ));
+    assert!(hear(&mut h, &words).text.contains("Updated"));
+    drop(h);
+    let mut h = open()?;
+    let prefs = hear(&mut h, "Show my preferences").text;
+    assert!(
+        prefs.contains("black tea")
+            && prefs.contains("detailed answers")
+            && !prefs.contains("short"),
+        "{prefs}"
+    );
+    let recent = hear(&mut h, "Show memories").text;
+    assert!(
+        !recent.contains("purple") && !recent.contains("short"),
+        "{recent}"
+    );
+    assert!(
+        hear(&mut h, "What color is my bicycle?")
+            .text
+            .contains("teal")
+    );
+    assert_eq!(hear(&mut h, "Show sources").text, citation);
+    let review = hear(&mut h, "Forget about bicycle");
+    assert!(review.text.contains("2 matching"));
+    let words = approval(&review);
+    assert!(hear(&mut h, &words).text.contains("Removed 2"));
+    drop(h);
+    let mut h = open()?;
+    let answer = hear(&mut h, "What color is my bicycle?").text;
+    assert!(!answer.contains("teal") && !answer.contains("purple"));
+    assert!(
+        hear(&mut h, "Show my preferences")
+            .text
+            .contains("detailed answers")
     );
     Ok(())
 }

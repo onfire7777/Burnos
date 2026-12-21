@@ -276,7 +276,12 @@ impl Harness {
         self.memory
             .sources
             .push(format!("{source} in local conversation {active}."));
-        Ok(card(format!("{role}, “{text}”")))
+        let caveat = if turn.superseded {
+            " You later corrected this memory."
+        } else {
+            ""
+        };
+        Ok(card(format!("{role}, “{text}”{caveat}")))
     }
 }
 

@@ -81,6 +81,9 @@ pub struct Dialogue {
     /// A turn recorded with memory paused must not be added to a later query.
     #[serde(default)]
     pub allow_lookup: bool,
+    /// Keep exact transcript playback without reusing an outdated fact.
+    #[serde(default)]
+    pub superseded: bool,
 }
 
 pub const CHAT_HISTORY: usize = 16;
@@ -203,11 +206,13 @@ impl Profile {
             .max(turns.len().saturating_sub(self.context_turns));
         turns[from..]
             .iter()
+            .filter(|d| !d.superseded)
             .map(|d| Dialogue {
                 request: clip(&d.request, 180),
                 answer: clip(&d.answer, 320),
                 session: d.session,
                 allow_lookup: d.allow_lookup,
+                superseded: false,
             })
             .collect()
     }

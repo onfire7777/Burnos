@@ -2,6 +2,7 @@
 mod applications;
 mod browser;
 mod clarify;
+mod computer;
 mod controls;
 mod conversation;
 mod foreground;
@@ -152,6 +153,8 @@ enum Action {
     },
     UseCloud(providers::Choice),
     MemoryBrief(crate::memory::Hit, String),
+    FocusApp(String, Option<controls::Inspect>),
+    Capture(crate::desktop::Target),
     Desktop(crate::desktop::Proposal, Option<controls::Inspect>),
 }
 // A single launch can use exactly one of these sources. Hosted
@@ -192,6 +195,7 @@ pub struct Harness {
     projects: projects::Picker,
     applications: applications::Menu,
     observation: Option<controls::Observation>,
+    desktop_task: Option<computer::Flight>,
     reader: reader::Reader,
     readback: Option<reading::Pages>,
     replaying: bool,
@@ -255,6 +259,7 @@ impl Harness {
             projects,
             applications: Default::default(),
             observation: None,
+            desktop_task: None,
             reader: Default::default(),
             pending: None,
             last_challenge: String::new(),
@@ -330,8 +335,8 @@ impl Harness {
         self.task_board = None;
         self.providers.cancel_prompt();
         self.picker.cancel();
+        self.interrupt_computer();
         self.applications.clear();
-        self.observation = None;
         self.close_reader();
         self.projects.close();
         self.session.clear();
@@ -351,8 +356,8 @@ impl Harness {
     pub(crate) fn close_input(&mut self, persist: bool) -> Result<()> {
         self.providers.cancel_prompt();
         self.picker.cancel();
+        self.interrupt_computer();
         self.applications.clear();
-        self.observation = None;
         self.close_reader();
         self.projects.close();
         self.session.clear();
@@ -394,8 +399,8 @@ impl Harness {
         self.task_board = None;
         self.providers.cancel_prompt();
         self.picker.cancel();
+        self.interrupt_computer();
         self.applications.clear();
-        self.observation = None;
         self.close_reader();
         self.projects.close();
         self.bump_speech();
@@ -473,7 +478,9 @@ impl Harness {
 
     fn voice_job(&mut self, goal: &str, role: Role) -> Result<Reply> {
         let direct = role == Role::Agent
-            && (providers::local_read(&normal(goal)) || reader::direct_agent(goal).is_some());
+            && (providers::local_read(&normal(goal))
+                || reader::direct_agent(goal).is_some()
+                || computer::direct_agent(goal).is_some());
         let provider = self
             .providers
             .route(&role)
@@ -581,6 +588,11 @@ impl Harness {
         } else {
             None
         };
+        let (context, prepared) = if job.memory_source.is_some() {
+            recall::brief::prepare(&job.goal, context)?
+        } else {
+            (context, None)
+        };
         job.run += 1;
         job.skill_rated = false;
         job.status = Status::Running;
@@ -655,17 +667,33 @@ impl Harness {
             });
         } else if let Some(route) = remote {
             brain::remote(req, route);
-        } else if job.role == Role::Agent
-            && job.answers.is_empty()
-            && req.context.is_empty()
-            && job.result_inputs.is_empty()
-            && let Some(tool) = reader::direct_agent(&job.goal)
-        {
+        } else if let Some(tool) = prepared {
             let _ = self.tx.send(Event::Propose {
                 id: job.id,
                 run: job.run,
                 tool,
-                trace: vec!["Website request".into()],
+                trace: vec!["Selected field from the approved statement".into()],
+            });
+        } else if job.role == Role::Agent
+            && job.answers.is_empty()
+            && req.context.is_empty()
+            && job.result_inputs.is_empty()
+            && let Some(tool) =
+                reader::direct_agent(&job.goal).or_else(|| computer::direct_agent(&job.goal))
+        {
+            let label = if matches!(
+                tool,
+                brain::Tool::ComputerUse(_) | brain::Tool::Desktop { .. }
+            ) {
+                "Desktop request"
+            } else {
+                "Website request"
+            };
+            let _ = self.tx.send(Event::Propose {
+                id: job.id,
+                run: job.run,
+                tool,
+                trace: vec![label.into()],
             });
         } else if job.role == Role::Agent
             && job.answers.is_empty()
@@ -851,6 +879,7 @@ impl Harness {
                             reader::Mode::Text
                         },
                     ),
+                    brain::Tool::ComputerUse(tool) => self.propose_computer(id, tool),
                     tool => self.propose_tool(tool, child),
                 };
                 match proposal {
@@ -985,13 +1014,10 @@ impl Harness {
         if let Some(reply) = self.poll_reader() {
             return Some(reply.unwrap_or_else(Reply::error));
         }
-        match self.poll_applications() {
+        match self.poll_computer() {
             Ok(None) => {}
             Ok(reply) => return reply,
             Err(e) => return Some(Reply::error(e)),
-        }
-        if let Some(reply) = self.poll_observation() {
-            return Some(reply);
         }
         match self.poll_projects() {
             Ok(None) => {}
@@ -1067,13 +1093,7 @@ impl Harness {
                 let msg = edit.preview();
                 Ok((Action::Edit(edit), msg))
             }
-            Tool::Desktop { action } => {
-                let cmd = crate::desktop::Command::parse(&normal(&action), &action)
-                    .ok_or("Unsupported desktop action")?;
-                let proposal = self.desktop.propose(cmd)?;
-                let description = proposal.summary();
-                Ok((Action::Desktop(proposal, None), description))
-            }
+            Tool::Desktop { action } => self.propose_native_command(&action),
             Tool::Delegate { goal } if !child && !goal.trim().is_empty() && goal.len() <= 512 => {
                 let msg = format!("Start a subagent to {goal}?");
                 Ok((Action::Delegate(goal), msg))
@@ -1136,6 +1156,20 @@ impl Harness {
         if let Some(owner) = p.owner {
             match &outcome {
                 Ok(_) if self.reader.owner() == Some(owner) => {}
+                Ok(_) if self.observation.is_some() || self.applications.busy() => {
+                    self.desktop_task = Some(computer::Flight {
+                        key: owner,
+                        receipt: None,
+                    });
+                }
+                Ok(Reply {
+                    view: View::Controls(page),
+                    ..
+                }) => self.settle(
+                    owner,
+                    true,
+                    format!("Found {} controls in the reviewed window.", page.total),
+                )?,
                 Ok(r) if self.profile().next_id > initial => {
                     if let Some(job) = self.data().jobs.iter_mut().find(|j| j.id == initial) {
                         job.parent = Some(owner)
@@ -1247,6 +1281,8 @@ impl Harness {
                 self.store.save()?;
                 self.new_job(&goal, Role::Agent, None, b.content)
             }
+            Action::FocusApp(app, check) => self.focus_for_task(app, check),
+            Action::Capture(target) => self.desktop.capture(&target, "").map(controls::display),
             Action::Desktop(proposal, inspect) => self.dispatch_desktop(proposal, inspect),
         }
     }
@@ -1920,9 +1956,8 @@ impl Harness {
             }
         }
         if !line.is_empty() {
-            self.applications.cancel();
-            self.observation = None;
-            if self.interrupt_reader()
+            let interrupted = self.interrupt_computer();
+            if (self.interrupt_reader() || interrupted)
                 && let Err(e) = self.store.save()
             {
                 return Reply::error(e);
@@ -1953,7 +1988,13 @@ impl Harness {
         {
             self.applications.clear();
         }
-        if !line.is_empty() && !matches!(reply.view, View::Controls(_)) && reply.card != Card::Error
+        if !line.is_empty()
+            && !matches!(reply.view, View::Controls(_))
+            && reply.card != Card::Error
+            && !(reply.card == Card::Task
+                && ["click control ", "click number ", "click on control "]
+                    .iter()
+                    .any(|p| line.contains(p)))
         {
             self.desktop.dismiss_controls();
         }

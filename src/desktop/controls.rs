@@ -157,7 +157,21 @@ pub enum Resolution {
 }
 
 impl Desktop {
-    pub(super) fn available(&mut self) -> Result<Target> {
+    pub(crate) fn capture(&mut self, intended: &Target, query: &str) -> Result<Controls> {
+        self.invalidate_list();
+        if intended != &self.available()? {
+            return Err(STALE.into());
+        }
+        let labels = self.backend.refresh(intended)?;
+        if intended != &self.available()? {
+            return Err(STALE.into());
+        }
+        let list = Listing::new(intended.clone(), labels, query, false)?;
+        let page = list.page();
+        self.listing = Some(list);
+        Ok(page)
+    }
+    pub(crate) fn available(&mut self) -> Result<Target> {
         let t = self.backend.focus()?;
         if t.secure {
             return Err("Protected field. Screen reading is paused.".into());
@@ -177,7 +191,12 @@ impl Desktop {
 
     /// Read only from the process that actually received the action. A focus
     /// switch mid-read discards the entire result, including click targets.
-    pub(crate) fn observe(&mut self, pid: i32, query: &str) -> Result<Option<Snapshot>> {
+    pub(crate) fn observe(
+        &mut self,
+        pid: i32,
+        query: &str,
+        exact: bool,
+    ) -> Result<Option<Snapshot>> {
         self.invalidate_list();
         let target = self.available()?;
         if pid <= 0 || target.pid != pid {
@@ -187,7 +206,7 @@ impl Desktop {
         if self.available()? != target {
             return Ok(None);
         }
-        let listing = Listing::new(target.clone(), labels.clone(), query, false).ok();
+        let listing = Listing::new(target.clone(), labels.clone(), query, exact).ok();
         let page = listing.as_ref().map(Listing::page);
         self.listing = listing;
         Ok(Some((target, labels, page)))

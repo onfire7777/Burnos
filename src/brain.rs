@@ -6,6 +6,7 @@ mod hosted;
 mod opening;
 mod pressure;
 mod reformed;
+pub(crate) use reformed::computer;
 mod style;
 pub(crate) use hosted::remote;
 pub use style::Style;
@@ -479,6 +480,8 @@ const AGENT: &str = r#"You are BurnOS. To act, output exactly ONE JSON object. E
 {"tool":"write","path":"notes.md","content":"the note"}
 {"tool":"patch","path":"src/main.rs","old":"exact match","new":"replacement"}
 {"tool":"desktop","action":"click save"}
+{"tool":"computer_use","action":"focus_app","app":"Calculator","capture_after":true}
+{"tool":"computer_use","action":"capture","mode":"som"}
 {"tool":"browser_navigate","url":"https://example.org/"}
 {"tool":"web_extract","url":"https://example.org/","include_links":true}
 {"tool":"delegate","goal":"count files"}
@@ -552,6 +555,8 @@ pub enum Tool {
     Desktop {
         action: String,
     },
+    #[serde(rename = "computer_use")]
+    ComputerUse(computer::Computer),
     #[serde(rename = "browser_navigate")]
     BrowserNavigate {
         url: String,

@@ -93,7 +93,27 @@ impl Menu {
     }
 }
 
-fn open_request(line: &str) -> Option<&str> {
+pub(super) fn valid_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 110
+        || name.chars().any(char::is_control)
+        || name.contains(['/', '\\', ':', ';', '&', '|', '<', '>', '"', '\u{60}', '$'])
+        || name.split_whitespace().any(|s| {
+            s.starts_with('-')
+                || matches!(
+                    s,
+                    "then" | "and" | "http" | "https" | "sudo" | "run" | "execute"
+                )
+        })
+    {
+        return Err(
+            "Say the name of one installed app, without a file, link or extra action.".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn open_request(line: &str) -> Option<&str> {
     let line = commands::polite(line);
     if line.starts_with("open source ") || line.starts_with("open ended ") {
         return None;
@@ -151,22 +171,7 @@ impl Harness {
         ) {
             AppRequest::Find(q.to_owned())
         } else if let Some(name) = open_request(plain) {
-            if name.is_empty()
-                || name.len() > 110
-                || name.contains(['/', '\\', ':', ';', '&', '|', '<', '>', '"', '\u{60}', '$'])
-                || name.split_whitespace().any(|s| {
-                    s.starts_with('-')
-                        || matches!(
-                            s,
-                            "then" | "and" | "http" | "https" | "sudo" | "run" | "execute"
-                        )
-                })
-            {
-                return Err(
-                    "Say the name of one installed app, without a file, link or extra action."
-                        .into(),
-                );
-            }
+            valid_name(name)?;
             if let Some(n) = number(name.trim_start_matches("number "))
                 && (plain.contains("app ") || plain.contains("application "))
             {
@@ -184,11 +189,19 @@ impl Harness {
         };
         let inspect =
             inspect.filter(|_| matches!(&request, AppRequest::Open(_) | AppRequest::Select(_)));
+        self.launch_with(request, inspect).map(Some)
+    }
+
+    pub(super) fn launch_with(
+        &mut self,
+        request: AppRequest,
+        inspect: Option<controls::Inspect>,
+    ) -> Result<Reply> {
         let r = self.launch(request)?;
         if let Some(pending) = self.applications.pending.as_mut() {
             pending.inspect = inspect;
         }
-        Ok(Some(r))
+        Ok(r)
     }
 
     pub(super) fn launch(&mut self, request: AppRequest) -> Result<Reply> {
@@ -253,6 +266,7 @@ impl Harness {
                         ),
                     )));
                 }
+                self.verify_computer("The desktop accepted the app request.".into());
                 Ok(Some(Reply::new(Card::Desktop, format!("Opening {label}."))))
             }
             Outcome::Choices(items) => {

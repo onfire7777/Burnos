@@ -8,6 +8,7 @@ pub(in crate::harness) enum Inspect {
     List,
     Find(String),
     Changed,
+    Activate(String),
 }
 impl Inspect {
     fn parse(s: &str) -> Option<Self> {
@@ -41,10 +42,15 @@ impl Inspect {
         }
     }
     fn query(&self) -> &str {
-        if let Self::Find(q) = self { q } else { "" }
+        if let Self::Find(q) | Self::Activate(q) = self {
+            q
+        } else {
+            ""
+        }
     }
-    fn hint(&self) -> String {
+    pub(in crate::harness) fn hint(&self) -> String {
         match self {
+            Self::Activate(name) => format!(" Then find “{name}” for a separate click review."),
             Self::List => " Then show controls.".to_string(),
             Self::Find(q) => format!(" Then check for “{q}”."),
             Self::Changed => " Then check what changed.".to_string(),
@@ -76,6 +82,23 @@ pub(in crate::harness) fn split(s: &str) -> (&str, Option<Inspect>) {
     .any(|p| s.starts_with(p))
     {
         return (s, None);
+    }
+    if applications::open_request(s).is_some() {
+        for join in [" and then click ", " then click ", " and click "] {
+            if let Some((cmd, name)) = s.split_once(join) {
+                let name = name.strip_prefix("on ").unwrap_or(name);
+                if !name.is_empty()
+                    && name.len() <= 96
+                    && !sensitive(name)
+                    && !name.contains(" then ")
+                    && !name.contains(" and click ")
+                    && !name.contains(" and press ")
+                {
+                    return (cmd, Some(Inspect::Activate(name.to_string())));
+                }
+                return (s, None);
+            }
+        }
     }
     for join in [" and then ", " then ", " and "] {
         if let Some((cmd, result)) = s.rsplit_once(join)
@@ -160,7 +183,11 @@ impl Harness {
         if self.muted || !self.awake {
             return None;
         }
-        let (current, labels, controls) = match self.desktop.observe(o.pid, o.check.query()) {
+        let (current, labels, controls) = match self.desktop.observe(
+            o.pid,
+            o.check.query(),
+            matches!(o.check, Inspect::Activate(_)),
+        ) {
             Ok(Some(s)) => s,
             Ok(None) if now < o.expires => {
                 o.sample_at = now + Duration::from_millis(120);
@@ -180,9 +207,25 @@ impl Harness {
             && let Some(before) = o.before.as_ref()
         {
             if let Some(report) = changes(before, &current, &labels) {
+                self.verify_computer(
+                    "Observed a change in the reviewed window after input.".into(),
+                );
                 return Some(Reply::new(Card::Desktop, report));
             }
         } else if let Some(page) = controls {
+            // One exact target. Ambiguous matches stay a numbered list.
+            if matches!(o.check, Inspect::Activate(_)) && page.total == 1 {
+                return Some(match self.desktop.choose("one") {
+                    Ok(proposal) => self.review_desktop(proposal, Some(Inspect::Changed)),
+                    Err(e) => Reply::error(e),
+                });
+            }
+            if !matches!(o.check, Inspect::Activate(_)) {
+                self.verify_computer(format!(
+                    "Found {} controls in the requested app.",
+                    page.total
+                ));
+            }
             return Some(display(page));
         }
         if o.reads < 5 && now < o.expires {
@@ -191,7 +234,7 @@ impl Harness {
             return None;
         }
         let msg = match o.check {
-            Inspect::Find(q) => {
+            Inspect::Find(q) | Inspect::Activate(q) => {
                 format!("I couldn't verify a control matching “{q}”. Say show controls.")
             }
             Inspect::Changed if o.before.is_some() => {
@@ -293,6 +336,107 @@ mod tests {
         h.observation.as_mut()?.sample_at = Instant::now();
         h.poll()
     }
+    fn wait_for_launch(h: &mut Harness) {
+        let timeout = Instant::now() + Duration::from_secs(2);
+        while h.applications.busy() {
+            h.poll();
+            assert!(Instant::now() < timeout);
+        }
+    }
+    fn start_agent(h: &mut Harness, goal: &str) -> Reply {
+        let r = h.hear(&format!("Start a local agent to {goal}"));
+        assert_eq!(r.card, Card::Task, "{r:?}");
+        let approval = h.poll().expect("Expected native task proposal");
+        assert_eq!(approval.card, Card::Approval, "{approval:?}");
+        approval
+    }
+
+    #[test]
+    fn agent_focus_click_revalidates_each_stage_and_retains_only_receipts() -> Result<()> {
+        let (mut h, w) = harness()?;
+        let r = start_agent(&mut h, "open Discord and click Save");
+        assert!(r.text.contains("discord") && r.text.contains("separate click"));
+        let first = h.pending.as_ref().unwrap().words.clone();
+        assert_eq!(w.reads.get(), 0);
+        approve(&mut h);
+        assert_eq!(h.profile().jobs[0].status, Status::Applying);
+        wait_for_launch(&mut h);
+        let click = tick(&mut h).expect("fresh click review");
+        assert_eq!(click.card, Card::Approval, "{click:?}");
+        assert!(click.text.contains("Save"));
+        assert_eq!(w.clicks.get(), 0);
+        let next = h.pending.as_ref().unwrap();
+        assert_eq!(next.owner, Some((1, 1)));
+        assert_ne!(next.words, first);
+        assert_eq!(h.profile().jobs[0].status, Status::Review);
+        approve(&mut h);
+        assert_eq!(w.clicks.get(), 1);
+        w.changed.set(true);
+        assert!(tick(&mut h).unwrap().text.contains("Done"));
+        let job = &h.profile().jobs[0];
+        assert_eq!(job.status, Status::Finished);
+        assert!(
+            !job.result.contains("Done") && job.evidence.iter().all(|e| !e.contains("Example"))
+        );
+        assert!(h.desktop_task.is_none() && !h.busy());
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_capture_and_user_number_survive_one_agent_turn_only() -> Result<()> {
+        let (mut h, w) = harness()?;
+        start_agent(&mut h, "show controls");
+        assert_eq!(w.reads.get(), 0);
+        let approval = h.pending.as_ref().unwrap().words.clone();
+        assert!(matches!(h.hear(&approval).view, View::Controls(_)));
+        assert_eq!(h.profile().jobs[0].status, Status::Finished);
+        assert!(!h.profile().jobs[0].result.contains("Save"));
+        let r = start_agent(&mut h, "click control one and show controls");
+        assert!(r.text.contains("Save"));
+        assert_eq!(w.clicks.get(), 0);
+        approve(&mut h);
+        assert!(matches!(tick(&mut h).unwrap().view, View::Controls(_)));
+        assert_eq!(w.clicks.get(), 1);
+        assert_eq!(h.profile().jobs[1].status, Status::Finished);
+        Ok(())
+    }
+    #[test]
+    fn task_focus_cancel_uncertain_and_changed_window_never_dispatch() -> Result<()> {
+        let (mut h, w) = harness()?;
+        start_agent(&mut h, "open Discord and click Save");
+        approve(&mut h);
+        wait_for_launch(&mut h);
+        h.hear("show settings");
+        assert!(h.desktop_task.is_none() && h.observation.is_none());
+        assert_eq!(h.profile().jobs[0].status, Status::Unconfirmed);
+        start_agent(&mut h, "open Discord and click Save");
+        approve(&mut h);
+        wait_for_launch(&mut h);
+        assert_eq!(tick(&mut h).unwrap().card, Card::Approval);
+        w.pid.set(999);
+        let approval = h.pending.as_ref().unwrap().words.clone();
+        assert_eq!(h.hear(&approval).card, Card::Error);
+        assert_eq!(h.profile().jobs[1].status, Status::Failed);
+        assert_eq!(w.clicks.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn task_capture_pins_window_until_review_and_cannot_be_redirected() -> Result<()> {
+        let (mut h, w) = harness()?;
+        start_agent(&mut h, "show controls");
+        w.pid.set(777);
+        let approval = h.pending.as_ref().unwrap().words.clone();
+        assert_eq!(h.hear(&approval).card, Card::Error);
+        assert_eq!(w.reads.get(), 0);
+        assert_eq!(h.profile().jobs[0].status, Status::Failed);
+        assert!(computer::direct_agent("open Discord without tools").is_none());
+        assert!(computer::direct_agent("open file report.txt").is_none());
+        assert!(computer::direct_agent("open Discord and run curl").is_none());
+        assert!(computer::direct_agent("open website example dot org").is_none());
+        Ok(())
+    }
+
     fn approve(h: &mut Harness) {
         let words = h.pending.as_ref().unwrap().words.clone();
         let r = h.hear(&words);

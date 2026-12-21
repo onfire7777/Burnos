@@ -12,6 +12,8 @@ Focus a window in another app. Say **“Show controls.”** BurnOS reads up to f
 | “More controls” · “Read more” · “Previous page” · “Repeat that” | Navigate without scanning another window. |
 | “Click control five” | Choose a number shown on the current page. A new confirmation follows. |
 | “Type Orbit café” | Review the literal text and field’s window. “Read more” reaches the end of a long review. |
+| “Open Calculator and click Clear” | Locate a single exact label in the new app. Approve the click separately. If the app uses other names, say “Show controls.” |
+| “Start a local agent to open Discord and show controls” | Review the launch, then hear the numbered controls. Say “Read task one” using the assigned task number. |
 | “Open Discord and show controls” | Wait for the launched app to come forward, then read its first page of controls. |
 | “Click Save and tell me what changed” | Review one click and compare the window, focus and control names before and after. |
 | “Click control two then check for Done” | Check for a matching control in the same app. The result stays available as a numbered choice. |

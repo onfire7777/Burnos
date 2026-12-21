@@ -1,6 +1,7 @@
 //! Reformed Agent, revision 55c5449, MIT. See packaging/source-licenses/Reformed-Agent.txt.
 //! tool_call_args.rs is unchanged. guard.rs is the configured error guard
 //! from hermes-agent/src/agent_loop/runtime_state.rs with module visibility.
+pub(crate) mod computer;
 mod guard;
 #[expect(
     clippy::collapsible_if,

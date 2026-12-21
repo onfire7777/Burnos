@@ -5,7 +5,7 @@ use super::*;
 use crate::memory::{self, Operation as Op, Reply as Answer};
 use crate::store::Observation;
 use std::collections::VecDeque;
-mod brief;
+pub(super) mod brief;
 mod choices;
 mod delivery;
 mod past;

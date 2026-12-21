@@ -10,6 +10,7 @@ use fontdue::{Font, FontSettings};
 use std::path::{Path, PathBuf};
 
 pub type Pixel = [u8; 4];
+pub(crate) mod overlay;
 mod panels;
 type Rgb = [u8; 3];
 const WHITE: Rgb = [244, 248, 255];

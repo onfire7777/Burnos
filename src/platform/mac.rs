@@ -1,5 +1,6 @@
 //! Non-activating AppKit overlay. The underlying application keeps keyboard focus.
 use super::Gesture;
+mod overlay;
 use crate::{Result, ui::Surface};
 use objc2::{
     class, msg_send,
@@ -59,6 +60,7 @@ pub struct Window {
     orb_layer: Retained<Obj>,
     panel_layer: Retained<Obj>,
     panel_revision: Option<u64>,
+    guides: Vec<overlay::Guide>,
     scratch: Vec<crate::ui::Pixel>,
     mode: Retained<NSString>,
     space: Owned,
@@ -122,6 +124,7 @@ impl Window {
                 orb_layer,
                 panel_layer,
                 panel_revision: None,
+                guides: vec![],
                 scratch: vec![],
                 mode,
                 area,

@@ -1,5 +1,6 @@
 //! Layered, non-activating Win32 orb. The DIB is reused until the size changes.
 use super::Gesture;
+mod overlay;
 use crate::{
     Result,
     ui::{Pixel, Surface},
@@ -105,6 +106,7 @@ impl Drop for Dib {
 pub struct Window {
     hwnd: HWND,
     dib: Option<Dib>,
+    guides: Vec<overlay::Guide>,
     anchor: POINT,
     drag: Option<(POINT, POINT, bool)>,
     top: Option<bool>,
@@ -153,6 +155,7 @@ impl Window {
             Ok(Self {
                 hwnd,
                 dib: None,
+                guides: vec![],
                 anchor: POINT { x, y },
                 drag: None,
                 top: None,

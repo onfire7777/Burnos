@@ -99,7 +99,36 @@ impl Proposal {
         format!("{verb} in “{}”?", self.target.window)
     }
 }
+/// Screen coordinates are for annotations only. Input always targets a native element.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+impl Bounds {
+    pub fn checked(x: i32, y: i32, w: i32, h: i32) -> Option<Self> {
+        if x.unsigned_abs() > 131072
+            || y.unsigned_abs() > 131072
+            || !(1..=32768).contains(&w)
+            || !(1..=32768).contains(&h)
+        {
+            return None;
+        }
+        Some(Self { x, y, w, h })
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Marker {
+    pub pid: i32,
+    pub number: usize,
+    pub bounds: Bounds,
+}
 pub trait Backend {
+    fn locations(&mut self, _t: &Target, _indices: &[usize]) -> Result<Vec<Option<Bounds>>> {
+        Ok(vec![])
+    }
     fn focus(&mut self) -> Result<Target>;
     fn labels(&mut self, t: &Target) -> Result<Vec<String>>;
     fn dispatch(&mut self, proposal: &Proposal) -> Result<String>;

@@ -33,6 +33,12 @@ A unique installed name or a known alias opens directly. Partial matches present
 
 The [voice parser](../../src/harness/browser.rs) and [destination builder](../../src/web.rs) run locally. Their output goes to the operating system’s browser handler. Your browser and the site can log visits and search terms. BurnOS reports when the OS accepts the visit. It cannot infer a loaded page or a search answer from that acknowledgment. The routing check substitutes a local receiver and sends no queries.
 
+## Screen guidance and quiet answers
+
+Say **“Number the buttons”**, **“Highlight Save”** or **“Point to the search button”**. Where the app provides bounds, BurnOS draws the matching numbers on the controls for eight seconds. **“Clear highlights”** dismisses them. A missing rectangle skips its tag and leaves the other numbers intact. The outlines pass mouse input through to the app. They are a snapshot, so a moving control can leave an outline behind. A click still uses a fresh identity check.
+
+**“Show subtitles”** puts conversational replies near the bottom of the main display and keeps speech on. **“Switch to written replies”** turns off spoken output while retaining voice input and explicit voice previews. **“Speak again”** restores the default orb and voice. The setting is separate from microphone mute and output volume. Review details and task controls stay in their specialized panels. The [shared drawing code](../../src/ui/overlay.rs) adapts [OpenSkyDrive’s captions](https://github.com/OpenSkyDrive/openskydrive/blob/4c9cf94161d269be00ad39b0f9fd826a53b798ab/crates/osd-overlay/src/caption.rs) to measured system fonts. Native layers refresh on a content change. No screenshot or account is required.
+
 ## Boundaries
 
 - The current list lasts 45 seconds. A different foreground target, a new list or another successful request invalidates it. Paging preserves the original discovery order. An index from a search maps back to a native reference, including when two titles are identical. A control name never becomes an instruction.

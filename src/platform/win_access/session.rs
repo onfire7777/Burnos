@@ -371,6 +371,38 @@ impl Session {
         Ok(labels)
     }
 
+    pub fn locations(
+        &self,
+        ticket: &Ticket,
+        target: &Target,
+        indexes: &[usize],
+    ) -> Result<Vec<Option<crate::desktop::Bounds>>> {
+        if target.secure || indexes.len() > 4 {
+            return Ok(vec![]);
+        }
+        self.verify(target, ticket)?;
+        let controls = self.controls.as_ref().ok_or(STALE)?;
+        let locations = indexes
+            .iter()
+            .map(|index| {
+                if !ticket.pending() {
+                    return None;
+                }
+                let control = controls.get(*index)?;
+                // SAFETY: UIA returns a screen-space RECT by value for the node
+                // retained by this same apartment.
+                let r = unsafe { control.node.CurrentBoundingRectangle().ok()? };
+                crate::desktop::Bounds::checked(
+                    r.left,
+                    r.top,
+                    r.right.checked_sub(r.left)?,
+                    r.bottom.checked_sub(r.top)?,
+                )
+            })
+            .collect();
+        self.verify(target, ticket)?;
+        Ok(locations)
+    }
     pub fn dispatch(&mut self, ticket: &Ticket, proposal: &Proposal) -> Result<String> {
         let t = &proposal.target;
         let b = self.bound(t)?;

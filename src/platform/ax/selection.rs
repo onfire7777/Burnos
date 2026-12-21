@@ -46,6 +46,31 @@ impl Selection {
     }
 }
 impl Owned {
+    pub(super) fn bounds(&self) -> Option<crate::desktop::Bounds> {
+        let pair = |attr: &str, kind| -> Option<[f64; 2]> {
+            let value = self.value(attr)?;
+            let mut xy = [0.0f64; 2];
+            // SAFETY: kAXValueCGPointType (1) and kAXValueCGSizeType (2)
+            // are two CGFloat doubles on 64-bit Mac. Check both types.
+            unsafe {
+                if CFGetTypeID(value.0) != AXValueGetTypeID()
+                    || AXValueGetType(value.0) != kind
+                    || AXValueGetValue(value.0, kind, xy.as_mut_ptr().cast()) == 0
+                {
+                    return None;
+                }
+            }
+            xy.iter().all(|v| v.is_finite()).then_some(xy)
+        };
+        let [x, y] = pair("AXPosition", 1)?;
+        let [w, h] = pair("AXSize", 2)?;
+        crate::desktop::Bounds::checked(
+            x.round() as i32,
+            y.round() as i32,
+            w.round() as i32,
+            h.round() as i32,
+        )
+    }
     pub(super) fn selection(&self) -> Option<Selection> {
         Selection::from_value(&self.value("AXSelectedTextRange")?)
     }

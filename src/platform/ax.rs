@@ -324,6 +324,29 @@ impl Backend for Native {
             .map(|(label, _)| label.clone())
             .collect())
     }
+    fn locations(
+        &mut self,
+        t: &Target,
+        indexes: &[usize],
+    ) -> Result<Vec<Option<crate::desktop::Bounds>>> {
+        if t.secure || indexes.len() > 4 || self.focus()? != *t {
+            return Ok(vec![]);
+        }
+        let start = Instant::now();
+        let bounds = indexes
+            .iter()
+            .map(|i| {
+                if start.elapsed() > Duration::from_millis(90) {
+                    return None;
+                }
+                self.targets.get(*i)?.1.bounds()
+            })
+            .collect();
+        if self.focus()? != *t {
+            return Ok(vec![]);
+        }
+        Ok(bounds)
+    }
     fn dispatch(&mut self, p: &Proposal) -> Result<String> {
         if p.target.secure || self.focus()? != p.target {
             return Err("Focus changed or protected.".into());

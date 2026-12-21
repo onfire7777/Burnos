@@ -1332,7 +1332,49 @@ impl Harness {
         }))
     }
     fn settings(&mut self, line: &str) -> Result<Option<Reply>> {
+        use crate::store::Presentation;
         let settings = |s: String| Some(Reply::new(Card::Settings, s));
+        let mode = match commands::polite(line) {
+            "show captions"
+            | "turn on captions"
+            | "turn on subtitles"
+            | "show subtitles"
+            | "enable captions"
+            | "talk and show text"
+            | "speak and show captions" => Some(Presentation::Captions),
+            "written replies"
+            | "switch to written replies"
+            | "use written replies"
+            | "text only"
+            | "switch to text only"
+            | "answer in writing"
+            | "reply in writing"
+            | "show replies on screen"
+            | "dont speak out loud" => Some(Presentation::Written),
+            "spoken replies"
+            | "switch to spoken replies"
+            | "start speaking again"
+            | "talk out loud"
+            | "turn off subtitles"
+            | "hide subtitles"
+            | "turn off captions"
+            | "hide captions"
+            | "read answers aloud"
+            | "voice replies"
+            | "speak again" => Some(Presentation::Orb),
+            _ => None,
+        };
+        if let Some(mode) = mode {
+            self.data().presentation = mode;
+            self.store.save()?;
+            return Ok(settings(match mode {
+                Presentation::Orb => "Spoken replies with the orb.".into(),
+                Presentation::Captions => "I'll speak and show captions on screen.".into(),
+                Presentation::Written => {
+                    "I'll answer on screen. Say “Speak again” to hear me.".into()
+                }
+            }));
+        }
         match line {
             "open settings" | "open app settings" | "settings" | "show settings"
             | "show preferences" | "preferences" | "change settings" => {
@@ -2105,7 +2147,15 @@ impl Harness {
                 "Try open Discord, show apps, open a terminal, start a subagent to list files, remember that, open settings, read note, start dictation, or what are you working on. Say stop at any time.",
             ));
         }
-        if matches!(line, "hide that" | "dismiss" | "close settings") {
+        if matches!(
+            line,
+            "hide that"
+                | "dismiss"
+                | "close settings"
+                | "clear highlights"
+                | "hide numbers"
+                | "clear the screen labels"
+        ) {
             return Ok(Reply::quiet());
         }
         if let Some(r) = self.settings(line)? {

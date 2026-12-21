@@ -103,6 +103,10 @@ fn main() -> Result<()> {
         resources.join("Notices/Reformed-Agent.txt"),
         include_str!("../../packaging/source-licenses/Reformed-Agent.txt"),
     )?;
+    fs::write(
+        resources.join("Notices/OpenSkyDrive.txt"),
+        include_str!("../../packaging/source-licenses/OpenSkyDrive.txt"),
+    )?;
     let service = resources.join("mnemosyne");
     copy_tree(&runtime, &service)?;
     if bundle::manifest(&service, platform)? != expected {

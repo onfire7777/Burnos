@@ -8,7 +8,7 @@ use crate::{
         microphone::{Decision, Microphone},
     },
     speaker, store,
-    ui::Painter,
+    ui::{Painter, overlay::Overlay},
     voice::{Event, Source, Voice},
 };
 use std::{
@@ -47,6 +47,8 @@ struct App {
     voice: Voice,
     h: Harness,
     reply: Option<Reply>,
+    overlay: Overlay,
+    overlay_changed: bool,
     until: Instant,
     refresh_output: Instant,
     recently_stopped: Instant,
@@ -65,7 +67,13 @@ struct App {
 impl App {
     fn show(&mut self, r: Reply) {
         self.menu_open = false;
-        if !self.testing && !r.spoken.is_empty() {
+        let mode = self.h.profile().presentation;
+        self.overlay = Overlay::from_reply(&r, mode, &mut self.h.desktop);
+        self.overlay_changed = true;
+        if !self.testing
+            && !r.spoken.is_empty()
+            && (mode != store::Presentation::Written || r.spoken == speaker::PREVIEW)
+        {
             let preview = if r.card == Card::Voice && r.spoken == speaker::PREVIEW {
                 self.h.preview_voice
             } else {
@@ -355,6 +363,9 @@ impl App {
                             | "dismiss"
                             | "hide that"
                             | "close settings"
+                            | "clear highlights"
+                            | "hide numbers"
+                            | "clear the screen labels"
                     );
                     self.turn(quiet, |h| h.hear(&line))
                 }
@@ -370,7 +381,8 @@ impl App {
         }
         // With playback disabled leave a completed caption on screen so
         // even an immediate background result cannot replace it in one frame.
-        let reading = self.h.profile().volume == 0
+        let reading = (self.h.profile().volume == 0
+            || self.h.profile().presentation == store::Presentation::Written)
             && self.until > Instant::now()
             && self
                 .reply
@@ -484,6 +496,8 @@ pub fn run(options: Launch) -> Result<()> {
         h,
         voice,
         reply: None,
+        overlay: Overlay::Hidden,
+        overlay_changed: false,
         until: boot,
         refresh_output: boot,
         recently_stopped: boot,
@@ -516,13 +530,29 @@ pub fn run(options: Launch) -> Result<()> {
         }
         if now >= next {
             let state = app.state();
+            if (app.reply.is_none() && !matches!(app.overlay, Overlay::Hidden))
+                || app.overlay.stale(|pid| window.in_front(pid))
+            {
+                app.overlay = Overlay::Hidden;
+                app.overlay_changed = true;
+            }
+            if app.overlay_changed {
+                app.overlay_changed = false;
+                if let Err(err) = window.present_overlay(&app.overlay, &painter) {
+                    eprintln!("Returning to the orb. Overlay unavailable. {err}");
+                    app.overlay = Overlay::Hidden;
+                    let _ = window.present_overlay(&app.overlay, &painter);
+                }
+            }
             let p = app.h.profile();
             let frame = painter.compose(
                 state,
                 now.duration_since(last).as_secs_f32(),
                 window.scale(),
                 p,
-                app.reply.as_ref(),
+                app.reply
+                    .as_ref()
+                    .filter(|_| !matches!(app.overlay, Overlay::Caption(_))),
             );
             window.render(frame, p.topmost, p.size)?;
             if first {

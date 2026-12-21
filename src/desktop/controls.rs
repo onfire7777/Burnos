@@ -186,6 +186,36 @@ impl Desktop {
         self.listing.as_mut().ok_or_else(|| STALE.into())
     }
 
+    /// If geometry is missing, keep a gap rather than renumbering controls.
+    pub(crate) fn markers(&mut self, page: &Controls) -> Vec<Marker> {
+        let Some(list) = self
+            .listing
+            .as_ref()
+            .filter(|l| l.created.elapsed() <= FRESH && l.page() == *page)
+        else {
+            return vec![];
+        };
+        let start = list.page * ROWS;
+        let ids = &list.positions[start..start + page.labels.len()];
+        let Ok(areas) = self.backend.locations(&list.target, ids) else {
+            return vec![];
+        };
+        if areas.len() != ids.len() {
+            return vec![];
+        }
+        areas
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, bounds)| {
+                Some(Marker {
+                    pid: list.target.pid,
+                    number: page.first + i,
+                    bounds: bounds?,
+                })
+            })
+            .collect()
+    }
+
     pub fn repeat_controls(&mut self) -> Result<Controls> {
         Ok(self.checked_list()?.page())
     }

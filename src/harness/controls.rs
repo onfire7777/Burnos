@@ -23,6 +23,12 @@ impl Harness {
                 | "what can i click"
                 | "what can i click on"
                 | "show screen controls"
+                | "number the controls"
+                | "number the buttons"
+                | "highlight the buttons"
+                | "show me what i can click"
+                | "label the buttons"
+                | "show numbers"
         ) {
             self.stop_chat()?;
             return self.desktop.controls("").map(display).map(Some);
@@ -36,6 +42,14 @@ impl Harness {
                 "find button ",
                 "find the button ",
                 "find controls called ",
+                "show me the button called ",
+                "point to the ",
+                "point at the ",
+                "point to ",
+                "highlight the ",
+                "highlight ",
+                "where is the button called ",
+                "show me where to click for ",
             ],
         ) {
             self.stop_chat()?;

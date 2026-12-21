@@ -173,6 +173,15 @@ pub struct Dialogue {
 pub const CHAT_HISTORY: usize = 16;
 pub const EXTENDED_HISTORY: usize = 40;
 
+/// Voice stays active in every mode. This setting controls output only.
+#[derive(Default, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presentation {
+    #[default]
+    Orb,
+    Captions,
+    Written,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Profile {
@@ -204,6 +213,7 @@ pub struct Profile {
     pub wake: Option<String>,
     pub size: u32,
     pub topmost: bool,
+    pub presentation: Presentation,
     pub location: Option<[i32; 2]>,
     pub device: Option<String>,
     pub input_off: bool,
@@ -227,6 +237,7 @@ impl Default for Profile {
             threshold: 0.40,
             size: 210,
             topmost: true,
+            presentation: Presentation::default(),
             jobs: vec![],
             projects: Default::default(),
             terminals: BTreeMap::new(),

@@ -6,7 +6,7 @@ const EDGE: f32 = 21.;
 const RULE: Rgb = [76, 97, 123];
 const MINT: Rgb = [143, 246, 202];
 
-fn fit(font: &Font, text: &str, size: f32, available: f32) -> String {
+pub(super) fn fit(font: &Font, text: &str, size: f32, available: f32) -> String {
     if width(font, text, size) <= available {
         return text.into();
     }

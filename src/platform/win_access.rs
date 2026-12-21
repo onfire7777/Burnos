@@ -140,6 +140,15 @@ impl Backend for Native {
         let target = target.clone();
         self.call(move |session, ticket| session.labels(ticket, &target))
     }
+    fn locations(
+        &mut self,
+        target: &Target,
+        indexes: &[usize],
+    ) -> Result<Vec<Option<crate::desktop::Bounds>>> {
+        let target = target.clone();
+        let indexes = indexes.to_vec();
+        self.call(move |session, ticket| session.locations(ticket, &target, &indexes))
+    }
     fn dispatch(&mut self, proposal: &Proposal) -> Result<String> {
         let proposal = proposal.clone();
         self.call(move |session, ticket| session.dispatch(ticket, &proposal))

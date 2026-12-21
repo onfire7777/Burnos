@@ -39,6 +39,8 @@ impl Question {
             .or_else(|| {
                 [
                     "how do i like my ",
+                    "how do i prefer my ",
+                    "how do i prefer ",
                     "how do i take my ",
                     "what do i add to my ",
                     "what do i put in my ",

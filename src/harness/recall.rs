@@ -5,8 +5,17 @@ use super::*;
 use crate::memory::{self, Operation as Op, Reply as Answer};
 use crate::store::Observation;
 use std::collections::VecDeque;
+mod brief;
 mod delivery;
+mod past;
 mod skills;
+
+enum Inquiry {
+    Personal(Question),
+    Topic(String),
+    Brief(String),
+    Latest { previous: bool },
+}
 
 pub(super) struct PendingRead {
     result: memory::Ticket,
@@ -16,7 +25,7 @@ pub(super) struct PendingRead {
     observation: Option<Observation>,
     changing: bool,
     saved_words: Option<String>,
-    question: Option<Question>,
+    question: Option<Inquiry>,
 }
 
 #[derive(Default)]
@@ -71,7 +80,7 @@ impl Harness {
     fn request_memory(
         &mut self,
         action: Op,
-        question: Option<Question>,
+        question: Option<Inquiry>,
         owner: Option<(u64, u64)>,
     ) -> Result<Reply> {
         if !self.profile().memory_on && !matches!(action, Op::Status) {
@@ -94,8 +103,13 @@ impl Harness {
             Op::Remember(words) => Some(words.clone()),
             _ => None,
         };
+        let question = match (&action, question) {
+            (Op::Recall(topic), None) => Some(Inquiry::Topic(topic.to_owned())),
+            (_, question) => question,
+        };
         let progress = match &action {
             Op::Remember(_) | Op::Reviewed(_) => "Saving memory…",
+            Op::Verify(_) => "Checking the memory source…",
             Op::Preview(_) => "Checking what would be forgotten…",
             Op::Erase(_) => "Forgetting…",
             Op::Revise(_) => "Updating memory…",
@@ -131,11 +145,13 @@ impl Harness {
     pub(super) fn erase_approved(&mut self, preview: memory::Erasure) -> Result<Reply> {
         self.stop_chat()?;
         self.session.clear();
+        self.stop_briefs(None)?;
         self.request_memory(Op::Erase(preview), None, None)
     }
     pub(super) fn revise_approved(&mut self, change: memory::Revision) -> Result<Reply> {
         self.stop_chat()?;
         self.session.clear();
+        self.stop_briefs(Some(change.source()))?;
         self.request_memory(Op::Revise(change), None, None)
     }
 
@@ -362,10 +378,23 @@ impl Harness {
                         vec![format!("Saved on this device. Source {}", &cid[..12])];
                     Reply::new(Card::Memory, "Remembered on this device.")
                 }
+                Answer::Verified(source) => {
+                    let Some(Inquiry::Brief(goal)) = request.question else {
+                        return Err("That task changed. Choose the source again.".into());
+                    };
+                    self.start_brief(source, goal)?
+                }
                 Answer::Hits(mut hits) => {
                     hits.retain(|h| h.kind != memory::Origin::User || declarative(&h.text));
-                    let body = if let Some(question) = request.question {
+                    if let Some(Inquiry::Topic(topic)) = &request.question {
+                        // Mnemosyne may also return context from the same
+                        // session. Don't present a neighbour as a match.
+                        hits.retain(|hit| memory::contains_topic(topic, &hit.text));
+                    }
+                    let body = if let Some(Inquiry::Personal(question)) = request.question {
                         self.personal_answer(&question, &hits)
+                    } else if let Some(Inquiry::Latest { previous }) = request.question {
+                        self.latest_statement(previous, hits)
                     } else if hits.is_empty() {
                         self.memory.sources.clear();
                         "I couldn't find a matching memory.".into()
@@ -504,7 +533,7 @@ impl Harness {
             } else {
                 Op::Recall(question.topic.clone())
             };
-            return self.request_memory(query, Some(question), None);
+            return self.request_memory(query, Some(Inquiry::Personal(question)), None);
         }
         Ok(Reply::new(
             Card::Memory,
@@ -542,6 +571,7 @@ impl Harness {
             self.stop_chat()?;
             self.memory.interrupt();
             self.session.clear();
+            self.stop_briefs(None)?;
             self.abandon_delivery();
             self.data().memory_on = false;
             self.data().new_conversation()?;
@@ -583,6 +613,9 @@ impl Harness {
                 return Ok(card("I don't have a memory source for that."));
             }
             return Ok(card(&self.memory.sources.join("\n")));
+        }
+        if let Some(reply) = self.brief_command(line, raw)? {
+            return Ok(Some(reply));
         }
         if let Some(reply) = self.correction(line, raw)? {
             return Ok(Some(reply));
@@ -633,6 +666,7 @@ impl Harness {
                 | "list memories"
                 | "show memories"
                 | "what do you know about me"
+                | "what do you remember about me"
         ) {
             Op::Recent
         } else if let Some(topic) = suffix(
@@ -640,7 +674,6 @@ impl Harness {
             &[
                 "recall ",
                 "what do you remember about ",
-                "what did i tell you about ",
                 "what do you know about my ",
             ],
         ) {
@@ -705,42 +738,16 @@ impl Harness {
         ) else {
             return Ok(None);
         };
-        if !self.profile().memory_on || !self.memory.connected() {
-            return Err("Check memory status before correcting a memory.".into());
-        }
-        let Some((_, hits)) = self
-            .memory
-            .selected
-            .take()
-            .filter(|(t, _)| t.elapsed() <= Duration::from_secs(90))
-        else {
-            return Err(
-                "Say show memories, then correct memory one to, followed by the new wording."
-                    .into(),
-            );
-        };
-        let (n, words) = if line.starts_with("correct that to ") {
-            if hits.len() != 1 {
-                return Err("Ask for the list again and say the memory number.".into());
-            }
-            (0, tail)
+        let (which, words) = if line.starts_with("correct that to ") {
+            (None, tail)
         } else {
             let (n, words) = tail
-                .strip_prefix("number ")
-                .unwrap_or(tail)
                 .split_once(" to ")
                 .ok_or("Say correct memory one to, followed by the new wording.")?;
-            let i = number(n)
-                .and_then(|n| usize::try_from(n).ok())
-                .and_then(|i| i.checked_sub(1))
-                .ok_or("Choose a number from the memory list.")?;
-            (i, words)
+            (Some(n), words)
         };
-        let prior = hits.get(n).ok_or("Choose a number from the memory list.")?;
-        if line.starts_with("correct preference ") && prior.kind != memory::Origin::Preference {
-            return Err("Say show my preferences first.".into());
-        }
-        let change = memory::Revision::new(prior.clone(), spoken_tail(raw, words))?;
+        let prior = self.choose_hit(which, line.starts_with("correct preference "))?;
+        let change = memory::Revision::new(prior, spoken_tail(raw, words))?;
         self.stop_chat()?;
         let summary = change.review();
         Ok(Some(self.review(Action::ReviseMemory(change), summary)))

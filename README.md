@@ -18,6 +18,8 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | Say | What happens |
 |---|---|
 | “Show context” · “New conversation” | Check this chat’s window or start fresh. |
+| “What did we talk about last time?” | Hear excerpts from your previous conversation without leaving this one. |
+| “Recall telescope” · “Use that memory to write a note” | [Give a local agent one verified statement](docs/v2/MEMORY.md#give-a-local-agent-one-memory). Review the note separately. |
 | “Show conversations” · “Resume conversation one” | Switch to an earlier retained chat. “What did I ask first?” repeats your own words. |
 | “Show models” · “Use agent model two” | [Choose local models](docs/v2/MODELS.md) separately for chat and agent work. |
 | “Show providers” · “Cloud status” · “Use local” | [Optional cloud chat or agents](docs/v2/CLOUD.md). Keep voice and memory on this device. |

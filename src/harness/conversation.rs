@@ -220,7 +220,8 @@ impl Harness {
         }
         let turns = p.active_chat();
         let (selected, assistant) = match line {
-            "what did i just say"
+            "what was the last thing i said"
+            | "what did i just say"
             | "what did i say last"
             | "what did i just ask"
             | "what did i ask you last"
@@ -251,14 +252,9 @@ impl Harness {
             _ => {
                 if let Some(found) = numeric_reference(line, turns) {
                     (found, false)
-                } else if let Some(topic) = suffix(
-                    line,
-                    &[
-                        "what did i say about ",
-                        "when did i mention ",
-                        "find my question about ",
-                    ],
-                ) {
+                } else if let Some(topic) =
+                    suffix(line, &["when did i mention ", "find my question about "])
+                {
                     (
                         turns
                             .iter()

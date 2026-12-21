@@ -785,6 +785,60 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires BURNOS_TEST_MEMORY"]
+    fn explicit_memory_tasks_cannot_inherit_a_cloud_route_or_survive_pause() -> Result<()> {
+        let (c, t) = fixture(Provider::OpenAI, |mut socket| catalog(&mut socket), 1);
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        h.attach_memory(std::env::var("BURNOS_TEST_MEMORY")?.into());
+        let (worker, _held) = brain::Dispatcher::dormant();
+        h.model = worker;
+        connect(&mut h, c);
+        t.join().unwrap();
+        h.hear("Use cloud agent model one");
+        approve(&mut h);
+        assert!(h.providers.agents.is_some());
+        h.hear("Remember that I prefer autumn postcards.");
+        assert!(wait(&mut h).text.contains("Saved your preference"));
+        h.hear("Show my preferences");
+        assert!(wait(&mut h).text.contains("autumn postcards"));
+        let r = h.hear("Use preference one to draft a greeting.");
+        assert_eq!(r.card, Card::Approval);
+        assert!(r.text.contains("local agent") && r.text.contains("autumn postcards"));
+        assert!(h.profile().jobs.is_empty());
+        approve(&mut h);
+        let start = Instant::now();
+        while h.memory.busy() {
+            h.poll();
+            assert!(start.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(h.profile().jobs.len(), 1);
+        let job = &h.profile().jobs[0];
+        assert!(job.provider.is_none() && job.grant.is_none() && job.memory_source.is_some());
+        assert_eq!(job.status, Status::Running);
+        let late = Event::Propose {
+            id: job.id,
+            run: job.run,
+            tool: brain::Tool::Write {
+                path: "late.txt".into(),
+                content: "cancelled".into(),
+            },
+            trace: vec![],
+        };
+        assert!(h.hear("Pause memory").text.contains("paused"));
+        assert!(h.apply_event(late)?.is_none());
+        assert!(!h.has_pending());
+        assert!(h.providers.agents.is_some());
+        assert_eq!(h.profile().jobs[0].status, Status::Cancelled);
+        assert_eq!(h.hear("Retry task one").card, Card::Error);
+        assert!(!h.busy());
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn offline_stops_inflight_requests_and_ignores_late_responses() {
         let (tx, rx) = mpsc::channel();
         let (finish, release) = mpsc::channel();

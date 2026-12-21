@@ -24,7 +24,7 @@ The illustrations use fictional settings. “Cloud status” shows your actual c
 | Load models | Authorization and a model list request. OpenRouter first receives a key verification request. |
 | Hosted chat | Model, fixed BurnOS instructions, the new transcript and bounded recent turns in this conversation since the same approval. A new approval opens a new chat. Resuming a conversation from a different approval switches chat to local. |
 | Hosted agent | Model, fixed tool instructions and the new goal. A response can propose a typed operation for the local harness. |
-| Local controls, memory, saved skills, explicit workspace reads, terminal output, tool results | No provider request for these operations. The application never automatically attaches a memory, transcript from a local chat, file, raw audio, screenshot, API credential for another service or tool result to a hosted request. Words you say during hosted chat can themselves include private information. |
+| Local controls, memory, [tasks using a reviewed memory](MEMORY.md#give-a-local-agent-one-memory), saved skills, explicit workspace reads, terminal output, tool results | No provider request for these operations. The application never automatically attaches a memory, transcript from a local chat, file, raw audio, screenshot, API credential for another service or tool result to a hosted request. Words you say during hosted chat can themselves include private information. |
 
 BurnOS retains its usual local job and chat history. “Only remember what I ask” disables automatic Mnemosyne recording. “Pause memory” also suspends retrieval. Both leave ordinary local history intact. Review [local data controls](../PRIVACY.md) before enabling hosted chat.
 

@@ -30,6 +30,9 @@ impl Revision {
         Ok(Self { prior, replacement })
     }
 
+    pub(crate) fn source(&self) -> &str {
+        &self.prior.id
+    }
     pub(crate) fn review(&self) -> String {
         format!(
             "Replace “{}” with “{}”? The old wording stays in history.",
@@ -70,6 +73,30 @@ impl Server {
         })
     }
 
+    /// Read the current scoped record again after a local task review.
+    pub(super) fn verify_statement(&mut self, prior: Hit) -> Result<Hit> {
+        if prior.kind == Origin::Proposal
+            || !crate::harness::is_statement(&prior.text)
+            || prior.id.len() != 64
+            || !prior.id.bytes().all(|c| c.is_ascii_hexdigit())
+            || prior.text.ends_with('…')
+            || prior.text.chars().any(char::is_control)
+        {
+            return Err("Choose a complete statement you made.".into());
+        }
+        let hit = self.source_record(&prior.id)?;
+        if hit.text != prior.text {
+            return Err("The source changed. Choose the memory again.".into());
+        }
+        if prior.kind == Origin::Preference {
+            return self
+                .preferences()?
+                .into_iter()
+                .find(|p| p.id == prior.id && p.text == prior.text)
+                .ok_or_else(|| "The preference changed. Ask for a fresh list.".into());
+        }
+        Ok(hit)
+    }
     pub(super) fn set_preference(&mut self, cid: &str, text: &str) -> Result<bool> {
         let matches = |h: &Hit| h.id == cid && h.text == clip(text, 240);
         if self.preferences()?.iter().any(matches) {
@@ -202,14 +229,18 @@ mod tests {
         let change = Revision::new(hit.clone(), new.into())?;
         let mut altered = change.clone();
         altered.prior.text = "My cat is named George.".into();
+        assert!(s.verify_statement(altered.prior.clone()).is_err());
         assert!(s.revise(altered).is_err());
         s.owner = "elsewhere".into();
+        assert!(s.verify_statement(hit.clone()).is_err());
         assert!(s.revise(change.clone()).is_err());
         s.owner = OWNER.into();
         s.tenant = "other-tenant".into();
+        assert!(s.verify_statement(hit.clone()).is_err());
         assert!(s.revise(change.clone()).is_err());
         s.tenant = TENANT.into();
         assert_eq!(s.source_record(&hit.id)?.text, old);
+        assert_eq!(s.verify_statement(hit.clone())?.text, old);
         let Reply::Revised {
             prior,
             current,
@@ -222,6 +253,8 @@ mod tests {
         assert_eq!(current.text, new);
         assert!(s.revise(change).is_err());
         assert!(s.source_record(&prior.id).is_err());
+        assert!(s.verify_statement(hit.clone()).is_err());
+        assert_eq!(s.verify_statement(current.clone())?.text, new);
         drop(s);
         let mut s = Server::open(&path, &root)?;
         let Reply::Hits(hits) = s.apply(Operation::Conversation {

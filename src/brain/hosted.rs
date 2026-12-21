@@ -46,10 +46,12 @@ pub(crate) fn remote(req: Request, route: Route) {
 fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<Outcome> {
     req.check()?;
     let agent = req.job.role == Role::Agent;
+    let tools = needs_tools(&req.job.role, &req.job.goal);
     if req.job.role == Role::Terminal
         || req.recollection.is_some()
         || !req.context.is_empty()
         || req.job.skill.is_some()
+        || req.job.memory_source.is_some()
         || req.job.grant != Some(route.grant)
         || req.history.iter().any(|turn| turn.hosted != req.job.grant)
         || req.job.provider.as_deref() != Some(route.label().as_str())
@@ -59,7 +61,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
     req.step("Waiting for the cloud model");
     let mut early = req.early_speech && !agent;
     let answer = route.answer(
-        if agent { AGENT } else { TALK },
+        if tools { AGENT } else { TALK },
         &req.history,
         &req.job.goal,
         agent,
@@ -71,7 +73,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
         },
     )?;
     req.check()?;
-    if !agent || !(answer.starts_with('{') || answer.starts_with("```")) {
+    if !tools || !(answer.starts_with('{') || answer.starts_with("```")) {
         return Ok(Outcome::Reply(answer));
     }
     let tool = Tool::parse(&answer)?;

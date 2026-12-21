@@ -125,8 +125,18 @@ enum Action {
     Skill(String, String, String),
     SavedSkill(crate::memory::skills::Request),
     UseCloud(providers::Choice),
+    MemoryBrief(crate::memory::Hit, String),
     Desktop(crate::desktop::Proposal),
 }
+// A single launch can use exactly one of these sources. Hosted
+// requests cannot be combined with local skills or private evidence.
+enum JobInput {
+    Local,
+    Hosted(String, u64),
+    Skill(crate::memory::skills::Skill),
+    Memory(String),
+}
+
 #[derive(Debug)]
 struct Pending {
     action: Action,
@@ -392,7 +402,7 @@ impl Harness {
         program: Option<Program>,
         context: String,
     ) -> Result<Reply> {
-        self.create_job(goal, role, program, context, None, None)
+        self.create_job(goal, role, program, context, JobInput::Local)
     }
 
     fn voice_job(&mut self, goal: &str, role: Role) -> Result<Reply> {
@@ -401,13 +411,19 @@ impl Harness {
             .providers
             .route(&role)
             .filter(|_| !direct)
-            .map(crate::cloud::Route::label);
+            .map(|route| JobInput::Hosted(route.label(), route.grant));
         let context = if provider.is_none() && role == Role::Talk {
             self.context()
         } else {
             String::new()
         };
-        self.create_job(goal, role, None, context, None, provider)
+        self.create_job(
+            goal,
+            role,
+            None,
+            context,
+            provider.unwrap_or(JobInput::Local),
+        )
     }
 
     fn create_job(
@@ -416,16 +432,17 @@ impl Harness {
         role: Role,
         program: Option<Program>,
         context: String,
-        skill: Option<crate::memory::skills::Skill>,
-        provider: Option<String>,
+        input: JobInput,
     ) -> Result<Reply> {
         if goal.len() > 4096 || goal.trim().is_empty() {
             return Err("Give me a shorter, nonempty task".into());
         }
-        let grant = provider
-            .as_ref()
-            .and_then(|_| self.providers.route(&role))
-            .map(|r| r.grant);
+        let (provider, grant, skill, memory_source) = match input {
+            JobInput::Local => (None, None, None, None),
+            JobInput::Hosted(label, id) => (Some(label), Some(id), None, None),
+            JobInput::Skill(s) => (None, None, Some(s), None),
+            JobInput::Memory(id) => (None, None, None, Some(id)),
+        };
         let p = self.data();
         if p.jobs.len() >= 100 {
             let n = p
@@ -468,6 +485,7 @@ impl Harness {
             skill_rated: false,
             provider,
             grant,
+            memory_source,
         };
         self.start(job, program, context)
     }
@@ -477,6 +495,15 @@ impl Harness {
         }
         if job.role == Role::Terminal && program.is_none() {
             return Err("Terminal commands must be reviewed again".into());
+        }
+        if job.memory_source.is_some()
+            && (job.run > 0
+                || job.role != Role::Agent
+                || !self.profile().memory_on
+                || job.provider.is_some()
+                || context.is_empty())
+        {
+            return Err("Choose the memory again for a new task. Say show memories.".into());
         }
         let remote = if let Some(label) = &job.provider {
             Some(
@@ -548,6 +575,7 @@ impl Harness {
         } else if let Some(route) = remote {
             brain::remote(req, route);
         } else if job.role == Role::Agent
+            && job.memory_source.is_none()
             && (job.skill.is_none() || req.context.is_empty())
             && providers::local_read(&task)
         {
@@ -593,6 +621,21 @@ impl Harness {
             Role::Agent => Reply::new(Card::Task, format!("Started task {id}.")),
         })
     }
+    fn record_evidence(job: &mut Job, mut trace: Vec<String>) {
+        if let Some(skill) = &job.skill {
+            trace.insert(0, skill.source())
+        }
+        if let Some(source) = &job.memory_source {
+            trace.insert(
+                0,
+                format!(
+                    "Local Mnemosyne source {}",
+                    source.chars().take(12).collect::<String>()
+                ),
+            );
+        }
+        job.evidence = trace;
+    }
     fn apply_event(&mut self, event: Event) -> Result<Option<Reply>> {
         let (id, run) = match &event {
             Event::Opening(id, run, _)
@@ -631,10 +674,7 @@ impl Harness {
                 }
                 self.running.remove(&id);
                 job.status = Status::Review;
-                job.evidence = trace;
-                if let Some(skill) = &job.skill {
-                    job.evidence.insert(0, skill.source());
-                }
+                Self::record_evidence(job, trace);
                 job.progress = "Awaiting review".into();
                 job.result = "Awaiting review. Resume the task if the request expired.".into();
                 let child = job.parent.is_some();
@@ -688,10 +728,7 @@ impl Harness {
                     self.memory.clear_selection();
                     self.memory.sources = trace.clone();
                 }
-                job.evidence = trace;
-                if let Some(skill) = &job.skill {
-                    job.evidence.insert(0, skill.source());
-                }
+                Self::record_evidence(job, trace);
                 job.progress.clear();
                 if let Some(t) = job
                     .terminal
@@ -968,6 +1005,7 @@ impl Harness {
                 ))
             }
             Action::SavedSkill(call) => self.approved_skill(call),
+            Action::MemoryBrief(source, goal) => self.approved_brief(source, goal),
             Action::UseCloud(choice) => self.activate_route(choice),
             Action::Skill(name, digest, goal) => {
                 let b = Bundle::load(&self.store.dir.join("skills"), &name)?;
@@ -1305,6 +1343,9 @@ impl Harness {
         let mut job = self.select(id, true)?.clone();
         if job.role == Role::Terminal {
             return Err("Stop this process before asking for a different command".into());
+        }
+        if job.memory_source.is_some() {
+            return Err("Stop the task and choose the memory again to change its goal.".into());
         }
         if job.skill.is_some() {
             return Err("Stop this task, then say use saved skill and give the new goal.".into());
@@ -2095,6 +2136,9 @@ impl Harness {
             return Ok(r);
         }
         if let Some(r) = self.model_command(line)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.past_command(line)? {
             return Ok(r);
         }
         if let Some(r) = self.conversation_command(line)? {

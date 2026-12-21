@@ -102,6 +102,7 @@ pub enum Operation {
     Preview(String),
     Erase(Erasure),
     Revise(Revision),
+    Verify(Hit),
     Observe {
         session: String,
         id: String,
@@ -128,6 +129,7 @@ pub enum Reply {
         active: bool,
     },
     Hits(Vec<Hit>),
+    Verified(Hit),
     Review(Erasure),
     Erased {
         query: String,
@@ -318,6 +320,7 @@ fn collect_hits(data: Value, recent: bool, kind: Origin) -> Result<Reply> {
     for record in items {
         if let Some(hit) = hit(record, recent)
             && hit.kind == kind
+            && (!recent || kind != Origin::User || crate::harness::is_statement(&hit.text))
             && !hits.iter().any(|h| h.id == hit.id || h.text == hit.text)
         {
             hits.push(hit);
@@ -531,6 +534,7 @@ impl Server {
                 Ok(Reply::Saved(cid))
             }
             Operation::Revise(change) => self.revise(change),
+            Operation::Verify(prior) => self.verify_statement(prior).map(Reply::Verified),
             Operation::Observe {
                 session,
                 id,
@@ -591,7 +595,7 @@ impl Server {
                 collect_hits(data, true, Origin::Proposal)
             }
             Operation::Recent => {
-                let data = self.invoke("list_memories", json!({"limit":32,"max_sensitivity":0}))?;
+                let data = self.invoke("list_memories", json!({"limit":64,"max_sensitivity":0}))?;
                 read_hits(data, true)
             }
             Operation::Preview(query) => {

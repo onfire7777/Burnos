@@ -563,3 +563,117 @@ fn teach_and_apply_a_saved_skill_by_voice() -> Result<()> {
     assert_eq!(h.profile().jobs.len(), 2);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires BURNOS_TEST_MEMORY"]
+fn last_words_and_topic_recall_use_user_evidence_and_survive_restart() -> Result<()> {
+    let dir = ProfileDir::fresh("past-voice")?;
+    let open = || dir.open(dir.0.join("no-model"));
+    let mut h = open()?;
+    for text in [
+        "My name is Casey.",
+        "I prefer short summaries.",
+        "My telescope is called Comet.",
+        "My notebook is blue.",
+    ] {
+        assert_eq!(
+            hear(&mut h, &format!("Remember that {text}")).card,
+            Card::Memory
+        );
+    }
+    drop(h);
+    let mut h = open()?;
+    let latest = hear(&mut h, "What was the last thing I told you?");
+    assert!(latest.text.contains("My notebook is blue."), "{latest:?}");
+    assert!(hear(&mut h, "Show sources").text.contains("Source "));
+    for (line, expected) in [
+        ("What did I say about my telescope?", "Comet"),
+        ("What did we discuss about the notebook?", "blue"),
+        ("How do I prefer summaries?", "short summaries"),
+        ("What do you remember about Comet?", "telescope"),
+    ] {
+        let r = hear(&mut h, line);
+        assert_eq!(r.card, Card::Memory);
+        assert!(
+            r.text.contains(expected) && !r.text.contains("Casey"),
+            "{r:?}"
+        );
+        assert!(!r.text.contains("2. "), "{r:?}");
+        assert!(hear(&mut h, "Show sources").text.contains("Source "));
+    }
+    assert!(
+        hear(&mut h, "What did we discuss about the submarine?")
+            .text
+            .contains("couldn't find")
+    );
+    assert!(hear(&mut h, "Show sources").text.contains("don't have"));
+    assert!(hear(&mut h, "Pause memory").text.contains("paused"));
+    assert!(
+        hear(&mut h, "What did I say about the telescope?")
+            .text
+            .contains("paused")
+    );
+    assert!(h.profile().jobs.is_empty() && h.profile().history.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_QWEN and BURNOS_TEST_MEMORY"]
+fn one_selected_quote_goes_to_a_local_agent_after_review() -> Result<()> {
+    let dir = ProfileDir::fresh("memory-brief")?;
+    let open = || dir.open(PathBuf::from(std::env::var("BURNOS_QWEN")?));
+    let mut h = open()?;
+    hear(&mut h, "Remember that my telescope is named Comet.");
+    hear(&mut h, "Remember that my sailboat is named Stardust.");
+    let text = hear(&mut h, "Recall telescope");
+    assert!(text.text.contains("Comet") && !text.text.contains("Stardust"));
+    let r = hear(
+        &mut h,
+        "Use memory one to write a note about the telescope.",
+    );
+    assert_eq!(r.card, Card::Approval);
+    assert!(r.text.contains("Comet") && !r.text.contains("Stardust"));
+    hear(&mut h, "Cancel");
+    assert!(h.profile().jobs.is_empty());
+    assert_eq!(
+        hear(&mut h, "Use that memory to write a note").card,
+        Card::Error
+    );
+    hear(&mut h, "Recall telescope");
+    let original = hear(&mut h, "Show sources").text;
+    let r = hear(
+        &mut h,
+        "Use that memory to write its name in a new file called scope.txt",
+    );
+    assert_eq!(r.card, Card::Approval);
+    let words = approval(&r);
+    assert!(h.profile().jobs.is_empty());
+    let outcome = hear(&mut h, &words);
+    assert_eq!(h.profile().jobs.len(), 1);
+    let task = &h.profile().jobs[0];
+    assert!(task.provider.is_none());
+    assert!(!task.goal.contains("Comet") && !task.goal.contains("Stardust"));
+    let short = original.split("Source ").last().unwrap();
+    assert!(task.evidence.iter().any(|s| s.contains(short)), "{task:?}");
+    assert!(!h.workspace.join("scope.txt").exists());
+    assert!(!outcome.text.contains("Stardust"));
+    assert!(
+        h.has_pending() && outcome.text.contains("scope.txt") && outcome.text.contains("Comet"),
+        "{outcome:?}"
+    );
+    let edit = approval(&outcome);
+    assert_ne!(edit, words);
+    let saved = hear(&mut h, &edit);
+    assert_eq!(saved.card, Card::Note, "{saved:?}");
+    assert_eq!(
+        std::fs::read_to_string(h.workspace.join("scope.txt"))?.trim(),
+        "Comet"
+    );
+    assert!(h.profile().history.is_empty());
+    drop(h);
+    let mut h = open()?;
+    assert_eq!(hear(&mut h, "Retry task one").card, Card::Error);
+    assert!(h.profile().jobs.len() == 1 && !h.busy());
+    assert!(hear(&mut h, "Review task one").text.contains(short));
+    Ok(())
+}

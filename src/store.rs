@@ -71,6 +71,10 @@ pub struct Job {
     /// even when the new credential selects an identically named model.
     #[serde(skip)]
     pub(crate) grant: Option<u64>,
+    /// A one-use, reviewed local Mnemosyne reference. Never store the
+    /// background quotation as a task instruction or transferable grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_source: Option<String>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Terminal {

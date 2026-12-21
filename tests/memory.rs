@@ -145,6 +145,30 @@ fn memory_permissions_sources_approval_and_restart() -> Result<()> {
     assert!(hear(&mut h, "Recall notebook").text.contains("cobalt"));
     let words = approval(&hear(&mut h, "Forget about notebook"));
     assert!(hear(&mut h, &words).text.contains("Removed 1"));
+    // An unrelated, newer preference must not mask another topic.
+    hear(&mut h, "Remember that I prefer mountain bikes.");
+    hear(&mut h, "Remember that I prefer Earl Grey tea.");
+    let answer = hear(&mut h, "What kind of bike do I like?");
+    assert!(
+        answer.text.contains("mountain bikes") && !answer.text.contains("tea"),
+        "{answer:?}"
+    );
+    let proof = hear(&mut h, "Show sources");
+    assert!(proof.text.contains("Source ") && !proof.text.contains('\n'));
+    assert!(
+        hear(&mut h, "Which tea do I prefer?")
+            .text
+            .contains("Earl Grey")
+    );
+    assert!(
+        hear(&mut h, "What brand of shoes do I prefer?")
+            .text
+            .contains("don't know")
+    );
+    for topic in ["mountain bikes", "Earl Grey"] {
+        let confirm = approval(&hear(&mut h, &format!("Forget {topic}")));
+        assert!(hear(&mut h, &confirm).text.contains("Removed"));
+    }
     let words = approval(&hear(&mut h, "Forget sailing"));
     assert!(hear(&mut h, &words).text.contains("Removed"));
     drop(h);
@@ -245,7 +269,12 @@ fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
     let change = round(&mut h, "Correct that to my cat is named Mango.")?;
     let words = approval(&change);
     assert!(change.text.to_lowercase().contains("mango"), "{change:?}");
-    assert!(hear(&mut h, &words).text.contains("Updated"));
+    let spoken_confirmation = format!("Confirm {}.", words.strip_prefix("confirm ").unwrap());
+    assert!(
+        round(&mut h, &spoken_confirmation)?
+            .text
+            .contains("Updated")
+    );
     assert!(
         h.profile()
             .recent_chat()

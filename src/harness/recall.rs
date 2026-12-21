@@ -475,7 +475,12 @@ impl Harness {
     pub(super) fn ask_personal(&mut self, question: Question) -> Result<Reply> {
         self.stop_chat()?;
         if self.memory.connected() && self.profile().memory_on {
-            return self.request_memory(Op::Recall(question.topic.clone()), Some(question), None);
+            let query = if question.preference {
+                Op::Personal(question.topic.clone())
+            } else {
+                Op::Recall(question.topic.clone())
+            };
+            return self.request_memory(query, Some(question), None);
         }
         Ok(Reply::new(
             Card::Memory,

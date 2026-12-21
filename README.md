@@ -25,6 +25,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |
 | “Start an agent to count the files” · “Show tasks” | Give a local worker a goal and follow its progress. |
 | “Remember that the test color is blue” | Save an explicit fact in this profile. |
+| “Show my preferences” · “Correct preference one to I prefer detailed answers” | Review the old and new wording and confirm or cancel by voice. |
 | “Read more” · “Previous page” · “Repeat that” | Navigate a long answer, terminal result or edit review. Confirmation appears on the last page of a review. |
 | “Stop everything” | Stop speech, invalidate pending actions and cancel active work. |
 | “Turn off the microphone” | Close audio input. Click the orb to resume. |

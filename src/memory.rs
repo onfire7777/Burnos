@@ -22,7 +22,9 @@ use std::{
     time::Duration,
 };
 
+mod context;
 mod revision;
+pub(crate) use context::contains_topic;
 pub use revision::Revision;
 
 pub const REVISION: &str = "89d3488b22d0da992f6bfe1bd6d0008e19b68592";
@@ -82,6 +84,7 @@ pub enum Operation {
     Remember(String),
     Reviewed(String),
     Recall(String),
+    Personal(String),
     Conversation {
         query: String,
         session: String,
@@ -464,6 +467,7 @@ impl Server {
     }
     fn apply(&mut self, operation: Operation) -> Result<Reply> {
         let reviewed = matches!(operation, Operation::Reviewed(_));
+        let personal = matches!(operation, Operation::Personal(_));
         let session = match &operation {
             Operation::Conversation { session, .. } => Some(session.clone()),
             _ => None,
@@ -530,7 +534,9 @@ impl Server {
                     .len();
                 Ok(Reply::Observed { working })
             }
-            Operation::Recall(query) | Operation::Conversation { query, .. } => {
+            Operation::Recall(query)
+            | Operation::Personal(query)
+            | Operation::Conversation { query, .. } => {
                 let mut args = json!({
                     "query":clip(&query,600),"lean":true,"token_budget":650,
                     "max_trust_tier":1,"max_sensitivity":0
@@ -540,17 +546,18 @@ impl Server {
                 }
                 let data = self.invoke("search", args)?;
                 let mut result = read_hits(data, false)?;
-                if session.is_some()
+                if (session.is_some() || personal)
                     && let Reply::Hits(ref mut evidence) = result
                 {
-                    // Profile context is optional and subject to the same
-                    // conversational deadline as search.
                     let preferences = self.preferences()?;
-                    if let Some(pref) = preferences
-                        .into_iter()
-                        .find(|p| !evidence.iter().any(|h| h.id == p.id))
-                    {
-                        evidence.insert(0, pref);
+                    if personal {
+                        for pref in preferences {
+                            if !evidence.iter().any(|h| h.id == pref.id) {
+                                evidence.push(pref);
+                            }
+                        }
+                    } else {
+                        context::relevant(&query, evidence, preferences);
                     }
                 }
                 Ok(result)

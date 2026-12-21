@@ -6,6 +6,7 @@ use super::{clip, normal, sensitive};
 #[derive(Debug, Clone)]
 pub(super) struct Question {
     pub topic: String,
+    pub preference: bool,
     starts: Vec<String>,
 }
 
@@ -19,8 +20,53 @@ impl Question {
         let q = line.as_str();
         let own = |topic: &str, starts: &[&str]| Self {
             topic: topic.into(),
+            preference: false,
             starts: starts.iter().map(|s| (*s).into()).collect(),
         };
+        let preference = ["what ", "which "]
+            .iter()
+            .find_map(|p| q.strip_prefix(p))
+            .and_then(|rest| {
+                rest.strip_suffix(" do i prefer")
+                    .or_else(|| rest.strip_suffix(" do i like"))
+            })
+            .map(|subject| {
+                subject
+                    .strip_prefix("kind of ")
+                    .or_else(|| subject.strip_prefix("type of "))
+                    .unwrap_or(subject)
+            })
+            .or_else(|| {
+                [
+                    "how do i like my ",
+                    "how do i take my ",
+                    "what do i add to my ",
+                    "what do i put in my ",
+                ]
+                .iter()
+                .find_map(|p| q.strip_prefix(p))
+            });
+        if let Some(topic) = preference
+            && !topic.is_empty()
+            && topic.split_whitespace().count() <= 5
+            && topic
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-'))
+        {
+            let mut question = own(
+                topic,
+                &[
+                    "i prefer ",
+                    "i like ",
+                    "i take my ",
+                    "i add ",
+                    "i put ",
+                    "my favorite ",
+                ],
+            );
+            question.preference = true;
+            return Some(question);
+        }
         match q {
             "where do i live" | "where i live" => {
                 return Some(own("I live", &["i live in ", "i live near ", "i live at "]));
@@ -128,6 +174,7 @@ impl Question {
         }
         Some(Self {
             topic: root,
+            preference: false,
             starts,
         })
     }
@@ -142,6 +189,9 @@ impl Question {
             .iter()
             .find_map(|p| s.strip_prefix(p))
             .unwrap_or(&s);
+        if self.preference && !crate::memory::contains_topic(&self.topic, s) {
+            return false;
+        }
         self.starts.iter().any(|p| {
             s.strip_prefix(p).is_some_and(|rest| {
                 !rest.is_empty()
@@ -239,6 +289,21 @@ mod tests {
                 "My name is Jordan?",
             ),
             ("Where do I live?", "I live in Paris.", "Do I live in Paris"),
+            (
+                "Which bike do I prefer?",
+                "I prefer mountain bikes.",
+                "I prefer black tea.",
+            ),
+            (
+                "How do I take my tea?",
+                "I like tea with milk.",
+                "I like steak.",
+            ),
+            (
+                "What kind of car do I like?",
+                "I prefer small cars.",
+                "I dislike cars.",
+            ),
         ] {
             let query = Question::parse(&normal(q)).unwrap();
             assert!(query.matches(yes), "{q}");

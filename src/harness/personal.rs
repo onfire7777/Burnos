@@ -215,6 +215,7 @@ impl Question {
 pub(crate) fn declarative(text: &str) -> bool {
     let s = normal(text);
     !s.is_empty()
+        && !matches!(s.as_str(), "cancel" | "never mind" | "nevermind")
         && !text.contains('?')
         && !sensitive(&s)
         && !matches!(

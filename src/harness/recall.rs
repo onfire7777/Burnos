@@ -9,7 +9,9 @@ mod brief;
 mod choices;
 mod delivery;
 mod past;
+mod remove;
 mod skills;
+mod when;
 
 enum Inquiry {
     VoicePreferences,
@@ -50,7 +52,7 @@ impl Recall {
     pub(super) fn clear_selection(&mut self) {
         self.selected = None;
     }
-    fn select(&mut self, hits: Vec<memory::Hit>) {
+    pub(super) fn select(&mut self, hits: Vec<memory::Hit>) {
         self.selected = Some((Instant::now(), hits));
     }
     pub fn connected(&self) -> bool {
@@ -96,6 +98,7 @@ impl Harness {
         let changing = matches!(
             action,
             Op::Erase(_)
+                | Op::EraseOne(_)
                 | Op::Revise(_)
                 | Op::Skills(
                     memory::skills::Request::Remove(_) | memory::skills::Request::Teach(_)
@@ -114,7 +117,7 @@ impl Harness {
             Op::Remember(_) | Op::Reviewed(_) => "Saving memory…",
             Op::Verify(_) => "Checking the memory source…",
             Op::Preview(_) => "Checking what would be forgotten…",
-            Op::Erase(_) => "Forgetting…",
+            Op::Erase(_) | Op::EraseOne(_) => "Forgetting…",
             Op::Revise(_) => "Updating memory…",
             _ => "Checking memory…",
         };
@@ -166,12 +169,14 @@ impl Harness {
         let old = normal(&prior.text);
         let p = self.data();
         for turn in &mut p.history {
-            let linked = p.jobs.iter().any(|j| {
-                j.role == Role::Talk
-                    && j.goal == turn.request
-                    && j.result == turn.answer
-                    && j.evidence.iter().any(|e| e.ends_with(&prior.id[..12]))
-            });
+            let linked = turn.source_ids.contains(&prior.id)
+                || (turn.source_ids.is_empty()
+                    && p.jobs.iter().any(|j| {
+                        j.role == Role::Talk
+                            && j.goal == turn.request
+                            && j.result == turn.answer
+                            && j.evidence.iter().any(|e| e.ends_with(&prior.id[..12]))
+                    }));
             if linked || normal(&turn.request) == old || normal(&turn.answer) == old {
                 turn.superseded = true;
                 turn.allow_lookup = false;
@@ -243,6 +248,9 @@ impl Harness {
             // another turn. Remove affected cached text in that case too.
             if let Ok(Answer::Erased { query, sources, .. }) = &result {
                 self.scrub_conversation(query, sources)?;
+            }
+            if let Ok(Answer::Removed { prior, .. }) = &result {
+                self.clear_linked(prior)?;
             }
             if let Ok(Answer::Revised { prior, .. }) = &result {
                 self.retire_context(prior)?;
@@ -356,6 +364,14 @@ impl Harness {
                         self.review(Action::EraseMemory(preview), summary)
                     }
                 }
+                Answer::Removed { verified, .. } => Reply::new(
+                    Card::Memory,
+                    if verified {
+                        "Removed that source and linked chat turns. Other mentions stay."
+                    } else {
+                        "Removal was acknowledged, but I could not verify it. Say show memories."
+                    },
+                ),
                 Answer::Erased { count: 0, .. } => Reply::new(
                     Card::Memory,
                     "Removed matching local chat entries. I checked that no matching records remain in Mnemosyne.",
@@ -483,7 +499,7 @@ impl Harness {
                 j.role == Role::Talk
                     && j.evidence
                         .iter()
-                        .any(|line| sources.iter().any(|id| line.ends_with(id)))
+                        .any(|line| sources.iter().any(|id| line.ends_with(&id[..12])))
             })
             .map(|j| j.goal.clone())
             .collect();
@@ -503,8 +519,11 @@ impl Harness {
         let matches = self.local_topic(query, sources);
         self.session.clear();
         let p = self.data();
-        p.history
-            .retain(|h| !matches(&h.request) && !matches(&h.answer));
+        p.history.retain(|h| {
+            !matches(&h.request)
+                && !matches(&h.answer)
+                && !h.source_ids.iter().any(|id| sources.contains(id))
+        });
         p.new_conversation()?;
         p.jobs
             .retain(|j| j.role != Role::Talk || (!matches(&j.goal) && !matches(&j.result)));
@@ -650,6 +669,9 @@ impl Harness {
             }
             return Ok(card(&self.memory.sources.join("\n")));
         }
+        if let Some(reply) = self.forget_selection(line)? {
+            return Ok(Some(reply));
+        }
         if let Some(reply) = self.brief_command(line, raw)? {
             return Ok(Some(reply));
         }
@@ -663,6 +685,8 @@ impl Harness {
                 "remember ",
                 "save a memory that ",
                 "please remember that ",
+                "please remember ",
+                "do not forget that ",
                 "could you remember that ",
                 "can you remember that ",
                 "dont forget that ",

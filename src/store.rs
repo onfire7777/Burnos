@@ -100,12 +100,20 @@ pub(crate) struct Observation {
 pub struct Dialogue {
     pub request: String,
     pub answer: String,
+    /// Reopening the app automatically resets this marker. The saved
+    /// conversation and its session number can span multiple launches.
+    #[serde(skip)]
+    pub(crate) this_launch: bool,
     /// Zero means archived by an older release with no reliable session ID.
     #[serde(default)]
     pub session: u64,
     /// A turn recorded with memory paused must not be added to a later query.
     #[serde(default)]
     pub allow_lookup: bool,
+    /// Exact local memory references supplied to the decoder. They never
+    /// enter the chat prompt or leave the device as part of hosted history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) source_ids: Vec<String>,
     /// Keep exact transcript playback without reusing an outdated fact.
     #[serde(default)]
     pub superseded: bool,
@@ -242,15 +250,18 @@ impl Profile {
                 request: clip(&d.request, 180),
                 answer: clip(&d.answer, 320),
                 session: d.session,
+                this_launch: d.this_launch,
                 allow_lookup: d.allow_lookup,
                 superseded: false,
                 pending: None,
+                source_ids: vec![],
                 hosted: d.hosted,
             })
             .collect()
     }
     pub fn remember_turn(&mut self, mut turn: Dialogue) {
         turn.session = self.conversation;
+        turn.this_launch = true;
         turn.allow_lookup = self.memory_on && self.record_turns;
         self.chat_start = self.chat_start.min(self.history.len());
         let current = self.active_chat().len();

@@ -874,6 +874,7 @@ mod tests {
         assert_eq!(j.status, Status::Cancelled);
         let late = Event::Done {
             style: Default::default(),
+            cited: Vec::new(),
             id: j.id,
             run: j.run,
             success: true,

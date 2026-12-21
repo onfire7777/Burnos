@@ -3,10 +3,28 @@
 //! private data to the provider selected for ordinary conversation.
 use super::*;
 
-fn usable(turn: &Dialogue) -> bool {
+pub(super) fn usable(turn: &Dialogue) -> bool {
     !turn.superseded && !turn.request.trim().is_empty() && !sensitive(&normal(&turn.request))
 }
 
+pub(super) fn subject(line: &str) -> Option<&str> {
+    suffix(
+        line,
+        &[
+            "what did i say about ",
+            "what i said about ",
+            "what did i tell you about ",
+            "what i told you about ",
+            "what did we discuss about ",
+            "what we discussed about ",
+            "what did we talk about regarding ",
+            "what we said about ",
+            "what have i told you about ",
+            "what do you remember about my ",
+            "what did i mention about ",
+        ],
+    )
+}
 impl Harness {
     pub(super) fn latest_statement(&mut self, previous: bool, hits: Vec<memory::Hit>) -> String {
         self.memory.sources.clear();
@@ -30,6 +48,9 @@ impl Harness {
             .strip_prefix("do you remember ")
             .or_else(|| line.strip_prefix("tell me "))
             .unwrap_or(line);
+        if let Some(ask) = when::ask(line) {
+            return self.timed_quote(ask);
+        }
         let recap = matches!(
             line,
             "what did we talk about last time"
@@ -65,22 +86,8 @@ impl Harness {
                 | "what did i just tell you"
                 | "what i just told you"
         );
-        let topic = suffix(
-            line,
-            &[
-                "what did i say about ",
-                "what i said about ",
-                "what did i tell you about ",
-                "what i told you about ",
-                "what did we discuss about ",
-                "what we discussed about ",
-                "what did we talk about regarding ",
-                "what we said about ",
-                "what have i told you about ",
-                "what do you remember about my ",
-                "what did i mention about ",
-            ],
-        );
+        let topic = subject(line);
+
         if !recap && !last && topic.is_none() {
             return Ok(None);
         }

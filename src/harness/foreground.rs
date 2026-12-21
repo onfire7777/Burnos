@@ -158,6 +158,7 @@ mod tests {
     fn done(id: u64, answer: &str) -> Event {
         Event::Done {
             style: Default::default(),
+            cited: Vec::new(),
             id,
             run: 1,
             success: true,

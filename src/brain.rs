@@ -521,6 +521,7 @@ pub enum Event {
         run: u64,
         success: bool,
         style: Style,
+        cited: Vec<crate::memory::Hit>,
         answer: String,
         trace: Vec<String>,
     },
@@ -569,14 +570,22 @@ impl Request {
                 trace,
             ),
             Ok(Outcome::Reply(answer)) => self.finish(Ok(answer), trace),
-            Ok(Outcome::Spoken(answer, style)) => self.deliver(Ok(answer), trace, style),
+            Ok(Outcome::Spoken(answer, style, cited)) => {
+                self.deliver(Ok(answer), trace, style, cited)
+            }
             Err(e) => self.finish(Err(e), trace),
         }
     }
     pub fn finish(self, result: Result<String>, trace: Vec<String>) {
-        self.deliver(result, trace, Style::default())
+        self.deliver(result, trace, Style::default(), Vec::new())
     }
-    fn deliver(self, result: Result<String>, trace: Vec<String>, style: Style) {
+    fn deliver(
+        self,
+        result: Result<String>,
+        trace: Vec<String>,
+        style: Style,
+        cited: Vec<crate::memory::Hit>,
+    ) {
         let success = result.is_ok();
         let answer = result.unwrap_or_else(|e| e.to_string());
         let _ = self.events.send(Event::Done {
@@ -584,6 +593,7 @@ impl Request {
             run: self.job.run,
             success,
             style,
+            cited,
             answer: clip(&answer, tools::OUTPUT),
             trace,
         });
@@ -684,7 +694,7 @@ fn spoken_answer(goal: &str, history: &[Dialogue], answer: String) -> String {
 
 enum Outcome {
     Reply(String),
-    Spoken(String, Style),
+    Spoken(String, Style, Vec<crate::memory::Hit>),
     Review(Tool),
 }
 fn work(
@@ -709,6 +719,7 @@ fn work(
     let tools = needs_tools(&req.job.role, &req.job.goal);
     let mut context = req.context.clone();
     let mut style = Style::default();
+    let mut cited = Vec::new();
     let mut pending = req.recollection.as_ref().filter(|_| !agent);
     if let Some(ticket) = pending
         && let Ok(Ok(crate::memory::Reply::Hits(hits))) =
@@ -733,6 +744,7 @@ fn work(
                 clip(&h.text, 200)
             ));
             trace.push(h.source());
+            cited.push(h.clone());
         }
     }
     let mut question = if context.is_empty() {
@@ -801,7 +813,7 @@ fn work(
         if !agent {
             answer = spoken_answer(&req.job.goal, &req.history, answer);
             style.late_address(&mut pending, &req.history);
-            return Ok(Outcome::Spoken(answer, style));
+            return Ok(Outcome::Spoken(answer, style, cited));
         }
         if !tools || !(answer.starts_with('{') || answer.starts_with("```")) {
             return Ok(Outcome::Reply(answer));

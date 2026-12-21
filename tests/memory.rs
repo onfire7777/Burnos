@@ -767,3 +767,135 @@ fn voice_preferences_apply_across_chats_and_restart_without_becoming_prompts() -
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires BURNOS_TEST_MEMORY"]
+fn forget_one_source_instead_of_a_topic() -> Result<()> {
+    let dir = ProfileDir::fresh("exact-erase")?;
+    let open = || dir.open(dir.0.join("no-model"));
+    let mut h = open()?;
+    let msg = hear(&mut h, "Forget that");
+    assert!(msg.card == Card::Error && !h.has_pending());
+    for line in ["Cancel.", "Never mind.", "Nevermind.", "Forget it."] {
+        assert_ne!(hear(&mut h, line).card, Card::Approval);
+    }
+    assert!(h.profile().history.is_empty());
+    assert!(
+        hear(&mut h, "Please remember my notebook is blue.")
+            .text
+            .contains("Remembered")
+    );
+    let shown = hear(&mut h, "Show sources");
+    assert!(shown.text.contains("Source "));
+    let r = hear(&mut h, "Forget that");
+    assert!(r.text.contains("my notebook is blue"));
+    let old = approval(&r);
+    assert!(hear(&mut h, "Cancel").text.contains("Cancelled"));
+    assert_ne!(hear(&mut h, &old).card, Card::Approval);
+    assert!(
+        hear(&mut h, "Do not forget that my notebook is blue and green.")
+            .text
+            .contains("Remembered")
+    );
+    let show = hear(&mut h, "Show memories");
+    assert!(
+        show.text.contains("1. my notebook is blue and green.")
+            && show.text.contains("2. my notebook is blue.")
+    );
+    assert!(!show.text.contains("Cancel"));
+    assert_eq!(hear(&mut h, "Forget that.").card, Card::Error);
+    assert!(!h.has_pending());
+    hear(&mut h, "Show memories");
+    let r = hear(&mut h, "Forget memory two.");
+    let body = r.text.rsplit_once("\nSay ").unwrap().0;
+    assert!(body.contains("“my notebook is blue.”") && !body.contains("green"));
+    let words = approval(&r);
+    assert!(hear(&mut h, &words).text.contains("Removed that source"));
+    assert_eq!(hear(&mut h, &words).card, Card::Error);
+    let left = hear(&mut h, "Show memories");
+    assert_eq!(left.text, "1. my notebook is blue and green.");
+    hear(&mut h, "Remember that I prefer jasmine tea.");
+    hear(&mut h, "Show my preferences");
+    let review = hear(&mut h, "Forget preference one");
+    assert!(review.text.contains("jasmine tea"));
+    assert!(
+        hear(&mut h, &approval(&review))
+            .text
+            .contains("Removed that source")
+    );
+    drop(h);
+    let mut h = open()?;
+    assert!(
+        hear(&mut h, "Show my preferences")
+            .text
+            .contains("couldn't find")
+    );
+    assert_eq!(hear(&mut h, "Show memories").text, left.text);
+    assert!(!h.has_pending() && h.profile().history.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_MODELS and BURNOS_TEST_MEMORY"]
+fn forget_that_by_voice_and_restart() -> Result<()> {
+    let dir = ProfileDir::fresh("spoken-erase")?;
+    let open = || dir.open(dir.0.join("no-model"));
+    let mut h = open()?;
+    let mut say = voice_loop()?;
+    say(&mut h, "Please remember that my notebook is blue.")?;
+    say(&mut h, "Remember that my backpack is green.")?;
+    let item = say(&mut h, "Show memories.")?;
+    assert!(item.text.contains("backpack"));
+    let review = say(&mut h, "Forget memory one.")?;
+    assert!(review.text.contains("backpack"));
+    say(&mut h, "Cancel.")?;
+    assert!(!h.has_pending());
+    let recall = say(&mut h, "Recall backpack.")?;
+    assert!(recall.text.contains("backpack"));
+    say(&mut h, "Show sources.")?;
+    let review = say(&mut h, "Forget that.")?;
+    let phrase = format!(
+        "Confirm {}.",
+        approval(&review).strip_prefix("confirm ").unwrap()
+    );
+    assert!(say(&mut h, &phrase)?.text.contains("Removed that source"));
+    drop(h);
+    let mut h = open()?;
+    let remaining = say(&mut h, "Show memories.")?;
+    assert!(remaining.text.contains("notebook") && !remaining.text.contains("backpack"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_QWEN and BURNOS_TEST_MEMORY"]
+fn local_chat_supplies_a_source_and_forget_that_does_not_remove_unrelated_answers() -> Result<()> {
+    let dir = ProfileDir::fresh("chat-source")?;
+    let model = PathBuf::from(std::env::var("BURNOS_QWEN")?);
+    let mut h = dir.open(model.clone())?;
+    hear(&mut h, "Only remember what I ask.");
+    hear(&mut h, "Remember that my telescope is named Comet.");
+    let unrelated = "What is the capital of Japan?";
+    let related = "Suggest a case for the telescope.";
+    hear(&mut h, unrelated);
+    hear(&mut h, related);
+    let source = hear(&mut h, "Show sources.");
+    assert!(
+        source.text.contains("You, ") && source.text.contains("Source "),
+        "{source:?}"
+    );
+    let review = hear(&mut h, "Forget that.");
+    assert!(
+        review.text.contains("my telescope is named Comet"),
+        "{review:?}"
+    );
+    let answer = hear(&mut h, &approval(&review));
+    assert!(answer.text.contains("Removed that source"));
+    assert!(!h.profile().history.iter().any(|d| d.request == related));
+    assert!(h.profile().history.iter().any(|d| d.request == unrelated));
+    drop(h);
+    let mut h = dir.open(model)?;
+    assert!(!h.profile().history.iter().any(|d| d.request == related));
+    assert!(h.profile().history.iter().any(|d| d.request == unrelated));
+    assert!(!hear(&mut h, "Recall telescope.").text.contains("Comet"));
+    Ok(())
+}

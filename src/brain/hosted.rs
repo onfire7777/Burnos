@@ -24,6 +24,7 @@ pub(crate) fn remote(req: Request, route: Route) {
             run,
             success: false,
             style: Default::default(),
+            cited: Vec::new(),
             answer: "Couldn't start a provider request.".into(),
             trace: vec![],
         });

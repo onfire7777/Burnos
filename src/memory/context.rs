@@ -82,9 +82,153 @@ pub(super) fn relevant(query: &str, evidence: &mut Vec<Hit>, profile: Vec<Hit>) 
     evidence.extend(selected.into_iter().take(8).map(|(_, h)| h));
 }
 
+/// When a whole question isn't supported, use the overlap solely to
+/// formulate a narrower second question. The first answer is never evidence.
+fn shared_subject(query: &str, text: &str) -> Option<Vec<String>> {
+    const VAGUE: &[&str] = &[
+        "named",
+        "called",
+        "favorite",
+        "favourite",
+        "current",
+        "usual",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "right",
+        "earlier",
+        "conversation",
+        "remembered",
+        "previous",
+        "started",
+        "always",
+        "never",
+        "think",
+        "thought",
+        "something",
+        "anything",
+        "thing",
+        "answer",
+        "question",
+        "prefer",
+        "color",
+        "colour",
+        "using",
+        "please",
+        "really",
+        "would",
+        "could",
+        "should",
+        "about",
+        "similar",
+        "again",
+        "other",
+        "first",
+        "short",
+        "detail",
+        "different",
+        "sometimes",
+        "often",
+        "having",
+        "start",
+        "after",
+        "before",
+        "while",
+        "because",
+        "someone",
+        "where",
+        "their",
+        "those",
+        "these",
+        "there",
+        "which",
+        "whose",
+        "doing",
+        "going",
+    ];
+    let words = terms(text);
+    let overlap = terms(query)
+        .into_iter()
+        .filter(|word| {
+            word.chars().count() >= 5
+                && word.chars().any(char::is_alphabetic)
+                && !VAGUE.contains(&word.as_str())
+                && words.contains(word)
+        })
+        .take(4)
+        .collect::<Vec<_>>();
+    (!overlap.is_empty()).then_some(overlap)
+}
+
+impl Server {
+    pub(super) fn conversation_hits(&mut self, query: &str, args: Value) -> Result<Reply> {
+        let result = self.invoke("search", args.clone())?;
+        if result["abstained"] != true {
+            return read_hits(result, false);
+        }
+        // One retry on a word actually spoken by the owner. Do not repeat
+        // if there is no checked evidence, only an assertion or a homonym
+        // of a short or common word. Keep the original actor, scope, budget
+        // and matching source identity on the independent response.
+        let candidates = result["hits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(12)
+            .filter_map(|item| hit(item, false))
+            .filter(|h| crate::harness::is_statement(&h.text) && Choice::parse(&h.text).is_none())
+            .filter_map(|h| Some((h.id, shared_subject(query, &h.text)?)))
+            .collect::<Vec<_>>();
+        let Some((_, best)) = candidates
+            .iter()
+            .min_by_key(|(_, words)| std::cmp::Reverse(words.len()))
+        else {
+            return Ok(Reply::Hits(vec![]));
+        };
+        let narrow = best.join(" ");
+        if narrow == normal(query) {
+            return Ok(Reply::Hits(vec![]));
+        }
+        let mut args = args;
+        args["query"] = json!(narrow);
+        let retry = self.invoke("search", args)?;
+        let mut hits = read_hits(retry, false)?;
+        if let Reply::Hits(ref mut hits) = hits {
+            hits.retain(|h| {
+                candidates
+                    .iter()
+                    .any(|(id, words)| id == &h.id && words == best)
+                    && contains_topic(&narrow, &h.text)
+            });
+        }
+        Ok(hits)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn narrow_a_question_only_on_a_shared_topic() {
+        let text = "My telescope is named Comet.";
+        assert_eq!(
+            shared_subject("Give me a case for the telescope", text),
+            Some(vec!["telescope".into()])
+        );
+        assert_eq!(
+            shared_subject("Tell me about the telescopes", text),
+            Some(vec!["telescope".into()])
+        );
+        assert_eq!(shared_subject("Who named the first satellite?", text), None);
+        assert_eq!(shared_subject("Explain telescopefish", text), None);
+        assert_eq!(
+            shared_subject(
+                "I have a question about another thing",
+                "Another thing I have is a book."
+            ),
+            None
+        );
+    }
     fn hit(id: &str, text: &str) -> Hit {
         Hit {
             id: id.into(),

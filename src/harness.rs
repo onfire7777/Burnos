@@ -123,6 +123,7 @@ enum Action {
     Execute(Program, u64, PathBuf),
     Forget(String),
     EraseMemory(crate::memory::Erasure),
+    EraseSelected(crate::memory::Hit),
     ReviseMemory(crate::memory::Revision),
     Clear,
     Skill(String, String, String),
@@ -738,6 +739,7 @@ impl Harness {
             Event::Done {
                 success,
                 style,
+                cited,
                 answer,
                 trace,
                 ..
@@ -750,8 +752,14 @@ impl Harness {
                     Status::Failed
                 };
                 job.result = answer.clone();
+                let source_ids = cited.iter().map(|h| h.id.clone()).collect();
                 if job.role == Role::Talk {
                     self.memory.clear_selection();
+                    // Expose the decoder's evidence to the next voice turn.
+                    // Keep presentation choices separate.
+                    if success && !cited.is_empty() {
+                        self.memory.select(cited);
+                    }
                     // The name and delivery style affect presentation only.
                     // Changing either must preserve unrelated conversation turns.
                     self.memory.sources = trace.clone();
@@ -769,6 +777,7 @@ impl Harness {
                     request: job.goal.clone(),
                     answer: answer.clone(),
                     hosted: job.grant,
+                    source_ids,
                     ..Default::default()
                 });
                 let reply = match job.role {
@@ -1001,6 +1010,7 @@ impl Harness {
                 )
             }
             Action::EraseMemory(preview) => self.erase_approved(preview),
+            Action::EraseSelected(prior) => self.erase_selected(prior),
             Action::ReviseMemory(change) => self.revise_approved(change),
             Action::Forget(needle) => {
                 self.session.clear();
@@ -2097,6 +2107,12 @@ impl Harness {
         ) {
             return Ok(self.hard_stop());
         }
+        if matches!(line, "cancel" | "never mind" | "nevermind") {
+            self.stop_chat()?;
+            self.memory.interrupt();
+            self.bump_speech();
+            return Ok(Reply::silent(Card::Caption, "Dismissed."));
+        }
         if line == "stop talking" || line == "be quiet" {
             self.stop_chat()?;
             self.memory.interrupt();
@@ -2455,6 +2471,7 @@ mod tests {
             let r = h
                 .apply_event(Event::Done {
                     style: Default::default(),
+                    cited: Vec::new(),
                     id,
                     run: attempt,
                     success: true,
@@ -2514,6 +2531,7 @@ mod tests {
             assert!(
                 h.apply_event(Event::Done {
                     style: Default::default(),
+                    cited: Vec::new(),
                     id,
                     run: 1,
                     success: true,
@@ -2604,6 +2622,7 @@ mod tests {
             h.hear("tell task one to count files");
             let stale = Event::Done {
                 style: Default::default(),
+                cited: Vec::new(),
                 id: 1,
                 run: 1,
                 success: true,

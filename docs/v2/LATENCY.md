@@ -39,3 +39,13 @@ BURNOS_QWEN=MODELS/qwen3.gguf cargo test --release --locked --lib shared_prefix 
 ```
 
 Use a new temporary directory for every run. The ignored test compares all final prompt logits from a cold pass with those from a separate prior request and a cached pass, including leading whitespace and escaped special tokens. Keep the CPU cache specific to this backend. See [Frink's host and device cache rules](https://github.com/antonellof/frink/blob/0efa9a530661eb4b53c597ea07726e970e254987/crates/frink-models/src/decoder/metal_kv.rs) and [Qwen's tokenizer configuration](https://huggingface.co/Qwen/Qwen3-0.6B/blob/main/tokenizer_config.json).
+
+## December 21 · Local speech recognition during a pause
+
+At the default 700 ms pause, the detector can provide one provisional waveform after at least 448 ms of quiet. Recognition runs locally. No provisional text reaches chat, speech, approvals, dictation or tools. The real detector still decides when the turn ends. The worker uses the provisional result only if the entire final waveform is bit-identical, input generation and voice settings match, and there was no playback overlap. A miss uses the ordinary final decode. Disable speculation during dictation and long or ambiguous utterances. Unused results expire.
+
+The [voice check](../../src/bin/voice_check.rs) replayed five short recorded commands at capture speed in three alternating pairs of release runs. “Open settings”, “Start dictation”, “Read that back”, “Choose a voice” and “Just a moment” all gave the same text. All 15 matched previews. The median paired improvement from recording start to transcript was **122 ms**, with a range of 65 to 173 ms. The 20 ms pacing loop includes scheduling jitter. This does not measure microphone hardware, model generation or speaker latency.
+
+Across the wider 209-clip synthetic test, 202 final waveforms were exact preview matches. The full detector still gave 206 correct word sequences. In the original eight gain and phase trials with the two longer Mac recordings only five previews matched. All eight final waveforms and endpoint times remained unchanged.
+
+Run `cargo run --release --locked --bin voice_check -- MODELS --replay WAV1 WAV2` to exercise real capture pacing without opening the microphone. The column `post_endpoint_us` measures the decoder's processing after it receives a final segment. A prepared result still cost a full transcription during the pause.

@@ -86,6 +86,8 @@ pub struct Profile {
     pub next_terminal: u64,
     pub facts: Vec<Fact>,
     pub history: Vec<Dialogue>,
+    /// First turn of the active conversation in the bounded history.
+    pub chat_start: usize,
     pub voice: String,
     pub speed: u16,
     pub volume: u8,
@@ -118,6 +120,7 @@ impl Default for Profile {
             current: None,
             facts: vec![],
             history: vec![],
+            chat_start: 0,
             wake: None,
             location: None,
             device: None,
@@ -126,6 +129,47 @@ impl Default for Profile {
         }
     }
 }
+impl Profile {
+    pub fn recent_chat(&self) -> Vec<Dialogue> {
+        use crate::tools::clip;
+        let start = self.chat_start.min(self.history.len());
+        let turns = &self.history[start..];
+        // Older builds sometimes got stuck repeating one answer to different
+        // questions. Leave the transcript intact but do not prime a new loop.
+        let after_loop = turns
+            .windows(2)
+            .rposition(|pair| same_answer(&pair[0].answer, &pair[1].answer))
+            .map_or(0, |i| i + 2);
+        turns[after_loop.max(turns.len().saturating_sub(3))..]
+            .iter()
+            .map(|d| Dialogue {
+                request: clip(&d.request, 180),
+                answer: clip(&d.answer, 320),
+            })
+            .collect()
+    }
+    pub fn remember_turn(&mut self, turn: Dialogue) {
+        self.chat_start = self.chat_start.min(self.history.len());
+        self.history.push(turn);
+        if self.history.len() > 16 {
+            let drop = self.history.len() - 16;
+            self.history.drain(..drop);
+            self.chat_start = self.chat_start.saturating_sub(drop);
+        }
+    }
+}
+
+pub(crate) fn same_answer(a: &str, b: &str) -> bool {
+    let words = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let a = words(a);
+    !a.is_empty() && a == words(b)
+}
+
 pub struct Store {
     pub dir: PathBuf,
     pub data: Profile,

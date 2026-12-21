@@ -105,6 +105,12 @@ impl VoiceDetector {
         std::mem::take(&mut self.segment.interrupted)
     }
 
+    /// Return at most one preview per pause for local recognition. This does
+    /// not end a turn. Compare the entire final waveform before reusing it.
+    pub fn take_preview(&mut self, pause_ms: u32) -> Option<Vec<f32>> {
+        self.segment.preview(pause_ms.clamp(300, 3000) as usize)
+    }
+
     /// Feed normalized PCM, typically 320 samples per callback. For recordings
     /// covering multiple utterances, drain further results by pushing &[].
     /// A legacy RMS setting is outside the probability range and uses 0.40.
@@ -188,6 +194,7 @@ struct Segment {
     consecutive_far_ms: usize,
     far_tail_ms: usize,
     quiet_ms: usize,
+    previewed: bool,
     near: f32,
     echo: Echo,
     interrupted: bool,
@@ -195,6 +202,29 @@ struct Segment {
 }
 
 impl Segment {
+    fn preview(&mut self, pause: usize) -> Option<Vec<f32>> {
+        // Wait for a real pause and leave time for ordinary 16 kHz commands.
+        // Skip long dictation, likely playback and ambiguous short sounds.
+        let remaining = pause.saturating_sub(self.quiet_ms).div_ceil(STEP_MS);
+        if self.previewed
+            || !(3..=7).contains(&remaining)
+            || self.quiet_ms < 448
+            || self.voiced_ms < MIN_VOICED
+            || self.echo.playing
+            || self.playback_in_pre > 0
+            || self.phrase.is_empty()
+            || self.phrase.len() > 8_000 * PER_MS
+        {
+            return None;
+        }
+        self.previewed = true;
+        // Project only the trim point. Even one differing sample in the
+        // eventual endpoint makes the decoder discard this result.
+        let mut candidate = self.phrase.clone();
+        candidate.resize(candidate.len() + remaining * STEP, 0.);
+        Some(near_part(candidate, self.far_ms))
+    }
+
     fn playback(&mut self, on: bool, level: f32) {
         if self.echo.playing != on {
             self.echo.playing = on;
@@ -257,6 +287,7 @@ impl Segment {
             self.far_ms = 0;
             self.consecutive_far_ms = 0;
             self.quiet_ms = 0;
+            self.previewed = false;
             return None;
         }
 
@@ -266,6 +297,7 @@ impl Segment {
             if rms >= FAR_SHARE * self.near {
                 self.near += (rms - self.near) * 0.05;
                 self.quiet_ms = 0;
+                self.previewed = false;
                 self.consecutive_far_ms = 0;
             } else {
                 // A quieter voice (e.g. television) cannot extend this turn.

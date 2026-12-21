@@ -28,6 +28,7 @@ pub enum Event {
         line: String,
         overlap: bool,
         decode: Duration,
+        reused: bool,
     },
 }
 #[derive(Clone, Debug)]
@@ -55,7 +56,7 @@ struct Speak {
     volume: u8,
     id: u64,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Ears {
     threshold: f32,
     pause: u32,
@@ -92,6 +93,31 @@ struct Utterance {
     overlap: bool,
     options: Ears,
 }
+enum Decode {
+    Preview(Utterance),
+    Final(Utterance),
+}
+
+struct Prepared {
+    audio: Utterance,
+    text: String,
+}
+impl Prepared {
+    fn matches(&self, other: &Utterance) -> bool {
+        self.audio.epoch == other.epoch
+            && self.audio.options == other.options
+            && !other.overlap
+            && !self.audio.overlap
+            && self.audio.samples.len() == other.samples.len()
+            && self
+                .audio
+                .samples
+                .iter()
+                .zip(&other.samples)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+}
+
 pub struct Voice {
     levels: Arc<Levels>,
     events: Receiver<Event>,
@@ -105,7 +131,11 @@ impl Voice {
         let (events, events_rx) = mpsc::channel();
         let (input, input_rx) = mpsc::channel();
         let (pieces, pieces_rx) = mpsc::sync_channel(36);
-        let (utterances, utterances_rx) = mpsc::sync_channel(2);
+        // Two slots stay available to confirmed turns. Only one speculative
+        // decode may be queued, and the audio callback never waits for either.
+        let (utterances, utterances_rx) = mpsc::sync_channel::<Decode>(3);
+        let preparing = Arc::new(AtomicBool::new(false));
+        let preview_pending = preparing.clone();
         let levels = Arc::new(Levels::default());
         let mut options = Ears::new(profile, false);
         let (tx, meters) = (events.clone(), levels.clone());
@@ -119,20 +149,62 @@ impl Voice {
                 }
             };
             let _ = tx.send(Event::Loaded(start.elapsed()));
-            while let Ok(Utterance {
-                samples,
-                epoch,
-                overlap,
-                options,
-            }) = utterances_rx.recv()
-            {
+            let mut prepared = None::<Prepared>;
+            loop {
+                // Expire an abandoned preview even when the input device is closed.
+                let message = if prepared.is_some() {
+                    match utterances_rx.recv_timeout(Duration::from_millis(600)) {
+                        Ok(d) => d,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            prepared = None;
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                } else if let Ok(d) = utterances_rx.recv() {
+                    d
+                } else {
+                    break;
+                };
+                let audio = match message {
+                    Decode::Preview(audio) => {
+                        prepared = None;
+                        if audio.epoch == meters.epoch.load(Acquire)
+                            && !audio.overlap
+                            && let Ok(text) = speech::recognize(
+                                &model,
+                                &audio.samples,
+                                audio.options.wake.as_deref(),
+                                audio.options.dictating,
+                            )
+                            && audio.epoch == meters.epoch.load(Acquire)
+                        {
+                            prepared = Some(Prepared { audio, text });
+                        }
+                        preview_pending.store(false, Release);
+                        continue;
+                    }
+                    Decode::Final(audio) => audio,
+                };
+                let epoch = audio.epoch;
+                let candidate = prepared.take();
                 if epoch != meters.epoch.load(Acquire) {
                     continue;
                 }
                 let start = Instant::now();
                 meters.decoding.store(true, Release);
-                let result =
-                    speech::recognize(&model, &samples, options.wake.as_deref(), options.dictating);
+                let ready = candidate.filter(|p| p.matches(&audio));
+                let reused = ready.is_some();
+                let result = if let Some(p) = ready {
+                    Ok(p.text)
+                } else {
+                    speech::recognize(
+                        &model,
+                        &audio.samples,
+                        audio.options.wake.as_deref(),
+                        audio.options.dictating,
+                    )
+                };
                 meters.decoding.store(false, Release);
                 if epoch != meters.epoch.load(Acquire) {
                     continue;
@@ -141,8 +213,9 @@ impl Voice {
                     Ok(line) if !line.trim().is_empty() => Event::Heard {
                         epoch,
                         line,
-                        overlap,
+                        overlap: audio.overlap,
                         decode: start.elapsed(),
+                        reused,
                     },
                     Ok(_) => continue,
                     Err(e) => Event::Problem(format!("Could not recognize speech. {e}")),
@@ -259,10 +332,26 @@ impl Voice {
                 if buffer.vad.take_interruption() {
                     meters.output_epoch.fetch_add(1, AcqRel);
                 }
-                if let Some(utterance) = speech
-                    && utterances.try_send(utterance).is_err()
+                if let Some(utterance) = speech {
+                    if utterances.try_send(Decode::Final(utterance)).is_err() {
+                        let _ = tx.send(Event::AudioDrop);
+                    }
+                } else if !buffer.overlap
+                    && !options.dictating
+                    && !preparing.load(Acquire)
+                    && !meters.decoding.load(Acquire)
+                    && let Some(samples) = buffer.vad.take_preview(options.pause)
                 {
-                    let _ = tx.send(Event::AudioDrop);
+                    preparing.store(true, Release);
+                    let preview = Utterance {
+                        samples,
+                        epoch: buffer.epoch,
+                        overlap: false,
+                        options: options.clone(),
+                    };
+                    if utterances.try_send(Decode::Preview(preview)).is_err() {
+                        preparing.store(false, Release);
+                    }
                 }
             }
         });
@@ -428,6 +517,35 @@ fn interrupt(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_identical_final_utterance_can_reuse_a_preview() {
+        let spoken = || Utterance {
+            samples: vec![0.0, 1., 0.02],
+            epoch: 7,
+            overlap: false,
+            options: Ears::new(&Profile::default(), false),
+        };
+        let prepared = Prepared {
+            audio: spoken(),
+            text: "cancel".into(),
+        };
+        assert!(prepared.matches(&spoken()));
+        let mut other = spoken();
+        other.samples.push(0.);
+        assert!(!prepared.matches(&other));
+        other = spoken();
+        other.samples[2] = f32::from_bits(0.02f32.to_bits() + 1);
+        assert!(!prepared.matches(&other));
+        other = spoken();
+        other.epoch += 1;
+        assert!(!prepared.matches(&other));
+        other = spoken();
+        other.overlap = true;
+        assert!(!prepared.matches(&other));
+        other = spoken();
+        other.options.dictating = true;
+        assert!(!prepared.matches(&other));
+    }
     #[test]
     fn echoes_cannot_confirm_or_use_tools() {
         for s in [

@@ -369,3 +369,42 @@ fn measure_streaming_step_latency() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires BURNOS_SILERO and BURNOS_LEGACY_FIXTURES"]
+fn preview_never_changes_final_pcm_or_ends_a_pause_early() -> Result<()> {
+    let mut v = detector()?;
+    let (note, command) = recordings()?;
+    let mut hits = 0;
+    let mut misses = 0;
+    for pcm in [&note, &command] {
+        for phase in [0, 80, 160, 240] {
+            let input = padded(pcm, phase, 1.);
+            let endpoint = replay(&mut v, &input, 700, 320);
+            v.reset();
+            let mut previews = vec![];
+            let mut final_audio = vec![];
+            for (i, frame) in input.chunks(320).enumerate() {
+                if let Some(turn) = v.push(frame, 0.4, 700) {
+                    if let Some((at, early)) = previews.last() {
+                        assert!(*at < i);
+                        if early == &turn {
+                            hits += 1;
+                        } else {
+                            misses += 1;
+                        }
+                    }
+                    final_audio.push(((i + 1) * 320, turn));
+                    previews.clear();
+                } else if let Some(early) = v.take_preview(700) {
+                    previews.push((i, early));
+                    assert!(v.take_preview(700).is_none());
+                }
+            }
+            assert_eq!(final_audio, endpoint);
+        }
+    }
+    eprintln!("unchanged early transcripts eligible {hits} changed {misses}");
+    assert!(hits > 0);
+    Ok(())
+}

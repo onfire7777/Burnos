@@ -371,7 +371,7 @@ fn work(model: &Brain, req: &Request, trace: &mut Vec<String>) -> Result<Outcome
         } else {
             "Reviewing evidence"
         });
-        let answer = model.complete(
+        let mut answer = model.complete(
             &Prompt {
                 instruction: if agent { AGENT } else { TALK },
                 question: &question,
@@ -381,6 +381,18 @@ fn work(model: &Brain, req: &Request, trace: &mut Vec<String>) -> Result<Outcome
             check,
         )?;
         check()?;
+        // A repeated answer can be legitimate. Check it without previous
+        // assistant text before committing it for a different question.
+        if !agent
+            && req.history.iter().any(|turn| {
+                crate::store::same_answer(&turn.answer, &answer)
+                    && !crate::store::same_answer(&turn.request, &req.job.goal)
+            })
+        {
+            req.step("Checking the latest question");
+            answer = model.complete(&Prompt::single(TALK, &question), 112, check)?;
+            check()?;
+        }
         if !agent || !(answer.starts_with('{') || answer.starts_with("```")) {
             return Ok(Outcome::Reply(answer));
         }

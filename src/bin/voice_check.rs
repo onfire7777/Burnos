@@ -60,7 +60,7 @@ fn replay(root: PathBuf, files: Vec<PathBuf>) -> Result<()> {
     let p = Profile::default();
     let voice = Voice::start(root, &p, false);
     let mut loaded = false;
-    println!("clip\taudio_ms\treplay_ms\tdecode_us\ttext");
+    println!("clip\taudio_ms\treplay_ms\tpost_endpoint_us\ttext\treused");
     for path in files {
         let samples = speech::read(&path)?;
         let duration = samples.len() / 16;
@@ -78,10 +78,15 @@ fn replay(root: PathBuf, files: Vec<PathBuf>) -> Result<()> {
                 None => thread::sleep(Duration::from_millis(1)),
                 Some(Event::Loaded(_)) => loaded = true,
                 Some(Event::Ready(_)) => ready = Some(Instant::now()),
-                Some(Event::Heard { line, decode, .. }) if loaded => {
+                Some(Event::Heard {
+                    line,
+                    decode,
+                    reused,
+                    ..
+                }) if loaded => {
                     let total = ready.ok_or("Missing start time")?.elapsed();
                     println!(
-                        "{}\t{duration}\t{}\t{}\t{}",
+                        "{}\t{duration}\t{}\t{}\t{}\t{reused}",
                         path.file_name().unwrap_or_default().to_string_lossy(),
                         total.as_millis(),
                         decode.as_micros(),
@@ -114,9 +119,10 @@ fn main() -> Result<()> {
     let mut vad = VoiceDetector::load(&root.join(vad::MODEL_FILE))?;
     let p = Profile::default();
     let mut totals = [0; 3];
+    let mut matched = 0;
     let mut timings = Vec::new();
     println!(
-        "voice\ttext\trender_us\tduration_ms\traw\tpadded\tturns\tendpoint\tdecode_us\traw_ok\tpadded_ok\tendpoint_ok"
+        "voice\ttext\trender_us\tduration_ms\traw\tpadded\tturns\tendpoint\tdecode_us\traw_ok\tpadded_ok\tendpoint_ok\tpreview_match"
     );
     for (index, voice) in VOICES.iter().enumerate() {
         let mut counts = [0; 3];
@@ -140,10 +146,23 @@ fn main() -> Result<()> {
             room.extend(signal);
             room.resize(room.len() + 16000, 0.);
             vad.reset();
-            let clips: Vec<_> = room
-                .chunks(320)
-                .filter_map(|f| vad.push(f, p.threshold, p.pause_ms))
-                .collect();
+            let mut clips = Vec::new();
+            let mut preview = None;
+            for f in room.chunks(320) {
+                if let Some(clip) = vad.push(f, p.threshold, p.pause_ms) {
+                    clips.push(clip);
+                } else if let Some(early) = vad.take_preview(p.pause_ms) {
+                    preview = Some(early);
+                }
+            }
+            let hit = clips.len() == 1
+                && preview.is_some_and(|v| {
+                    v.len() == clips[0].len()
+                        && v.iter()
+                            .zip(&clips[0])
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                });
+            matched += usize::from(hit);
             let t = Instant::now();
             let endpoint = transcribe(&recognizer, &clips)?;
             let decode = t.elapsed().as_micros();
@@ -157,7 +176,7 @@ fn main() -> Result<()> {
                 totals[i] += usize::from(ok);
             }
             println!(
-                "{voice}\t{phrase}\t{render}\t{duration}\t{raw}\t{padded}\t{}\t{endpoint}\t{decode}\t{ra}\t{pa}\t{ep}",
+                "{voice}\t{phrase}\t{render}\t{duration}\t{raw}\t{padded}\t{}\t{endpoint}\t{decode}\t{ra}\t{pa}\t{ep}\t{hit}",
                 clips.len()
             );
         }
@@ -167,6 +186,7 @@ fn main() -> Result<()> {
         );
     }
     eprintln!("All voices {totals:?} of {}", PHRASES.len() * VOICES.len());
+    eprintln!("Identical preview waveforms {matched}");
     if timings.is_empty() {
         return Err("No single utterances detected".into());
     }

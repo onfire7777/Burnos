@@ -212,6 +212,19 @@ impl Harness {
         }
         self.store.save()
     }
+    fn stop_chat(&mut self) -> Result<()> {
+        let ids: Vec<_> = self
+            .profile()
+            .jobs
+            .iter()
+            .filter(|j| j.role == Role::Talk && j.status == Status::Running)
+            .map(|j| j.id)
+            .collect();
+        for id in ids {
+            self.cancel(id, false)?;
+        }
+        Ok(())
+    }
     pub fn hard_stop(&mut self) -> Reply {
         self.preview_voice = None;
         self.pending = None;
@@ -362,14 +375,7 @@ impl Harness {
             job: job.clone(),
             context,
             history: if job.role == Role::Talk {
-                let h = &self.profile().history;
-                h[h.len().saturating_sub(3)..]
-                    .iter()
-                    .map(|d| Dialogue {
-                        request: clip(&d.request, 180),
-                        answer: clip(&d.answer, 320),
-                    })
-                    .collect()
+                self.profile().recent_chat()
             } else {
                 Vec::new()
             },
@@ -499,16 +505,10 @@ impl Harness {
                 {
                     t.last = answer.clone()
                 }
-                if success && job.role == Role::Talk {
-                    let history = &mut self.store.data.history;
-                    history.push(Dialogue {
-                        request: job.goal.clone(),
-                        answer: answer.clone(),
-                    });
-                    if history.len() > 16 {
-                        history.remove(0);
-                    }
-                }
+                let turn = (success && job.role == Role::Talk).then(|| Dialogue {
+                    request: job.goal.clone(),
+                    answer: answer.clone(),
+                });
                 let reply = match job.role {
                     Role::Talk => Reply::new(
                         if success { Card::Caption } else { Card::Error },
@@ -532,6 +532,9 @@ impl Harness {
                 };
                 if let Some(parent) = job.parent {
                     self.settle(parent, success, format!("Task {id} returned {answer}"))?;
+                }
+                if let Some(turn) = turn {
+                    self.data().remember_turn(turn);
                 }
                 self.store.save()?;
                 if self.muted || self.dictating || self.pending.is_some() || !self.awake {
@@ -753,6 +756,7 @@ impl Harness {
                 self.hard_stop();
                 let p = self.data();
                 p.history.clear();
+                p.chat_start = 0;
                 p.jobs.clear();
                 p.terminals.clear();
                 p.current = None;
@@ -1737,6 +1741,7 @@ impl Harness {
             return Ok(self.hard_stop());
         }
         if line == "stop talking" || line == "be quiet" {
+            self.stop_chat()?;
             self.bump_speech();
             return Ok(Reply::quiet());
         }
@@ -1760,7 +1765,61 @@ impl Harness {
         }
         if matches!(
             line,
-            "what can i say" | "help" | "show commands" | "show help"
+            "new chat"
+                | "start a new chat"
+                | "new conversation"
+                | "start a new conversation"
+                | "reset conversation"
+                | "reset the conversation"
+                | "start over"
+                | "clear context"
+        ) {
+            self.stop_chat()?;
+            self.data().chat_start = self.profile().history.len();
+            self.store.save()?;
+            return Ok(Reply::new(
+                Card::Caption,
+                "Fresh conversation. Your saved memories and history are still here.",
+            ));
+        }
+        if matches!(
+            line,
+            "who are you" | "what is your name" | "whats your name" | "what are you"
+        ) {
+            return Ok(Reply::new(
+                Card::Welcome,
+                "I'm BurnOS, your voice assistant. Ask a question or tell me what you want to work on.",
+            ));
+        }
+        if matches!(
+            line,
+            "what is my name" | "whats my name" | "do you know my name"
+        ) {
+            let name = self
+                .profile()
+                .facts
+                .iter()
+                .rev()
+                .map(|f| f.text.as_str())
+                .chain(
+                    self.profile()
+                        .recent_chat()
+                        .iter()
+                        .rev()
+                        .map(|d| d.request.as_str()),
+                )
+                .find_map(|s| normal(s).strip_prefix("my name is ").map(str::to_owned));
+            return Ok(Reply::new(Card::Memory,name.map_or_else(||"I don't know your name yet. Say remember that my name is, followed by your name.".to_owned(),|v|format!("You told me your name is {v}."))));
+        }
+        if matches!(
+            line,
+            "what can i say"
+                | "what can you do"
+                | "how can you help me"
+                | "what are your capabilities"
+                | "help"
+                | "show commands"
+                | "show help"
         ) {
             return Ok(Reply::new(
                 Card::Welcome,
@@ -1863,6 +1922,7 @@ impl Harness {
             }
             return Ok(Reply::new(Card::Desktop, self.desktop.perform(&proposal)?));
         }
+        self.stop_chat()?;
         let question = if prefix.is_none() { raw.trim() } else { line };
         self.new_job(question, Role::Talk, None, self.context())
     }
@@ -1979,6 +2039,69 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2))
         }
     }
+    #[test]
+    fn greeting_loop_and_new_chat_keep_the_archive_but_reset_the_prompt() {
+        run(|h, _| {
+            for (q, a) in [
+                ("hello", "Hello! What's up?"),
+                ("How are you?", "Hello, what’s up?"),
+                ("Hi.", "Hello! What's up?"),
+            ] {
+                h.data().remember_turn(Dialogue {
+                    request: q.into(),
+                    answer: a.into(),
+                });
+            }
+            assert!(h.profile().recent_chat().is_empty());
+            h.data().remember_turn(Dialogue {
+                request: "My name is Jules".into(),
+                answer: "Nice to meet you.".into(),
+            });
+            assert_eq!(h.profile().recent_chat().len(), 1);
+            assert!(h.hear("What is my name?").text.contains("jules"));
+            h.hear("remember that the garden is green");
+            let count = h.profile().facts.len();
+            assert_eq!(h.hear("Start a new conversation.").card, Card::Caption);
+            assert_eq!(h.profile().history.len(), 4);
+            assert!(h.profile().recent_chat().is_empty());
+            assert_eq!(h.profile().facts.len(), count);
+            assert!(h.hear("What is my name?").text.contains("don't know"));
+            assert!(h.hear("Show history").text.contains("Jules"));
+            for i in 0..20 {
+                h.data().remember_turn(Dialogue {
+                    request: format!("q{i}"),
+                    answer: format!("reply {i}"),
+                });
+            }
+            assert_eq!(h.profile().history.len(), 16);
+            assert_eq!(h.profile().chat_start, 0);
+            assert_eq!(h.profile().recent_chat().last().unwrap().request, "q19");
+        });
+    }
+
+    #[test]
+    fn stop_talking_cancels_the_pending_reply_before_it_can_be_heard() {
+        run(|h, _| {
+            h.hear("What does a compiler do?");
+            let id = h.profile().jobs.last().unwrap().id;
+            h.hear("stop talking");
+            assert!(!h.busy());
+            assert_eq!(h.select(Some(id), false).unwrap().status, Status::Cancelled);
+            assert!(
+                h.apply_event(Event::Done {
+                    id,
+                    run: 1,
+                    success: true,
+                    answer: "late".into(),
+                    trace: vec![]
+                })
+                .unwrap()
+                .is_none()
+            );
+            assert!(h.profile().history.is_empty());
+        })
+    }
+
     #[test]
     fn app_and_platform_facts_do_not_depend_on_a_model() {
         run(|h, _| {

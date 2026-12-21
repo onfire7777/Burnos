@@ -219,7 +219,13 @@ impl Question {
 
 /// A question or an instruction to the assistant is not personal testimony.
 pub(crate) fn declarative(text: &str) -> bool {
-    let s = normal(text);
+    // Preserve the contraction before normal() strips apostrophes.
+    let s = normal(
+        &text
+            .replace('’', "'")
+            .to_lowercase()
+            .replace("we're ", "we are "),
+    );
     !s.is_empty()
         && !matches!(s.as_str(), "cancel" | "never mind" | "nevermind")
         && !text.contains('?')
@@ -271,6 +277,9 @@ mod tests {
     use super::*;
     #[test]
     fn first_person_only_and_no_guessing() {
+        assert!(declarative("We're organizing a workshop."));
+        assert!(declarative("We’re organizing a workshop."));
+        assert!(!declarative("Were they organizing a workshop"));
         for (q, yes, no) in [
             (
                 "What is my cat called?",

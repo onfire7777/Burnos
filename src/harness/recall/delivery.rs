@@ -45,6 +45,9 @@ impl Harness {
         }
         let evicted = p.history.first().and_then(|d| d.pending);
         let before = p.history.len();
+        if turn.hosted.is_none() {
+            self.session.before_turn(&self.store.data)
+        }
         self.data().remember_turn(turn);
         if self.profile().history.len() == before && evicted.is_some() {
             self.memory.delivery.missed = true;

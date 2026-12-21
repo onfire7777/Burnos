@@ -148,3 +148,19 @@ mod tests {
         Ok(())
     }
 }
+
+// Reformed Agent 55c5449, MIT. Upstream context/refill_watch.rs and tests.
+// The import points to the same formatter, extracted from summary_budget.rs.
+pub(super) mod refill_watch;
+/// `n` with a comma between each group of 3 digits.
+pub(crate) fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}

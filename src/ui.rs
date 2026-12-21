@@ -773,7 +773,20 @@ pub fn preview(dir: &Path) -> Result<()> {
             Card::Memory => {
                 View::voice_preferences("Captain".into(), "Every local answer", "Short")
             }
-            Card::Conversation => View::context(1, 4, 16, "Mnemosyne for chats and saves"),
+            Card::Conversation => View::Context {
+                active: 1,
+                usage: crate::brain::window::Usage {
+                    tokens: 1168,
+                    capacity: 2048,
+                    reserved: 112,
+                    recent: 8,
+                    excerpts: 2,
+                    reused: 864,
+                    ..Default::default()
+                },
+                memory: "Mnemosyne for chats and saves".into(),
+                focus: String::new(),
+            },
             _ => View::Standard,
         };
         let state = State {

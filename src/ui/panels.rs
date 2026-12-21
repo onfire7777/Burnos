@@ -94,6 +94,85 @@ impl Painter {
 
     pub(super) fn panel(&self, reply: &Reply, scale: f32) -> Option<Surface> {
         match &reply.view {
+            View::Context {
+                active,
+                usage,
+                memory,
+                focus,
+            } => {
+                let hint = if usage.paused {
+                    "Holding the current window. Say “Compress context” to trim it now."
+                } else if focus.is_empty() {
+                    "Say “Compress context around…” or “Extended context”"
+                } else {
+                    "Say “Read context summary” to review earlier details."
+                };
+                let mut s = self.sheet(
+                    scale,
+                    "Context",
+                    &format!("Chat {active}  ·  Local"),
+                    MINT,
+                    172.,
+                    hint,
+                );
+                let total = usage.capacity.max(1);
+                let label = format!("{} of {total} tokens", usage.tokens);
+                draw(self.face, &mut s, "Last prompt", [EDGE, 68.], 15., DIM);
+                right(self.face, &mut s, &label, W - EDGE, 68., 16., WHITE);
+                let len = W - 2. * EDGE;
+                s.rect([EDGE, 82., len, 7.], 3.5, [50, 66, 86], 255);
+                let input = len * usage.tokens as f32 / total as f32;
+                let reserve = len * usage.reserved as f32 / total as f32;
+                if input > 1. {
+                    s.rect([EDGE, 82., input, 7.], 3., MINT, 255)
+                }
+                if reserve > 1. {
+                    s.rect([W - EDGE - reserve, 82., reserve, 7.], 3., ICE, 255)
+                }
+                let recents = if usage.recent == 1 {
+                    "1 turn".into()
+                } else {
+                    format!("{} turns", usage.recent)
+                };
+                let label = format!("{recents}  ·  {} excerpts", usage.excerpts);
+                let saved = if usage.reduced > 0 {
+                    format!("{} trimmed", usage.reduced)
+                } else {
+                    format!("{} reused", usage.reused)
+                };
+                let scope = if focus.is_empty() {
+                    ("Memory", memory.clone())
+                } else {
+                    ("Focus", focus.clone())
+                };
+                for (i, (key, value)) in [
+                    ("Included", label),
+                    ("Reply space", format!("{} tokens", usage.reserved)),
+                    ("Prompt tokens", saved),
+                    scope,
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let y = 116. + i as f32 * 30.;
+                    draw(self.face, &mut s, key, [EDGE, y], 14., DIM);
+                    right(
+                        self.face,
+                        &mut s,
+                        &fit(
+                            self.face,
+                            value,
+                            14.,
+                            len - width(self.face, key, 14.) - 12.,
+                        ),
+                        W - EDGE,
+                        y,
+                        14.,
+                        WHITE,
+                    );
+                }
+                Some(s)
+            }
             View::Facts { rows, hint } => {
                 let accent =
                     if matches!(reply.card, Card::Memory | Card::Conversation | Card::Skill) {

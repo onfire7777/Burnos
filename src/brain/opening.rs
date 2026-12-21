@@ -113,7 +113,12 @@ pub(super) fn offer(
             cited
                 .iter()
                 .map(|h| h.text.as_str())
-                .chain(req.context.lines()),
+                .chain(req.context.lines())
+                .chain(
+                    req.session
+                        .iter()
+                        .flat_map(|lease| lease.earlier.iter().map(|d| d.request.as_str())),
+                ),
         )
     {
         let _ = req.events.send(Event::Opening(

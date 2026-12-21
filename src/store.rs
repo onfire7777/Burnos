@@ -298,21 +298,41 @@ impl Profile {
         self.context_offset = 0;
         Ok(())
     }
-    pub fn recent_chat(&self) -> Vec<Dialogue> {
-        use crate::tools::clip;
+    fn usable_start(&self) -> usize {
         let turns = self.active_chat();
         // Older builds sometimes got stuck repeating one answer to different
         // questions. Leave the transcript intact but do not prime a new loop.
-        let after_loop = turns
+        turns
             .windows(2)
             .rposition(|pair| same_answer(&pair[0].answer, &pair[1].answer))
-            .map_or(0, |i| i + 2);
+            .map_or(0, |i| i + 2)
+    }
+    // Older local material eligible for a transient recap. Never reintroduce
+    // an echo loop, anything outside the selected retention, or retired data.
+    pub(crate) fn earlier_chat(&self) -> Vec<Dialogue> {
+        let turns = self.active_chat();
+        let start = self
+            .usable_start()
+            .max(turns.len().saturating_sub(self.context_turns));
+        let end = self.context_offset.min(turns.len());
+        if start >= end {
+            return vec![];
+        }
+        self.model_dialogue(start, end)
+    }
+    pub fn recent_chat(&self) -> Vec<Dialogue> {
+        let turns = self.active_chat();
         let from = self
             .context_offset
             .min(turns.len())
-            .max(after_loop)
+            .max(self.usable_start())
             .max(turns.len().saturating_sub(self.context_turns));
-        turns[from..]
+        self.model_dialogue(from, turns.len())
+    }
+    fn model_dialogue(&self, from: usize, to: usize) -> Vec<Dialogue> {
+        use crate::tools::clip;
+        let turns = self.active_chat();
+        turns[from..to]
             .iter()
             .enumerate()
             .filter(|(i, d)| mirror::usable(d, &turns[..from + *i]))

@@ -91,9 +91,90 @@ impl Harness {
         let active = p.conversation;
         if matches!(
             line,
+            "clear context summary"
+                | "clear the recap"
+                | "remove context focus"
+                | "stop focusing on that"
+        ) {
+            self.stop_chat()?;
+            self.session.clear();
+            self.data().context_offset = 0;
+            self.store.save()?;
+            return Ok(card(
+                "I cleared the temporary recap and restored the selected window.".into(),
+            ));
+        }
+        let requested_focus = suffix(
+            line,
+            &[
+                "compact context around ",
+                "compress context around ",
+                "compress around ",
+                "compact around ",
+                "focus context on ",
+                "compress context about ",
+            ],
+        );
+        if requested_focus.is_some()
+            || matches!(
+                line,
+                "compress context" | "compress the context" | "compress this conversation"
+            )
+        {
+            if self.providers.chat.is_some() {
+                return Err("Switch to local chat before compacting this window.".into());
+            }
+            let topic = requested_focus.unwrap_or_default().trim();
+            if topic.len() > 100 || sensitive(topic) || self.providers.contains_key(topic) {
+                return Err("Use a short topic without private details.".into());
+            }
+            let keep = p.active_chat().len().saturating_sub(2);
+            if keep == 0 {
+                return Ok(card(
+                    "There are only a couple of turns. I'll keep them whole.".into(),
+                ));
+            }
+            self.stop_chat()?;
+            self.session.compact(topic);
+            self.data().context_offset = keep;
+            self.store.save()?;
+            let focus = if topic.is_empty() {
+                String::new()
+            } else {
+                format!(" I'll prioritize {topic}.")
+            };
+            return Ok(card(format!(
+                "I kept the last two turns together. I can use relevant details from earlier in this chat.{focus}"
+            )));
+        }
+        if matches!(
+            line,
+            "show context summary"
+                | "read context summary"
+                | "read the context summary"
+                | "show conversation summary"
+                | "what did you keep"
+        ) {
+            if self.providers.chat.is_some() {
+                return Err("A local recap isn't active in cloud chat.".into());
+            }
+            let details = self.session.recap(p);
+            if details.is_empty() {
+                return Ok(card("I have no older statements in this recap. Try compress context around a topic.".into()));
+            }
+            return Ok(card(format!(
+                "Earlier in this conversation.\n{}",
+                details.join("\n")
+            )));
+        }
+        if matches!(
+            line,
             "context status"
                 | "show context"
                 | "show my context"
+                | "show context window"
+                | "how full is the context window"
+                | "show token usage"
                 | "show the context window"
                 | "conversation status"
                 | "what conversation is this"
@@ -105,6 +186,35 @@ impl Harness {
                 (_, _, true) => "Mnemosyne for chats and saves",
                 _ => "Mnemosyne for explicit saves",
             };
+            if let Some(usage) = self
+                .session
+                .usage()
+                .filter(|_| self.providers.chat.is_none())
+            {
+                let mut reply = Reply::new(
+                    Card::Conversation,
+                    format!(
+                        "In conversation {active}, the last local prompt used {} of {} tokens. It included {} full turns and {} earlier excerpts. {memory}.",
+                        usage.tokens, usage.capacity, usage.recent, usage.excerpts
+                    ),
+                );
+                reply.text = format!(
+                    "Conversation {active}  ·  last local prompt\n{} of {} tokens, {} reserved for the reply\n{} recent turns · {} excerpts · {} reused tokens\n{memory}",
+                    usage.tokens,
+                    usage.capacity,
+                    usage.reserved,
+                    usage.recent,
+                    usage.excerpts,
+                    usage.reused
+                );
+                reply.view = View::Context {
+                    active,
+                    usage,
+                    memory: memory.into(),
+                    focus: self.session.focus().into(),
+                };
+                return Ok(Some(reply));
+            }
             let count = if n == 1 { "turn" } else { "turns" };
             let mut reply = Reply::new(
                 Card::Conversation,
@@ -121,8 +231,8 @@ impl Harness {
         }
         let length = match line {
             "compact"
-            | "compact context"
             | "compact the context"
+            | "compact context"
             | "short context"
             | "use short context" => Some(3),
             "standard context" | "use standard context" | "reset context length" => {
@@ -402,6 +512,37 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap()
     }
 
+    #[test]
+    fn compress_around_a_topic_retains_the_exchange_and_resets_cleanly() {
+        let dir = crate::store::fixture();
+        let mut h = open(&dir);
+        add(
+            &mut h,
+            "The workshop starts at nine.",
+            "We have time to prepare.",
+        );
+        add(
+            &mut h,
+            "I bought a blue mug yesterday.",
+            "That sounds nice.",
+        );
+        add(&mut h, "The invoice has been paid.", "Thanks.");
+        add(&mut h, "What's a good breakfast?", "Porridge.");
+        add(&mut h, "Which fruit should I add?", "Bananas.");
+        let r = h.hear("Compress context around the workshop.");
+        assert!(r.text.contains("prioritize"), "{}", r.text);
+        assert_eq!(h.profile().recent_chat().len(), 2);
+        assert_eq!(h.profile().active_chat().len(), 5);
+        let r = h.hear("Read context summary.");
+        assert!(r.text.contains("nine"), "{}", r.text);
+        assert!(!r.text.contains("prepare"));
+        h.hear("new conversation");
+        assert!(h.session.focus().is_empty());
+        assert!(h.session.usage().is_none());
+        assert!(!h.hear("Read context summary").text.contains("nine"));
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn adjust_context_keeps_the_transcript_and_prevents_private_query_expansion() {
         let dir = crate::store::fixture();

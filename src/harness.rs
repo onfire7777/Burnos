@@ -601,7 +601,8 @@ impl Harness {
             } else {
                 self.profile().agent_model.clone()
             },
-            session: (job.role == Role::Talk && remote.is_none()).then(|| self.session.lease()),
+            session: (job.role == Role::Talk && remote.is_none())
+                .then(|| self.session.for_chat(self.profile(), &job.goal)),
             recollection: if remote.is_none() {
                 self.lookup(&job, &cancel)
             } else {

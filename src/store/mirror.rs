@@ -96,6 +96,30 @@ fn mirrored(goal: &str, answer: &str) -> bool {
     false
 }
 
+// A recognizer and a decoder may render the same number differently.
+// Compare complete words. Never erase a change to a number, sign or unit.
+fn spoken_numbers(a: &str, b: &str) -> bool {
+    if !a.bytes().chain(b.bytes()).any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    let mut left = a.split_whitespace();
+    let mut right = b.split_whitespace();
+    loop {
+        match (left.next(), right.next()) {
+            (Some(l), Some(r)) if l == r => continue,
+            (Some(l), Some(r))
+                if l.as_bytes()[0].is_ascii_digit() != r.as_bytes()[0].is_ascii_digit()
+                    && crate::tools::number(l)
+                        .is_some_and(|n| Some(n) == crate::tools::number(r)) =>
+            {
+                continue;
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 fn matches_copy(goal: &str, answer: &str, older: bool) -> bool {
     if goal.is_empty() || answer.is_empty() {
         return false;
@@ -124,7 +148,7 @@ fn matches_copy(goal: &str, answer: &str, older: bool) -> bool {
     {
         return false;
     }
-    if a == b || same_answer(a, b) || mirrored(a, b) {
+    if a == b || same_answer(a, b) || mirrored(a, b) || (count >= 3 && spoken_numbers(a, b)) {
         return true;
     }
     // Substrings catch a truncated recollection. Require word boundaries
@@ -188,6 +212,34 @@ fn recall(goal: &str) -> bool {
         .any(|p| key.starts_with(p))
 }
 
+// A direct factual question may require words from a matching statement.
+// Only grant that exception for a topic shared with the specific source.
+// It never changes the independent check against the current utterance.
+pub(crate) fn fact_question(goal: &str, source: &str) -> bool {
+    let question = normal(goal);
+    let plain = question
+        .strip_prefix("can you tell me ")
+        .unwrap_or(&question);
+    (matches!(
+        plain.split_whitespace().next(),
+        Some("what" | "whats" | "which" | "when" | "whens" | "where" | "wheres" | "who" | "whos")
+    ) || plain.starts_with("how many ")
+        || plain.starts_with("how much ")
+        || plain.starts_with("how long "))
+        && crate::memory::pertinent(plain, source)
+}
+fn answers_fact(goal: &str, source: &str, answer: &str) -> bool {
+    let asked = tokens(goal);
+    fact_question(goal, source)
+        && !answer.contains('?')
+        && crate::harness::is_statement(answer)
+        && !copied_request(goal, answer)
+        && answer.len() <= 320
+        && tokens(answer)
+            .split_whitespace()
+            .any(|a| a.len() > 1 && !asked.split_whitespace().any(|b| b == a))
+}
+
 pub(crate) fn prior<'a>(goal: &str, answer: &str, sources: impl Iterator<Item = &'a str>) -> bool {
     if recall(goal) {
         return false;
@@ -198,7 +250,7 @@ pub(crate) fn prior<'a>(goal: &str, answer: &str, sources: impl Iterator<Item = 
     }
     sources
         .take(96)
-        .any(|s| matches_copy(&tokens(s), &key, true))
+        .any(|s| matches_copy(&tokens(s), &key, true) && !answers_fact(goal, s, answer))
 }
 
 // The first complete clause has to satisfy the same checks as a final
@@ -219,7 +271,8 @@ pub(crate) fn opening<'a>(
     }
     !sources.take(96).any(|raw| {
         let s = tokens(raw);
-        (a.contains(' ') && peeled(&s).starts_with(a)) || matches_copy(&s, &answer, true)
+        ((a.contains(' ') && peeled(&s).starts_with(a)) || matches_copy(&s, &answer, true))
+            && !answers_fact(goal, raw, phrase)
     })
 }
 
@@ -259,6 +312,10 @@ mod tests {
     fn distinguish_an_answer_from_an_utterance() {
         for (q, a) in [
             ("Open Discord", "Sure! You said, “Open DISCORD.”"),
+            (
+                "The workshop is called Cedar Circle and starts at nine.",
+                "The workshop is called Cedar Circle and starts at 9.",
+            ),
             ("okay, open discord", "Open Discord."),
             (
                 "I am testing microphone quality.",
@@ -288,6 +345,10 @@ mod tests {
                 "Paris is not in the United States.",
             ),
             ("Which page is next after page 10?", "Page 11."),
+            (
+                "The presentation starts at nine",
+                "The presentation starts at 10.",
+            ),
             ("What is Discord?", "Discord is a chat service."),
             ("Repeat after me: take a break", "take a break"),
         ] {
@@ -297,6 +358,28 @@ mod tests {
             literal("Please say exactly: Red and BLUE."),
             Some("Red and BLUE.")
         );
+    }
+    #[test]
+    fn factual_answers_may_quote_a_specific_relevant_statement() {
+        let text = "The workshop is called Cedar Circle and starts at nine.";
+        let answer = "The workshop is called Cedar Circle.";
+        let question = "What is the name of the workshop?";
+        assert!(!prior(question, answer, [text].into_iter()));
+        assert!(opening(question, answer, [text].into_iter()));
+        for q in [
+            "Cedar.",
+            "What time is the train?",
+            "Tell me about workshops.",
+            "Open Discord",
+        ] {
+            assert!(prior(q, answer, [text].into_iter()), "{q}");
+            assert!(!opening(q, answer, [text].into_iter()), "{q}");
+        }
+        assert!(prior(
+            "What is the next workshop?",
+            "Open the workshop folder.",
+            ["Open the workshop folder."].into_iter()
+        ));
     }
     #[test]
     fn reject_the_first_ten_words_of_an_old_twelve_word_request() {

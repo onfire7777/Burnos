@@ -73,6 +73,9 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
         return Ok(Outcome::Reply(answer));
     }
     let tool = Tool::parse(&answer)?;
+    if matches!(tool, Tool::ReadObservation { .. }) {
+        return Err("Only a local worker can revisit earlier reads in its own task.".into());
+    }
     if tool.read_only() {
         req.step("Reading locally");
         let result = req.in_workspace(|root| tool.run(root, &req.job.cwd, &req.cancel))?;

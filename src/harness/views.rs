@@ -26,6 +26,12 @@ pub enum View {
         choices: Vec<String>,
         hint: &'static str,
     },
+    Context {
+        active: u64,
+        usage: crate::brain::window::Usage,
+        memory: String,
+        focus: String,
+    },
     Folders(FolderPage),
     Apps(FolderPage),
     Website(FolderPage),

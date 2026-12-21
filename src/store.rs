@@ -59,6 +59,11 @@ pub struct Job {
     pub parent: Option<(u64, u64)>,
     pub cwd: PathBuf,
     pub evidence: Vec<String>,
+    /// Reference only. The reviewed skill body stays in the memory service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<crate::memory::skills::Skill>,
+    #[serde(default)]
+    pub skill_rated: bool,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Terminal {

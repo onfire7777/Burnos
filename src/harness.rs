@@ -120,6 +120,7 @@ enum Action {
     ReviseMemory(crate::memory::Revision),
     Clear,
     Skill(String, String, String),
+    SavedSkill(crate::memory::skills::Request),
     Desktop(crate::desktop::Proposal),
 }
 #[derive(Debug)]
@@ -375,6 +376,17 @@ impl Harness {
         program: Option<Program>,
         context: String,
     ) -> Result<Reply> {
+        self.create_job(goal, role, program, context, None)
+    }
+
+    fn create_job(
+        &mut self,
+        goal: &str,
+        role: Role,
+        program: Option<Program>,
+        context: String,
+        skill: Option<crate::memory::skills::Skill>,
+    ) -> Result<Reply> {
         if goal.len() > 4096 || goal.trim().is_empty() {
             return Err("Give me a shorter, nonempty task".into());
         }
@@ -416,6 +428,8 @@ impl Harness {
             parent: None,
             cwd,
             evidence: vec![],
+            skill,
+            skill_rated: false,
         };
         self.start(job, program, context)
     }
@@ -427,6 +441,7 @@ impl Harness {
             return Err("Terminal commands must be reviewed again".into());
         }
         job.run += 1;
+        job.skill_rated = false;
         job.status = Status::Running;
         job.progress = "Queued".into();
         job.result.clear();
@@ -470,6 +485,7 @@ impl Harness {
                 req.finish(res, vec![format!("Program: {}", program.display())])
             });
         } else if job.role == Role::Agent
+            && (job.skill.is_none() || req.context.is_empty())
             && (matches!(task.as_str(), "list files" | "count files")
                 || task.starts_with("find ")
                 || task.starts_with("read file "))
@@ -483,13 +499,14 @@ impl Harness {
                 } else if task == "count files" {
                     std::fs::read_dir(&req.root)
                         .map(|dir| {
-                            format!(
-                                "{} visible files.",
-                                dir.filter_map(|r| r.ok())
-                                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file())
-                                        && !e.file_name().to_string_lossy().starts_with('.'))
-                                    .count()
-                            )
+                            let count = dir
+                                .filter_map(|r| r.ok())
+                                .filter(|e| {
+                                    e.file_type().is_ok_and(|t| t.is_file())
+                                        && !e.file_name().to_string_lossy().starts_with('.')
+                                })
+                                .count();
+                            format!("{count} visible file{}.", if count == 1 { "" } else { "s" })
                         })
                         .map_err(Into::into)
                 } else {
@@ -545,6 +562,9 @@ impl Harness {
                 self.running.remove(&id);
                 job.status = Status::Review;
                 job.evidence = trace;
+                if let Some(skill) = &job.skill {
+                    job.evidence.insert(0, skill.source());
+                }
                 job.progress = "Awaiting review".into();
                 job.result = "Awaiting review. Resume the task if the request expired.".into();
                 let child = job.parent.is_some();
@@ -599,6 +619,9 @@ impl Harness {
                     self.memory.sources = trace.clone();
                 }
                 job.evidence = trace;
+                if let Some(skill) = &job.skill {
+                    job.evidence.insert(0, skill.source());
+                }
                 job.progress.clear();
                 if let Some(t) = job
                     .terminal
@@ -870,6 +893,7 @@ impl Harness {
                     "Local chat and task history cleared. Mnemosyne memories are separate.",
                 ))
             }
+            Action::SavedSkill(call) => self.approved_skill(call),
             Action::Skill(name, digest, goal) => {
                 let b = Bundle::load(&self.store.dir.join("skills"), &name)?;
                 if b.hash != digest {
@@ -1192,6 +1216,9 @@ impl Harness {
                         Status::Unconfirmed=>return Err("The previous outcome is uncertain. Check it before starting a new task.".into()),
                         _=>{}
                     }
+                    if let Some(skill) = job.skill.clone() {
+                        return self.review_saved_skill(skill, &job.goal.clone()).map(Some);
+                    }
                     let mut job = job.clone();
                     // A fresh attempt cannot settle a prior parent.
                     job.parent = None;
@@ -1205,6 +1232,9 @@ impl Harness {
         let mut job = self.select(id, true)?.clone();
         if job.role == Role::Terminal {
             return Err("Stop this process before asking for a different command".into());
+        }
+        if job.skill.is_some() {
+            return Err("Stop this task, then say use saved skill and give the new goal.".into());
         }
         self.halt(job.id, true, true)?;
         job.goal = goal.into();
@@ -1969,6 +1999,9 @@ impl Harness {
         }
         if self.memory.changing() {
             return Ok(Reply::silent(Card::Memory, "Finishing the memory update…"));
+        }
+        if let Some(r) = self.saved_skill_command(line, raw)? {
+            return Ok(r);
         }
         if let Some(q) = personal::Question::parse(line) {
             return self.ask_personal(q);

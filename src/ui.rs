@@ -570,6 +570,7 @@ pub fn preview(dir: &Path) -> Result<()> {
         ),
         ("volume", Card::Volume, "Volume 72 percent."),
         ("settings", Card::Settings, "Voice settings"),
+        ("skills", Card::Skill, "Saved skills"),
         ("voices", Card::Voice, "Voices"),
         (
             "models",
@@ -619,6 +620,14 @@ pub fn preview(dir: &Path) -> Result<()> {
                     total: 3,
                 }
             }
+            Card::Skill => View::Facts {
+                rows: vec![
+                    ("One", "inventory · v2".into()),
+                    ("Two", "reading list · v1".into()),
+                    ("Three", "project summary · v3".into()),
+                ],
+                hint: "Say “Read saved skill” or “Use saved skill” with a number.",
+            },
             Card::Voice => View::voices(&p, Some(1)),
             Card::Settings => View::settings(&p),
             Card::Conversation => View::context(1, 4, 16, "Mnemosyne for chats and saves"),

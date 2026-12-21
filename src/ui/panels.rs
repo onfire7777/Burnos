@@ -74,15 +74,16 @@ impl Painter {
     pub(super) fn panel(&self, reply: &Reply, scale: f32) -> Option<Surface> {
         match &reply.view {
             View::Facts { rows, hint } => {
-                let accent = if matches!(reply.card, Card::Memory | Card::Conversation) {
-                    MINT
-                } else {
-                    ICE
-                };
-                let aside = if reply.card == Card::Memory {
-                    "On device"
-                } else {
-                    ""
+                let accent =
+                    if matches!(reply.card, Card::Memory | Card::Conversation | Card::Skill) {
+                        MINT
+                    } else {
+                        ICE
+                    };
+                let aside = match reply.card {
+                    Card::Memory => "On device",
+                    Card::Skill => "Mnemosyne",
+                    _ => "",
                 };
                 let mut s = self.sheet(
                     scale,

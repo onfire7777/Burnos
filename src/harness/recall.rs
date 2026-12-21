@@ -6,6 +6,7 @@ use crate::memory::{self, Operation as Op, Reply as Answer};
 use crate::store::Observation;
 use std::collections::VecDeque;
 mod delivery;
+mod skills;
 
 pub(super) struct PendingRead {
     result: memory::Ticket,
@@ -26,6 +27,7 @@ pub(super) struct Recall {
     selected: Option<(Instant, Vec<memory::Hit>)>,
     pub turn: u64,
     delivery: delivery::Delivery,
+    skills: skills::Selection,
 }
 impl Recall {
     pub fn busy(&self) -> bool {
@@ -51,6 +53,7 @@ impl Recall {
             }
         }
         self.sources.clear();
+        self.skills = Default::default();
         self.clear_selection();
     }
 }
@@ -79,7 +82,14 @@ impl Harness {
         } else {
             None
         };
-        let changing = matches!(action, Op::Erase(_) | Op::Revise(_));
+        let changing = matches!(
+            action,
+            Op::Erase(_)
+                | Op::Revise(_)
+                | Op::Skills(
+                    memory::skills::Request::Remove(_) | memory::skills::Request::Teach(_)
+                )
+        );
         let saved_words = match &action {
             Op::Remember(words) => Some(words.clone()),
             _ => None,
@@ -379,6 +389,7 @@ impl Harness {
                     };
                     Reply::new(Card::Memory, body)
                 }
+                Answer::Skills(answer) => self.skill_reply(answer)?,
                 Answer::Observed { .. } => continue,
             };
             if reply.card != Card::Approval && reply.spoken.len() > 300 {

@@ -184,18 +184,13 @@ fn memory_permissions_sources_approval_and_restart() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires BURNOS_MODELS, BURNOS_QWEN and BURNOS_TEST_MEMORY"]
-fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
+fn voice_loop() -> Result<impl FnMut(&mut Harness, &str) -> Result<Reply>> {
     let root = PathBuf::from(std::env::var("BURNOS_MODELS")?);
-    let model = PathBuf::from(std::env::var("BURNOS_QWEN")?);
-    let dir = ProfileDir::fresh("voice-memory")?;
-    let mut h = dir.open(model.clone())?;
     let mut synth = Synth::new(&root.join("kokoro"), 0)?;
     let mut vad = VoiceDetector::load(&root.join(vad::MODEL_FILE))?;
     let recognizer = speech::load(&root.join("parakeet.pack"))?;
     let p = Profile::default();
-    let mut round = |h: &mut Harness, phrase: &str| -> Result<Reply> {
+    Ok(move |h: &mut Harness, phrase: &str| -> Result<Reply> {
         let audio = synth.render(phrase, 0, 100)?;
         let pcm: Vec<_> = audio
             .samples
@@ -223,7 +218,16 @@ fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
             );
         }
         Ok(result)
-    };
+    })
+}
+
+#[test]
+#[ignore = "requires BURNOS_MODELS, BURNOS_QWEN and BURNOS_TEST_MEMORY"]
+fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
+    let model = PathBuf::from(std::env::var("BURNOS_QWEN")?);
+    let dir = ProfileDir::fresh("voice-memory")?;
+    let mut h = dir.open(model.clone())?;
+    let mut round = voice_loop()?;
     assert!(round(&mut h, "Memory status.")?.text.contains("Mnemosyne"));
     assert!(
         round(&mut h, "Remember that my notebook is blue.")?
@@ -496,5 +500,66 @@ fn unavailable_service_recovers_once_without_reviving_erased_evidence() -> Resul
             .text
             .contains("Comet")
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_MODELS and BURNOS_TEST_MEMORY"]
+fn teach_and_apply_a_saved_skill_by_voice() -> Result<()> {
+    let dir = ProfileDir::fresh("voice-skills")?;
+    let open = || dir.open(dir.0.join("no-model"));
+    let mut h = open()?;
+    let mut say = voice_loop()?;
+    std::fs::write(h.workspace.join("inventory.txt"), b"sample")?;
+    let teach = say(&mut h, "Teach a skill called inventory to count files.")?;
+    let confirm = |r: &Reply| format!("Confirm {}.", approval(r).strip_prefix("confirm ").unwrap());
+    assert!(
+        teach.text.to_lowercase().contains("count files"),
+        "{teach:?}"
+    );
+    assert!(
+        say(&mut h, &confirm(&teach))?
+            .text
+            .contains("Saved Mnemosyne skill")
+    );
+    assert!(h.profile().history.is_empty());
+    assert!(h.profile().jobs.is_empty());
+    drop(h);
+    let mut h = open()?;
+    assert!(
+        say(&mut h, "Show saved skills.")?
+            .text
+            .contains("inventory")
+    );
+    let read = say(&mut h, "Read saved skill one.")?;
+    assert_eq!(read.card, Card::Skill);
+    assert!(read.text.contains("count files"), "{read:?}");
+    let op = say(&mut h, "Use saved skill one.")?;
+    assert!(h.profile().jobs.is_empty());
+    assert!(op.text.to_lowercase().contains("count files"));
+    let result = say(&mut h, &confirm(&op))?;
+    assert!(result.text.contains("1 visible file"), "{result:?}");
+    assert!(hear(&mut h, "Review task one").text.contains("revision 1"));
+    let rate = say(&mut h, "That skill worked.")?;
+    let rated = say(&mut h, &confirm(&rate))?;
+    assert!(rated.text.contains("Recorded your feedback"), "{rated:?}");
+    assert_eq!(hear(&mut h, "That skill worked").card, Card::Error);
+    let change = say(&mut h, "Update saved skill one to list files.")?;
+    assert!(say(&mut h, &confirm(&change))?.text.contains("revision 2"));
+    let op = say(&mut h, "Use saved skill inventory.")?;
+    assert!(say(&mut h, &confirm(&op))?.text.contains("inventory.txt"));
+    let remove = say(&mut h, "Forget saved skill one.")?;
+    assert!(
+        say(&mut h, &confirm(&remove))?
+            .text
+            .contains("Removed all revisions")
+    );
+    assert!(
+        hear(&mut h, "Find skills for inventory")
+            .text
+            .contains("No matching")
+    );
+    assert!(h.profile().history.is_empty());
+    assert_eq!(h.profile().jobs.len(), 2);
     Ok(())
 }

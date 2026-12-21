@@ -361,6 +361,18 @@ impl Harness {
         let req = Request {
             job: job.clone(),
             context,
+            history: if job.role == Role::Talk {
+                let h = &self.profile().history;
+                h[h.len().saturating_sub(3)..]
+                    .iter()
+                    .map(|d| Dialogue {
+                        request: clip(&d.request, 180),
+                        answer: clip(&d.answer, 320),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             root: self.workspace.clone(),
             events: self.tx.clone(),
             cancel,
@@ -1086,22 +1098,14 @@ impl Harness {
         self.start(job, None, self.context())
     }
     fn context(&self) -> String {
-        let mut lines = self
-            .profile()
+        self.profile()
             .facts
             .iter()
             .rev()
             .take(8)
             .map(|f| clip(&f.text, 150))
-            .collect::<Vec<_>>();
-        for h in self.profile().history.iter().rev().take(3).rev() {
-            lines.push(format!(
-                "Prior request: {}\nPrior reply: {}",
-                clip(&h.request, 120),
-                clip(&h.answer, 250)
-            ))
-        }
-        lines.join("\n")
+            .collect::<Vec<_>>()
+            .join("\n")
     }
     fn save_voice(&mut self, index: usize) -> Result<Option<Reply>> {
         self.preview_voice = None;
@@ -1693,6 +1697,33 @@ impl Harness {
         ) {
             return Ok(Reply::new(Card::Voice, "I hear you."));
         }
+        if matches!(
+            line,
+            "which operating system am i using"
+                | "what operating system am i using"
+                | "what operating system is this"
+                | "what os am i using"
+                | "what platform am i on"
+                | "what os is this"
+                | "what platform is this"
+        ) {
+            let os = match std::env::consts::OS {
+                "macos" => "macOS",
+                "windows" => "Windows",
+                other => other,
+            };
+            return Ok(Reply::new(Card::Caption, format!("You're using {os}.")));
+        }
+        if matches!(
+            line,
+            "what are you written in"
+                | "what is burnos written in"
+                | "what is burn os written in"
+                | "what language is burnos written in"
+                | "what language are you written in"
+        ) {
+            return Ok(Reply::new(Card::Caption, "BurnOS 2 is written in Rust."));
+        }
         if sensitive(line) {
             return Ok(Reply::new(
                 Card::Credential,
@@ -1832,7 +1863,8 @@ impl Harness {
             }
             return Ok(Reply::new(Card::Desktop, self.desktop.perform(&proposal)?));
         }
-        self.new_job(line, Role::Talk, None, self.context())
+        let question = if prefix.is_none() { raw.trim() } else { line };
+        self.new_job(question, Role::Talk, None, self.context())
     }
 }
 fn sensitive(line: &str) -> bool {
@@ -1947,6 +1979,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2))
         }
     }
+    #[test]
+    fn app_and_platform_facts_do_not_depend_on_a_model() {
+        run(|h, _| {
+            let answer = h.hear("Which operating system am I using?");
+            assert!(answer.text.to_lowercase().contains(std::env::consts::OS));
+            assert!(h.hear("What are you written in?").text.contains("Rust"));
+            assert!(!h.busy() && h.profile().jobs.is_empty());
+        });
+    }
+
     #[test]
     fn dictation_is_literal_and_muted_input_is_discarded() {
         run(|h, f| {

@@ -31,6 +31,7 @@ Run these in the repository root with the pinned models and the two original [fi
 ```sh
 export BURNOS_MODELS="$PWD/models"
 export BURNOS_TEST_PACK="$BURNOS_MODELS/parakeet.pack"
+export BURNOS_QWEN="$BURNOS_MODELS/qwen3.gguf"
 export BURNOS_PARAKEET="$BURNOS_TEST_PACK"
 export BURNOS_KOKORO="$BURNOS_MODELS/kokoro"
 export BURNOS_SILERO="$BURNOS_MODELS/silero.bin"
@@ -39,10 +40,14 @@ cargo test --locked --release --lib --test legacy --test vad -- --include-ignore
 cargo run --release --locked --bin burnos -- voice af sample.wav "I hear you. You’re ready to go."
 cargo run --release --locked --bin burnos -- transcribe "$BURNOS_TEST_PACK" sample.wav
 cargo run --release --locked --bin burnos -- rehearse 6 sample.wav
+cargo run --release --locked --bin voice_check -- "$BURNOS_MODELS" > voice-results.tsv
+cargo run --release --locked --bin voice_check -- "$BURNOS_MODELS" --replay sample.wav
 ```
 
 The decoder tests use fixed IDs. The [full-text test](../../src/speaker.rs) goes through the dictionary and neural front end, waveform generation and Parakeet. This distinction caught “Open sangs” in Michael’s voice. The newer [pronunciation library](https://github.com/Awakened-Labs/loqui/blob/717691aadf67408c85d87dc33e5d1d77b2ea4b4d/crates/loqui-g2p/src/en.rs#L1190-L1191) used an uppercase T for the flap. Restoring the IPA tap recovered the words with and without punctuation. Expanding the two affricates fixed “Check the battery” across all voices.
 
 On the M1 Pro, a development comparison of 12 phrases across 11 speakers moved from 102 to 111 exact normalized matches out of 132, with no loss on previously matched cases. An expanded sample of 19 phrases across the same voices reached 182 of 209. Most errors were extra words at the end. The British voices were more affected. Appending half a second of digital silence before recognition raised the result to 203 but also introduced two new errors. That padding was diagnostic only. A transcript cannot establish perceived naturalness or speaker identity.
+
+The shared [voice check](../../src/bin/voice_check.rs) reproduced both totals, then replayed every clip through Silero at the default 700 ms pause. It rendered signed 16-bit PCM at 24 kHz, resampled to 16 kHz and fed 20 ms frames with room for the detector to open and release. All 209 clips produced one segment each. Of these, 206 matched after ignoring punctuation, case and the distinction between fifty and 50. Emma's “Start a task” was heard as “Started asking”. Isabella's “Open settings.” gave an empty transcript and George's “Join the call” became “Join the coal”. The seven American voices and Lewis matched all 19 prompts each. Median recognition was 111 ms, p95 was 142 ms and the slowest was 173 ms on this run. Recognition excludes voice synthesis and the time to capture each phrase. This is a fixed synthetic corpus. It does not test physical microphones, accents, room noise, or user preference.
 
 The first-run greeting, preview and selected-voice confirmation each recovered the intended words across the eleven voices in separate development replays. Timing measurements in [the speech notes](../../rust/research/voice.md) exclude real speaker buffering. A physical Windows run and a blinded listening comparison remain open.

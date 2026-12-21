@@ -5,6 +5,15 @@ use std::{
     process::{Child, Command, ExitStatus},
 };
 
+#[cfg(unix)]
+#[path = "process/unix.rs"]
+pub(crate) mod console;
+#[cfg(windows)]
+#[path = "process/win_console.rs"]
+pub(crate) mod console;
+#[cfg(any(windows, test))]
+mod quote;
+
 pub(crate) struct Process {
     pub(crate) child: Child,
     reaped: bool,
@@ -63,23 +72,16 @@ impl Process {
     }
 
     #[cfg(windows)]
-    pub(crate) fn launch(command: &mut Command) -> io::Result<Self> {
+    fn job() -> io::Result<std::os::windows::io::OwnedHandle> {
         use std::{
-            os::windows::{
-                io::{AsRawHandle, FromRawHandle, OwnedHandle},
-                process::{ChildExt, CommandExt},
-            },
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
             ptr,
         };
-        use windows_sys::Win32::System::{
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
-            },
-            Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread},
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
         };
-
         // SAFETY: null attributes produce a non-inheritable handle. No name
         // means the job is private. Transfer a successful return exactly once.
         let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
@@ -101,23 +103,39 @@ impl Process {
         {
             return Err(io::Error::last_os_error());
         }
+        Ok(job)
+    }
+
+    #[cfg(windows)]
+    fn resume(
+        job: &impl std::os::windows::io::AsRawHandle,
+        process: &impl std::os::windows::io::AsRawHandle,
+        thread: &impl std::os::windows::io::AsRawHandle,
+    ) -> io::Result<()> {
+        use windows_sys::Win32::System::{
+            JobObjects::AssignProcessToJobObject, Threading::ResumeThread,
+        };
+        // SAFETY: the caller owns all three handles. Do not run any
+        // project code until the private job can kill all descendants.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        match unsafe { ResumeThread(thread.as_raw_handle()) } {
+            1 => Ok(()),
+            u32::MAX => Err(io::Error::last_os_error()),
+            _ => Err(io::Error::other("Unexpected child suspension count")),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn launch(command: &mut Command) -> io::Result<Self> {
+        use std::os::windows::process::{ChildExt, CommandExt};
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        let job = Self::job()?;
         let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .spawn()?;
-        // SAFETY: all handles remain owned by job and child. No project
-        // code may run before assignment succeeds. Resume only our child.
-        let failure =
-            if unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } == 0
-            {
-                Some(io::Error::last_os_error())
-            } else {
-                match unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } {
-                    1 => None,
-                    u32::MAX => Some(io::Error::last_os_error()),
-                    _ => Some(io::Error::other("Unexpected child suspension count")),
-                }
-            };
-        if let Some(err) = failure {
+        if let Err(err) = Self::resume(&job, &child, &child.main_thread_handle()) {
             if child.kill().is_ok() {
                 let _ = child.wait();
             }

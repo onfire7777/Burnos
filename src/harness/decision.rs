@@ -14,6 +14,11 @@ pub(super) enum Missing {
         cwd: PathBuf,
         terminal: Option<u64>,
     },
+    Executable {
+        mode: tools::TerminalMode,
+        cwd: PathBuf,
+        terminal: Option<u64>,
+    },
     Application,
 }
 impl Missing {
@@ -21,6 +26,7 @@ impl Missing {
         match self {
             Self::Program { .. } => "Project tools",
             Self::Application => "Application",
+            Self::Executable { .. } => "Terminal program",
         }
     }
 }
@@ -41,6 +47,10 @@ fn discussion(line: &str) -> bool {
             "how can i ",
             "how would i ",
             "what if ",
+            "when i told you ",
+            "what would you do if ",
+            "what do i do ",
+            "why would ",
             "if i ",
             "if you ",
             "should i ",
@@ -54,7 +64,7 @@ fn discussion(line: &str) -> bool {
 }
 
 impl Harness {
-    fn ask_tool(&mut self, text: &str, choices: Vec<String>, action: Missing) -> Reply {
+    pub(super) fn ask_tool(&mut self, text: &str, choices: Vec<String>, action: Missing) -> Reply {
         self.review(
             Action::Clarify(clarify::Question::tool(text, choices, action)),
             String::new(),
@@ -62,6 +72,16 @@ impl Harness {
     }
     pub(super) fn complete_tool(&mut self, action: Missing, value: &str) -> Result<Reply> {
         match action {
+            Missing::Executable {
+                mode,
+                cwd,
+                terminal,
+            } => {
+                if cwd != self.cwd() || terminal != self.profile().current {
+                    return Err("The active terminal changed. Please ask again.".into());
+                }
+                self.review_installed_program(value, mode)
+            }
             Missing::Application => {
                 let name = normal(value);
                 applications::valid_name(&name)?;
@@ -99,12 +119,21 @@ impl Harness {
             }
             return Ok(None);
         }
+        // Preserve the ordinary model's decision unless the interactive
+        // expert has grounded evidence in this request or an open prompt.
+        let plain = commands::polite(line);
+        if let Some(terminal) = p.console.as_deref()
+            && terminal.score >= 0.32
+            && terminal.margin >= 0.075
+            && let Some(result) = self.console_goal(terminal, plain, raw)?
+        {
+            return Ok(Some(result));
+        }
         // Raw model scores and top-two separation, not probabilities.
         if p.score < 0.32 || p.margin < 0.075 {
             return Ok(None);
         }
         let target = p.target.as_deref();
-        let plain = commands::polite(line);
         // Explicit addresses must resolve in the named UI, even when a
         // word (like “Find”) resembles a file-search request.
         let command = crate::desktop::Command::parse(plain, raw);
@@ -133,6 +162,13 @@ impl Harness {
             | I::SearchWeb
             | I::Page
             | I::PageControls => return self.computer_goal(p, plain, raw),
+            I::RunConsole
+            | I::RunProgram
+            | I::ConsoleKey
+            | I::ConsoleType
+            | I::ConsoleSend
+            | I::ConsoleAsk
+            | I::ConsoleClose => return Ok(None),
             I::Version
             | I::Test
             | I::Build

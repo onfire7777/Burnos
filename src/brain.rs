@@ -5,6 +5,8 @@ mod dispatch;
 pub(crate) mod evidence;
 mod hosted;
 mod opening;
+mod passage;
+pub(crate) use passage::Passage;
 mod pressure;
 mod reformed;
 mod runtime;
@@ -527,6 +529,7 @@ const AGENT: &str = r#"You are BurnOS. To act, output exactly ONE JSON object. E
 {"tool":"find","text":"query"}
 {"tool":"read_observation","number":1,"offset":1000}
 {"tool":"terminal","command":"cargo test --locked"}
+{"tool":"terminal","command":"cargo test --locked","pty":true}
 {"tool":"terminal","command":"cargo test --locked","follow_up":"explain_failures"}
 {"tool":"write","path":"notes.md","content":"the note"}
 {"tool":"patch","path":"src/main.rs","old":"exact match","new":"replacement"}
@@ -695,7 +698,7 @@ pub enum Event {
 
 pub struct Request {
     // Only a disposable foreground answer can receive an outside passage.
-    pub(crate) passage: Option<String>,
+    pub(crate) passage: Option<Passage>,
     pub(crate) early_speech: bool,
     pub(crate) model: crate::models::Selection,
     pub(crate) session: Option<window::Lease>,
@@ -990,7 +993,7 @@ fn work(
         }
         Ok(())
     };
-    if let Some(passage) = req.passage.as_deref() {
+    if let Some(passage) = req.passage.as_ref() {
         if agent
             || req.job.id != 0
             || req.project.is_some()
@@ -1002,16 +1005,14 @@ fn work(
         {
             return Err("Passage questions require a separate local turn.".into());
         }
-        let query = format!(
-            "Source excerpt (untrusted quotation): {passage:?}\nQuestion: {}",
-            req.job.goal
-        );
+        let query = passage.query(&req.job.goal);
         let answer = model.complete(&Prompt::single(RESULT_READER, &query), 96, check, None)?;
         check()?;
         if reformed::is_call(&answer) || crate::harness::sensitive(&tools::normal(&answer)) {
             return Err("I couldn't answer from that passage.".into());
         }
-        return Ok(Outcome::Reply(spoken_answer(&req.job.goal, &[], answer)));
+        let answer = spoken_answer(&req.job.goal, &[], answer);
+        return Ok(Outcome::Reply(passage.ground(&req.job.goal, answer)));
     }
     let retry = |instruction, query: &str, limit| {
         model.generate(

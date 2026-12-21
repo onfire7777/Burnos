@@ -24,10 +24,28 @@ fn main() -> Result<()> {
         start.elapsed(),
         burnos::hash_file(path)?
     );
+    let mut console = std::env::var_os("BURNOS_CONSOLE_PROBES")
+        .map(std::fs::File::create_new)
+        .transpose()?;
     for line in io::stdin().lines() {
         let line = line?;
         let start = Instant::now();
         if let Some(p) = model.predict(&line) {
+            if let (Some(out), Some(t)) = (&mut console, &p.console) {
+                use std::io::Write;
+                writeln!(
+                    out,
+                    "{:?}\t{:.3}\t{:.3}\t{:?}\t{}\t{}\t{}\t{}",
+                    t.intent,
+                    t.score,
+                    t.margin,
+                    t.runner_up,
+                    t.target.as_deref().unwrap_or_default(),
+                    t.value.as_deref().unwrap_or_default(),
+                    start.elapsed().as_micros(),
+                    line
+                )?;
+            }
             println!(
                 "{:?}\t{:.3}\t{:.3}\t{:?}\t{}\t{}\t{}\t{}",
                 p.intent,

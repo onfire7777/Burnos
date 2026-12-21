@@ -844,10 +844,17 @@ impl Harness {
                 if self.muted || !self.awake || self.dictating || self.pending.is_some() {
                     return Ok(None);
                 }
-                Ok(Some(Reply::new(
-                    Card::Terminal,
-                    format!("Task {id}. {message}"),
-                )))
+                let mut response = Reply::new(Card::Terminal, format!("Task {id}. {message}"));
+                if let Some(j) = self
+                    .profile()
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id && j.run == run)
+                    && let Ok(watch) = self.watched(j)
+                {
+                    response.view = watch.view;
+                }
+                Ok(Some(response))
             }
             Event::Usage(_, _, sample) => {
                 if !job.direct
@@ -1131,15 +1138,13 @@ impl Harness {
                 pty,
                 background: _,
             } => {
-                if pty {
-                    return Err(
-                        "This program needs a console. Use a non-interactive command.".into(),
-                    );
-                }
                 if self.providers.contains_key(&command) {
                     return Err("Keep credentials out of terminal commands.".into());
                 }
                 let mut program = Program::parse(command.trim())?;
+                if pty {
+                    program.mode = tools::TerminalMode::Console;
+                }
                 program.settings(&self.workspace, workdir, timeout)?;
                 let id = if let Some(id) = self.profile().current {
                     id
@@ -1147,7 +1152,7 @@ impl Harness {
                     self.open_terminal()?
                 };
                 let cwd = self.cwd();
-                Ok(self.terminal_action(program, id, cwd, follow_up))
+                self.terminal_action(program, id, cwd, follow_up)
             }
             Tool::Mkdir { name } if name.trim().is_empty() => Ok((
                 Action::Clarify(clarify::Question::directory()),
@@ -1322,6 +1327,11 @@ impl Harness {
                 if self.profile().current != Some(id) || self.cwd() != cwd {
                     return Err("Terminal changed. Please ask again.".into());
                 }
+                self.projects.check()?;
+                program.reviewed_directory(
+                    &self.workspace,
+                    program.directory.as_deref().unwrap_or(&cwd),
+                )?;
                 self.create_job(
                     &program.display(),
                     Role::Terminal,
@@ -1523,7 +1533,7 @@ impl Harness {
             return self.new_job(&format!("find {q}"), Role::Agent, None, String::new());
         } else {
             let program = Program::parse(line.strip_prefix("run program ").unwrap_or(line))?;
-            let (action, summary) = self.terminal_action(program, id, cwd, None);
+            let (action, summary) = self.terminal_action(program, id, cwd, None)?;
             return Ok(self.review(action, summary));
         };
         self.data().terminals.get_mut(&id).unwrap().last = text.clone();

@@ -15,7 +15,7 @@ use std::{
 };
 mod output;
 mod program;
-pub(crate) use output::Monitor;
+pub(crate) use output::{ConsoleFrame, Monitor};
 pub(crate) use program::ordinary as ordinary_terminal_text;
 pub const OUTPUT: usize = 12 * 1024;
 pub fn clip(text: &str, max: usize) -> String {
@@ -480,13 +480,20 @@ impl Bundle {
 }
 
 pub type Cancel = Arc<AtomicBool>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TerminalMode {
+    Closed,
+    Pipe,
+    Console,
+}
 #[derive(Clone, Debug)]
 pub struct Program {
     name: String,
     args: Vec<String>,
     pinned: Option<program::Location>,
+    folder: Option<Arc<crate::platform::folders::OpenFolder>>,
     pub(crate) directory: Option<PathBuf>,
-    pub(crate) interactive: bool,
+    pub(crate) mode: TerminalMode,
     timeout: Duration,
 }
 impl Program {
@@ -497,14 +504,18 @@ impl Program {
             format!("workspace/{}", cwd.display())
         };
         let mut message = format!(
-            "Run {} in terminal {terminal} at {folder}? Project code will have your account's access.",
+            "Run {} in terminal {terminal} at {folder}? Code runs with your access.",
             self.display()
         );
         if let Some(target) = &self.pinned {
-            message.push_str(&format!("\nProgram file {}.", target.path.display()));
+            message.push_str(&format!("\nFile {}.", target.path.display()));
         }
-        if self.interactive {
-            message.push_str(" Keep input open for reviewed text.");
+        match self.mode {
+            TerminalMode::Closed => {}
+            TerminalMode::Pipe => message.push_str(" Keep piped input open for reviewed text."),
+            TerminalMode::Console => {
+                message.push_str(" Keep console input open? Replies may appear on screen.")
+            }
         }
         if self.timeout != Duration::from_secs(180) {
             message.push_str(&format!(" Time limit {} seconds.", self.timeout.as_secs()));
@@ -634,9 +645,14 @@ pub(crate) fn execute_with_output(
         return Err("Stopped before launch".into());
     }
     let mut cmd = p.command(root)?;
+    let dir = p.reviewed_directory(root, cwd)?;
+    #[cfg(unix)]
+    if let Some(folder) = &p.folder {
+        folder.anchor(&mut cmd)
+    }
     cmd.args(&p.args)
-        .current_dir(resolve(root, cwd)?)
-        .stdin(if p.interactive {
+        .current_dir(dir)
+        .stdin(if p.mode == TerminalMode::Pipe {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -646,6 +662,9 @@ pub(crate) fn execute_with_output(
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("CARGO_TERM_COLOR", "never");
+    if p.mode == TerminalMode::Console {
+        return output::console::run(cmd, cancel, monitor, p.timeout);
+    }
     output::run(&mut cmd, cancel, monitor, p.timeout)
 }
 #[cfg(test)]

@@ -105,14 +105,15 @@ impl Program {
             name: name.to_owned(),
             args,
             pinned: None,
+            folder: None,
             directory: None,
-            interactive: false,
+            mode: TerminalMode::Closed,
             timeout: Duration::from_secs(180),
         })
     }
     // Deliberate user entry only. Agent and skill proposals always go
     // through parse() and cannot opt themselves into this route.
-    pub(crate) fn explicit(root: &Path, text: &str, interactive: bool) -> Result<Self> {
+    pub(crate) fn explicit(root: &Path, text: &str, mode: TerminalMode) -> Result<Self> {
         let mut program = Self::words(text)?;
         let cmd = program.command(root)?;
         let file = Location::at(Path::new(cmd.get_program()))?;
@@ -120,8 +121,8 @@ impl Program {
             return Err(INVALID.into());
         }
         program.pinned = Some(file);
-        program.interactive = interactive;
-        if interactive {
+        program.mode = mode;
+        if mode != TerminalMode::Closed {
             program.timeout = Duration::from_secs(900);
         }
         Ok(program)
@@ -232,6 +233,23 @@ impl Program {
             ("dotnet", "test" | "build") => rest.is_empty(),
             _ => false,
         }
+    }
+    // A project can stay unchanged while a nested checkout or build
+    // folder is replaced. Remember the actual chosen subdirectory too.
+    pub(crate) fn bind_directory(&mut self, root: &Path, cwd: &Path) -> Result<()> {
+        let path = resolve(root, self.directory.as_deref().unwrap_or(cwd))?;
+        self.folder = Some(Arc::new(crate::platform::folders::OpenFolder::open(&path)?));
+        Ok(())
+    }
+    pub(crate) fn reviewed_directory(&self, root: &Path, cwd: &Path) -> Result<PathBuf> {
+        let path = resolve(root, cwd)?;
+        if let Some(pinned) = &self.folder {
+            if pinned.folder.path != path {
+                return Err("The terminal folder changed. Please review it again.".into());
+            }
+            pinned.verify()?;
+        }
+        Ok(path)
     }
     pub(crate) fn settings(
         &mut self,

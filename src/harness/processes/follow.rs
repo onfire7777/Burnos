@@ -61,17 +61,19 @@ impl FollowUp {
 impl Harness {
     pub(in crate::harness) fn terminal_action(
         &self,
-        program: Program,
+        mut program: Program,
         id: u64,
         cwd: PathBuf,
         follow: Option<FollowUp>,
-    ) -> (Action, String) {
+    ) -> Result<(Action, String)> {
+        self.projects.check()?;
+        program.bind_directory(&self.workspace, &cwd)?;
         let mut summary = program.review(id, program.directory.as_deref().unwrap_or(&cwd));
         if let Some(intent) = follow {
             summary.push(' ');
             summary.push_str(intent.review());
         }
-        (Action::Execute(program, id, cwd, follow), summary)
+        Ok((Action::Execute(program, id, cwd, follow), summary))
     }
 
     pub(in crate::harness) fn terminal_follow_up(&mut self, line: &str) -> Result<Option<Reply>> {
@@ -138,7 +140,7 @@ impl Harness {
         } else {
             self.open_terminal()?
         };
-        let (action, summary) = self.terminal_action(program, id, self.cwd(), Some(intent));
+        let (action, summary) = self.terminal_action(program, id, self.cwd(), Some(intent))?;
         Ok(Some(self.review(action, summary)))
     }
 

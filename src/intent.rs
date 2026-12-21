@@ -8,14 +8,14 @@ use std::{ops::Range, path::Path};
 pub const MODEL: &str = "intent.gguf";
 pub const MODEL_SHA256: &str = "263215c3cadd6e16740741a7624ab4cbb6c8e777688bd5331ecfbf5681c2f8ed";
 pub const HEAD: &str = "intent.pack";
-pub const HEAD_SHA256: &str = "583dc2e1ddcfd5261fdb5dfffc46890a2e3bd1d932d9478f811796e6b790365b";
+pub const HEAD_SHA256: &str = "d79eacf499fd59cfd265ebb9f9a8076d79494a76b495763aca36584466b3bd49";
 const D: usize = 384;
 const WIDTH: usize = D + 1;
 const MAX_PIECES: usize = 96;
 const MAGIC: &[u8] = b"BurnOS spoken intent\x01";
 const BIAS: f32 = 0.15;
 const TAGS: usize = 3;
-const BANKS: usize = 5;
+const BANKS: usize = 7;
 
 // A program name, a multi-word goal, a form value and a task number
 // have very different boundaries in speech. Train them separately.
@@ -25,6 +25,9 @@ fn bank(intent: Intent) -> Option<usize> {
         Launch | Click | Read | Version | Visit => 0,
         Find | SearchWeb | Recall | Save | Todo => 1,
         Delegate | Pair => 4,
+        RunConsole | RunProgram => 5,
+        ConsoleKey | ConsoleType | ConsoleSend => 6,
+        ConsoleAsk | ConsoleClose => 6,
         Fill => 2,
         Tasks | Result | Commits | Watch | Output | Explain | Usage => 3,
         _ => return None,
@@ -49,7 +52,12 @@ intents! {
     Version, Test, Build, Check, Changes, Branch, Commits, GitStatus,
     Tasks, Result, Explain, Usage, Plan, Todo, Save, Recall, Notes,
     Settings, Voice, Models, Skills, Help, Faster, Slower, Louder, Quieter,
+    RunConsole, RunProgram, ConsoleKey, ConsoleType, ConsoleSend, ConsoleAsk, ConsoleClose,
 }
+// The original classifier and interactive terminal classifier share one
+// encoder pass, but train and rank independently. Terminal vocabulary
+// must not change the general agent's scores, margins or named slots.
+const GENERAL: usize = Intent::RunConsole as usize;
 
 #[derive(Clone, Debug)]
 pub struct Prediction {
@@ -59,6 +67,7 @@ pub struct Prediction {
     pub margin: f32,
     pub target: Option<String>,
     pub value: Option<String>,
+    pub console: Option<Box<Prediction>>,
     // A second pass over each original span runs on the speech worker.
     // Subgoals are never recursively expanded.
     pub(crate) workers: Vec<Prediction>,
@@ -258,39 +267,47 @@ impl Router {
             .zip(heads.as_chunks::<WIDTH>().0)
             .map(|(kind, w)| (kind, dot(&sentence, w)))
             .collect::<Vec<_>>();
-        scores.sort_unstable_by(|(_, a), (_, b)| b.total_cmp(a));
-        let (intent, score) = scores[0];
-        let (runner_up, next) = scores[1];
-        // Decode a single contiguous span. A gap can never concatenate
-        // two unrelated pieces of speech into a new argument.
-        let field = |tag: usize| {
-            let offset = bank(intent)? * TAGS * WIDTH;
-            let w = |t: usize| &tags[offset + t * WIDTH..][..WIDTH];
-            let (mut best, mut total, mut left, mut span) = (0.07, 0., 0, None);
-            for (right, (_, v)) in words.iter().enumerate() {
-                let other = if tag == 1 { 2 } else { 1 };
-                total += dot(v, w(tag)) - dot(v, w(0)).max(dot(v, w(other)));
-                if total > best {
-                    best = total;
-                    span = Some(words[left].0.start..words[right].0.end);
+        let prediction = |scores: &mut [(Intent, f32)]| {
+            scores.sort_unstable_by(|(_, a), (_, b)| b.total_cmp(a));
+            let (intent, score) = scores[0];
+            let (runner_up, next) = scores[1];
+            // Decode a single contiguous span. A gap can never concatenate
+            // two unrelated pieces of speech into a new argument.
+            let field = |tag: usize| {
+                let offset = bank(intent)? * TAGS * WIDTH;
+                let w = |t: usize| &tags[offset + t * WIDTH..][..WIDTH];
+                let (mut best, mut total, mut left, mut span) = (0.07, 0., 0, None);
+                for (right, (_, v)) in words.iter().enumerate() {
+                    let other = if tag == 1 { 2 } else { 1 };
+                    total += dot(v, w(tag)) - dot(v, w(0)).max(dot(v, w(other)));
+                    if total > best {
+                        best = total;
+                        span = Some(words[left].0.start..words[right].0.end);
+                    }
+                    if total <= 0. {
+                        total = 0.;
+                        left = right + 1;
+                    }
                 }
-                if total <= 0. {
-                    total = 0.;
-                    left = right + 1;
-                }
+                let arg = line[span?].trim_end_matches(['.', ',', '?', '!']);
+                (!arg.is_empty()).then(|| arg.to_string())
+            };
+            Prediction {
+                intent,
+                score,
+                runner_up,
+                margin: score - next,
+                target: field(1),
+                value: field(2),
+                workers: Vec::new(),
+                console: None,
             }
-            let arg = line[span?].trim_end_matches(['.', ',', '?', '!']);
-            (!arg.is_empty()).then(|| arg.to_string())
         };
-        Ok(Prediction {
-            intent,
-            score,
-            runner_up,
-            margin: score - next,
-            target: field(1),
-            value: field(2),
-            workers: Vec::new(),
-        })
+        let (ordinary, terminal) = scores.split_at_mut(GENERAL);
+        let mut primary = prediction(ordinary);
+        let specialist = prediction(terminal);
+        primary.console = Some(Box::new(specialist));
+        Ok(primary)
     }
 }
 

@@ -276,3 +276,113 @@ fn voice_drives_an_interactive_program_and_reports_usage() -> Result<()> {
     h.hear("cancel");
     Ok(())
 }
+
+#[test]
+fn swapping_nested_working_folder_needs_new_review() -> Result<()> {
+    let dir = ProfileDir::fresh("changed-subfolder")?;
+    let mut h = Harness::open(
+        &dir.0,
+        dir.0.join("absent"),
+        None,
+        Desktop::new(Detached, true),
+    )?;
+    let folder = h.workspace.join("tools");
+    fs::create_dir(&folder)?;
+    assert_eq!(h.hear("change folder to tools").card, Card::Terminal);
+    let review = h.hear("show rust version");
+    let code = approval(&review);
+    fs::rename(&folder, h.workspace.join("old"))?;
+    fs::create_dir(&folder)?;
+    let rejected = h.hear(&code);
+    assert_eq!(rejected.card, Card::Error, "{rejected:?}");
+    assert!(h.profile().jobs.is_empty() && !h.busy());
+    assert_eq!(h.hear("show rust version").card, Card::Approval);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the local voice pack, router, chat model and macOS cat"]
+fn spoken_terminal_prompt_and_private_answer() -> Result<()> {
+    let dir = ProfileDir::fresh("spoken-prompt")?;
+    let model = std::path::PathBuf::from(std::env::var("BURNOS_MODELS")?).join("qwen3.gguf");
+    let mut h = Harness::open(&dir.0, model, None, Desktop::new(Detached, true))?;
+    let mut say = common::spoken(|h, heard| {
+        let r = h.hear(heard);
+        eprintln!("{heard} → {:?} {}", r.card, r.text);
+        r
+    })?;
+    let challenge =
+        |r: &Reply| format!("Confirm {}.", approval(r).strip_prefix("confirm ").unwrap());
+    let r = say(
+        &mut h,
+        "Can you get cat up in an interactive terminal for me?",
+    )?;
+    assert_eq!(r.card, Card::Approval, "{r:?}");
+    assert!(r.text.contains("/bin/cat") && r.text.contains("console input"));
+    assert!(matches!(
+        say(&mut h, &challenge(&r))?.view,
+        View::Process { .. }
+    ));
+    let wait_for = |h: &mut Harness, substring: &str| {
+        let start = Instant::now();
+        loop {
+            h.poll();
+            let w = h.hear("watch terminal one");
+            if matches!(&w.view,View::Process{accepts_input:true,console:true,lines,..} if substring.is_empty() || lines.iter().any(|v|v.to_lowercase().contains(substring)))
+            {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(8), "{w:?}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    wait_for(&mut h, "");
+    let r = say(&mut h, "Can you tell the program blue sky?")?;
+    assert!(
+        r.text.to_lowercase().contains("blue sky") && r.text.contains("press Return"),
+        "{r:?}"
+    );
+    assert_eq!(say(&mut h, &challenge(&r))?.card, Card::Terminal);
+    wait_for(&mut h, "blue sky");
+    let r = say(&mut h, "Could you press down in that terminal?")?;
+    assert!(
+        r.card == Card::Approval && r.text.contains("down key"),
+        "{r:?}"
+    );
+    say(&mut h, "Cancel.")?;
+    let r = say(&mut h, "Can you explain the output in this terminal?")?;
+    assert!(
+        r.card == Card::Terminal && r.text.contains("Unsaved"),
+        "{r:?}"
+    );
+    let start = Instant::now();
+    loop {
+        if let Some(r) = h.poll() {
+            eprintln!("Local response → {}", r.text);
+            assert!(
+                r.text.starts_with("From terminal 1.") && r.text.to_lowercase().contains("blue"),
+                "{r:?}"
+            );
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(65));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let r = say(&mut h, "Can you close the input on that program?")?;
+    assert!(r.text.contains("end-of-file"), "{r:?}");
+    say(&mut h, &challenge(&r))?;
+    let start = Instant::now();
+    while h.busy() {
+        h.poll();
+        assert!(start.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    assert!(h.profile().history.is_empty() && h.profile().jobs.len() == 1 && !h.has_pending());
+    let job = &h.profile().jobs[0];
+    assert!(
+        job.status == Status::Finished && job.result.to_lowercase().contains("blue sky"),
+        "{job:?}"
+    );
+    Ok(())
+}

@@ -44,7 +44,7 @@ fn strip_ansi(text: &str) -> Cow<'_, str> {
 // clipping or feeding a terminal result into another model call.
 static PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
-    r#"(?i)\b[A-Z0-9_-]*(?:secret|token|api[_ -]?key|password|passwd|pwd|access[_ -]?key|private[_ -]?key|client[_ -]?secret|session[_ -]?id)[A-Z0-9_-]*["']?\s*[:=]"#,
+    r#"(?i)\b[A-Z0-9_-]*(?:secret|token|api[_ -]*key|password|passwd|pwd|access[_ -]*key|private[_ -]?key|client[_ -]?secret|session[_ -]?id)[A-Z0-9_-]*["']?\s*[:=]"#,
     r"(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\s*:",
     r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9_+/=-]{8,}",
     r"(?i)\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s/]+@",
@@ -58,8 +58,8 @@ static PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
 pub(crate) fn sensitive(text: &str) -> bool {
     PATTERNS.is_match(text) || text.contains("PRIVATE KEY-----")
 }
-const HIDDEN: &str = "[sensitive output hidden]";
-const LONG: &str = "[long line of output omitted]";
+pub(super) const HIDDEN: &str = "[sensitive output hidden]";
+pub(super) const LONG: &str = "[long line of output omitted]";
 const MAX_LINE: usize = 16 * 1024;
 
 #[derive(Default)]

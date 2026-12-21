@@ -45,6 +45,7 @@ pub enum View {
         filter: Option<crate::store::plan::Progress>,
     },
     Process {
+        console: bool,
         accepts_input: bool,
         task: u64,
         terminal: u64,

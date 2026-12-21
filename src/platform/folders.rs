@@ -53,6 +53,24 @@ impl OpenFolder {
         })
     }
 
+    /// Anchor execution to the reviewed directory even if it is renamed
+    /// during process creation. Both the PTY and ordinary command paths
+    /// install this hook before spawning.
+    #[cfg(unix)]
+    pub(crate) fn anchor(&self, cmd: &mut std::process::Command) {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let folder = self._handle.clone();
+        // SAFETY: the closure keeps the directory file alive through fork.
+        // fchdir is async-signal-safe and requires no child-side allocation.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(folder.as_raw_fd()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     pub fn verify(&self) -> Result<()> {
         self.folder.reopen().map(drop)
     }

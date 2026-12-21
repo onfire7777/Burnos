@@ -1,6 +1,8 @@
 //! One reader per pipe on the terminal worker itself. Output is bounded,
 //! so even an abandoned pipe cannot strand another thread or the UI.
+pub(super) mod console;
 mod input;
+mod screen;
 pub(super) mod scrub;
 use super::*;
 use crate::platform::process::Process;
@@ -10,26 +12,48 @@ const CAPACITY: usize = OUTPUT / 2 - 128;
 const HEAD: usize = 1024;
 const TURN: usize = 128 * 1024;
 
+/// A review binds to one rendered terminal screen. A change to a hidden
+/// cursor or the key encoding is meaningful even if the text is identical.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ConsoleFrame {
+    revision: u64,
+    pub(crate) application_keys: bool,
+    pub(crate) protected: bool,
+    cursor: (i32, usize, bool, bool),
+}
+#[derive(Default)]
+struct Snapshot {
+    text: String,
+    console: Option<ConsoleFrame>,
+}
 /// A terminal exposes only one recent snapshot on explicit local request.
-/// This never goes into prompts, memory, unsolicited captions or telemetry.
+/// A screen question can pass this to an isolated local reader. No
+/// automatic prompt, memory, unsolicited captions or telemetry.
 #[derive(Clone)]
 pub(crate) struct Monitor {
     pub(crate) started: Instant,
-    text: Arc<Mutex<String>>,
+    view: Arc<Mutex<Snapshot>>,
     input: input::Port,
 }
 impl Default for Monitor {
     fn default() -> Self {
         Self {
             started: Instant::now(),
-            text: Arc::default(),
+            view: Arc::default(),
             input: input::Port::default(),
         }
     }
 }
 impl Monitor {
     pub(crate) fn current(&self) -> String {
-        self.text.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.view
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .text
+            .clone()
+    }
+    pub(crate) fn frame(&self) -> Option<ConsoleFrame> {
+        self.view.lock().unwrap_or_else(|p| p.into_inner()).console
     }
 }
 
@@ -180,7 +204,7 @@ pub(super) fn run(
     }
     let mut process = Process::launch(cmd)?;
     if let Some(input) = process.child.stdin.take() {
-        monitor.input.attach(input, cancel.clone())?;
+        monitor.attach(input, cancel.clone())?;
     }
     let mut out = process
         .child
@@ -226,7 +250,7 @@ pub(super) fn run(
             } else {
                 render(&stdout, &stderr, false)
             };
-            *monitor.text.lock().unwrap_or_else(|p| p.into_inner()) = snapshot;
+            monitor.view.lock().unwrap_or_else(|p| p.into_inner()).text = snapshot;
             published = Some(Instant::now());
             changed = false;
         }
@@ -278,6 +302,22 @@ mod tests {
             return;
         }
         match mode.as_str() {
+            "menu" => {
+                use std::io::{IsTerminal, Write};
+                assert!(std::io::stdin().is_terminal());
+                assert!(std::io::stdout().is_terminal());
+                assert!(std::io::stderr().is_terminal());
+                print!(
+                    "\x1b[?1049h\x1b[?1h\x1b[?25l\x1b[2J\x1b[HBuild profile\r\n\x1b[7mDebug\x1b[0m\r\nRelease"
+                );
+                io::stdout().flush().unwrap();
+                let mut line = String::new();
+                io::stdin().read_line(&mut line).unwrap();
+                print!("\x1b[?1049l\x1b[2J\x1b[H");
+                #[cfg(unix)]
+                assert_eq!(line.trim_end(), "\x1bOB");
+                println!("Build profile accepted");
+            }
             "input" => {
                 let mut buffer = String::new();
                 std::io::stdin().read_to_string(&mut buffer).unwrap();
@@ -318,6 +358,58 @@ mod tests {
         }
     }
     #[test]
+    fn live_console_reports_tty_and_handles_an_alternate_menu() -> Result<()> {
+        let root = crate::store::fixture();
+        crate::store::private_dir(&root)?;
+        fs::write(root.join("own-fixture"), "")?;
+        let cmd = fixture("menu", &root);
+        #[cfg(windows)]
+        let cmd = {
+            let mut cmd = cmd;
+            cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
+            cmd
+        };
+        let monitor = Monitor::default();
+        let m = monitor.clone();
+        let handle = std::thread::spawn(move || {
+            console::run(cmd, &Cancel::default(), &m, Duration::from_secs(8))
+        });
+        let start = Instant::now();
+        while !monitor.current().contains("Release")
+            && !handle.is_finished()
+            && start.elapsed() < Duration::from_secs(6)
+        {
+            std::thread::sleep(Duration::from_millis(10))
+        }
+        let shown = monitor.current();
+        assert!(
+            shown.contains("Build profile") && shown.contains("Debug") && shown.contains("Release"),
+            "{shown:?}"
+        );
+        let frame = monitor.frame().unwrap();
+        #[cfg(unix)]
+        assert!(
+            frame.application_keys && shown.contains("▸ Debug"),
+            "{shown:?}"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let data = if cfg!(windows) {
+            b"ok\n".to_vec()
+        } else {
+            b"\x1bOB\n".to_vec()
+        };
+        monitor.submit_input(Some(data), Some(frame), move |ok| tx.send(ok).unwrap())?;
+        assert!(rx.recv_timeout(Duration::from_secs(1))?);
+        let (ok, text) = handle.join().unwrap()?;
+        assert!(
+            ok && text.contains("Build profile accepted") && !text.contains("Debug"),
+            "{text}"
+        );
+        assert!(!monitor.accepts_input());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
     fn reviewed_input_pipe_can_close_without_killing_the_process() -> Result<()> {
         let root = crate::store::fixture();
         crate::store::private_dir(&root)?;
@@ -335,7 +427,7 @@ mod tests {
         }
         for data in [Some(b"one ".to_vec()), Some(b"line\n".to_vec()), None] {
             let (tx, rx) = std::sync::mpsc::channel();
-            monitor.submit_input(data, move |ok| tx.send(ok).unwrap())?;
+            monitor.submit_input(data, None, move |ok| tx.send(ok).unwrap())?;
             assert!(rx.recv_timeout(Duration::from_secs(2))?);
         }
         assert!(!monitor.accepts_input());

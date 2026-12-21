@@ -28,7 +28,31 @@ fn named(line: &str) -> Option<Project> {
             "cargo" | "rust" | "clippy" => Rust,
             "node" | "npm" | "javascript" => Node,
             "python" | "python3" | "pytest" => Python,
-            "go" | "golang" => Go,
+            "golang" => Go,
+            "go" if line == "go"
+                || line.ends_with(" in go")
+                || line.ends_with(" with go")
+                || line.split_once("go ").is_some_and(|(prefix, tail)| {
+                    (prefix.is_empty() || prefix.ends_with(' '))
+                        && matches!(
+                            tail.split_whitespace().next(),
+                            Some(
+                                "vet"
+                                    | "test"
+                                    | "tests"
+                                    | "build"
+                                    | "project"
+                                    | "code"
+                                    | "module"
+                                    | "program"
+                                    | "workspace"
+                                    | "language"
+                            )
+                        )
+                }) =>
+            {
+                Go
+            }
             "dotnet" | ".net" => Dotnet,
             _ => return None,
         })
@@ -156,7 +180,7 @@ impl Harness {
         };
         let follow =
             matches!(intent, I::Test | I::Check | I::Build).then_some(FollowUp::ExplainFailures);
-        let (action, summary) = self.terminal_action(program, id, self.cwd(), follow);
+        let (action, summary) = self.terminal_action(program, id, self.cwd(), follow)?;
         Ok(self.review(action, summary))
     }
     pub(super) fn project_goal(&mut self, p: &Prediction, line: &str) -> Result<Option<Reply>> {
@@ -277,12 +301,21 @@ impl Harness {
                 }
                 let tool = if matches!(p.intent, I::Test | I::Build | I::Check) {
                     let mut options = toolchains(&self.workspace, &cwd, line)?;
+                    let detected = options.first().copied();
                     options.retain(|kind| {
                         !matches!(
                             (kind, p.intent),
                             (Project::Python, I::Build | I::Check) | (Project::Dotnet, I::Check)
                         )
                     });
+                    if options.is_empty()
+                        && let Some(tool) = detected
+                    {
+                        return Ok(Some(self.ask_tool(&format!(
+                                "I don't have a default command for that {} project. Which program would you like to run?",
+                                tool.name()
+                            ),vec![],Missing::Executable{mode:tools::TerminalMode::Closed,cwd,terminal:current})));
+                    }
                     if let [language] = options.as_slice() {
                         Some(*language)
                     } else {

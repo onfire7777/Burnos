@@ -99,6 +99,26 @@ fn last_lines(output: &str, limit: usize) -> Vec<String> {
     lines
 }
 
+fn display_lines(m: &tools::Monitor) -> Vec<String> {
+    let text = m.current();
+    if m.frame().is_some() {
+        let lines: Vec<_> = text.lines().collect();
+        if let Some(i) = lines
+            .iter()
+            .position(|s| s.starts_with("▸ "))
+            .or_else(|| lines.iter().position(|s| s.starts_with("› ")))
+        {
+            let first = i.saturating_sub(2).min(lines.len().saturating_sub(5));
+            return lines[first..]
+                .iter()
+                .take(5)
+                .map(|s| clip(s, 250))
+                .collect();
+        }
+    }
+    last_lines(&text, 5)
+}
+
 impl Harness {
     pub(super) fn watched(&self, job: &Job) -> Result<Reply> {
         let monitor = self
@@ -116,7 +136,8 @@ impl Harness {
         }
         reply.view = View::Process {
             task: job.id,
-            accepts_input: monitor.accepts_input(),
+            console: monitor.frame().is_some(),
+            accepts_input: monitor.accepts_input() && monitor.frame().is_none_or(|f| !f.protected),
             terminal,
             seconds,
             program: job.goal.clone(),
@@ -125,7 +146,7 @@ impl Harness {
             } else {
                 format!("Workspace/{}", job.cwd.display())
             },
-            lines: last_lines(&monitor.current(), 5),
+            lines: display_lines(monitor),
         };
         Ok(reply)
     }
@@ -135,6 +156,7 @@ impl Harness {
             task,
             seconds,
             accepts_input,
+            console,
             lines,
             ..
         } = &mut reply.view
@@ -145,8 +167,9 @@ impl Harness {
             return false;
         };
         *seconds = m.started.elapsed().as_secs();
-        *accepts_input = m.accepts_input();
-        *lines = last_lines(&m.current(), 5);
+        *console = m.frame().is_some();
+        *accepts_input = m.accepts_input() && m.frame().is_none_or(|f| !f.protected);
+        *lines = display_lines(m);
         true
     }
 

@@ -13,6 +13,7 @@ default-run = "burnos"
 publish = false
 
 [dependencies]
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 argus-dom = { path = "vendor/argus-dom" }
 argus-html = { path = "vendor/argus-html" }
 iri-string = "=0.7.16"
@@ -35,6 +36,7 @@ fontdue = { version = "0.9.5", default-features = false, features = ["std","simd
 frink-inference = { version = "=0.80.0", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rustix-openpty = "=0.2.0"
 libc = "0.2.192"
 objc2 = "0.6.5"
 block2 = "=0.6.2"
@@ -51,7 +53,7 @@ windows-sys = { version = "0.101.0", features = [
   "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader",
   "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_Networking_WinHttp",
   "Win32_System_SystemServices", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Pipes", "Win32_UI_Controls", "Win32_System_Memory",
-  "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Credentials",
+  "Win32_System_Console", "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Credentials",
   "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"
 ] }
 

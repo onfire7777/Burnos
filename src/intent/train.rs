@@ -97,7 +97,9 @@ fn annotated(source: &str) -> Result<(String, Vec<usize>)> {
 
 pub fn fit(path: &Path, corpus: &str) -> Result<(Router, usize)> {
     let m = encoder(path)?;
-    let mut classes = Ridge::new(INTENTS.len());
+    let mut classes = Ridge::new(GENERAL);
+    let mut specialist = Ridge::new(INTENTS.len() - GENERAL + 1);
+    let mut extra = false;
     let mut slots = (0..BANKS).map(|_| Ridge::new(TAGS)).collect::<Vec<_>>();
     let mut used = HashSet::new();
     let mut counts = vec![0; INTENTS.len()];
@@ -108,6 +110,10 @@ pub fn fit(path: &Path, corpus: &str) -> Result<(Router, usize)> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
         let (name, samples) = row.split_once(':').ok_or("Missing intent label")?;
+        if name == "@console" {
+            extra = true;
+            continue;
+        }
         if name.starts_with('@') {
             vocabulary.insert(name, samples.split('|').map(str::trim).collect::<Vec<_>>());
             continue;
@@ -132,7 +138,23 @@ pub fn fit(path: &Path, corpus: &str) -> Result<(Router, usize)> {
                 return Err(format!("Duplicate training sentence {line}").into());
             }
             let f = features(&m, &line).map_err(|e| format!("{e} in {line}"))?;
-            classes.add(&f.sentence, label, 1.);
+            // All general examples are negatives for the terminal expert.
+            // Its extra negatives affect only its own fit.
+            specialist.add(
+                &f.sentence,
+                label
+                    .checked_sub(GENERAL)
+                    .unwrap_or(INTENTS.len() - GENERAL),
+                1.,
+            );
+            if label < GENERAL {
+                if extra {
+                    continue;
+                }
+                classes.add(&f.sentence, label, 1.);
+            } else if !extra {
+                return Err("Put terminal examples after @console".into());
+            }
             counts[label] += 1;
             if let Some(i) = bank(INTENTS[label]) {
                 for ((_, v), tag) in f.words.iter().zip(tags) {
@@ -147,6 +169,9 @@ pub fn fit(path: &Path, corpus: &str) -> Result<(Router, usize)> {
         }
     }
     let mut weights = classes.solve(0.23);
+    let mut terminal = specialist.solve(0.23);
+    terminal.truncate((INTENTS.len() - GENERAL) * WIDTH);
+    weights.extend(terminal);
     for head in slots {
         weights.extend(head.solve(0.21));
     }

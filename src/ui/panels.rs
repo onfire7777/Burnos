@@ -413,6 +413,7 @@ impl Painter {
                 Some(s)
             }
             View::Process {
+                console,
                 accepts_input,
                 task,
                 terminal,
@@ -422,7 +423,9 @@ impl Painter {
                 lines,
             } => {
                 let aside = format!("Running  ·  {:02}:{:02}", seconds / 60, seconds % 60);
-                let hint = if *accepts_input {
+                let hint = if *accepts_input && *console {
+                    "Ask about the prompt, send text or press a key".to_owned()
+                } else if *accepts_input {
                     format!("Say “Send to terminal {terminal}” or “Close input”")
                 } else {
                     format!("Say “Read the last lines” or “Stop task {task}”")
@@ -460,6 +463,26 @@ impl Painter {
                     );
                 } else {
                     for (index, line) in lines.iter().take(5).enumerate() {
+                        let selected =
+                            *console && (line.starts_with("▸ ") || line.starts_with("› "));
+                        if selected {
+                            s.rect(
+                                [
+                                    EDGE - 2.,
+                                    114. + index as f32 * 18.5,
+                                    W - EDGE * 2. + 4.,
+                                    18.,
+                                ],
+                                5.,
+                                MINT,
+                                30,
+                            );
+                        }
+                        let line = if selected {
+                            line.trim_start_matches(['▸', '›']).trim_start()
+                        } else {
+                            line
+                        };
                         let text = fit(self.mono, line, 12.5, W - EDGE * 2. - 8.);
                         draw(
                             self.mono,
@@ -467,7 +490,13 @@ impl Painter {
                             &text,
                             [EDGE + 3., 128. + index as f32 * 18.5],
                             12.5,
-                            if index + 1 == lines.len() { WHITE } else { DIM },
+                            if selected {
+                                MINT
+                            } else if index + 1 == lines.len() {
+                                WHITE
+                            } else {
+                                DIM
+                            },
                         );
                     }
                 }
@@ -615,6 +644,7 @@ mod tests {
                     ],
                 }),
                 View::Process {
+                    console: true,
                     accepts_input: true,
                     task: 938,
                     terminal: 12,

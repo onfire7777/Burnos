@@ -782,6 +782,7 @@ pub fn preview(dir: &Path) -> Result<()> {
                     .to_vec(),
             }),
             Card::Terminal if text.starts_with("Task ") => View::Process {
+                console: false,
                 accepts_input: false,
                 task: 4,
                 terminal: 1,

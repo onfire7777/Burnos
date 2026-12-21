@@ -100,21 +100,36 @@ impl Harness {
                 "open interactive program ",
             ],
         );
-        let Some(tail) = direct.or(interactive) else {
+        let piped = line.strip_prefix("start piped program ");
+        let Some(tail) = direct.or(interactive).or(piped) else {
             return Ok(None);
         };
         let raw = recall::spoken_tail(raw, tail);
-        if self.providers.contains_key(&raw) || !tools::ordinary_terminal_text(&raw) {
+        let mode = if interactive.is_some() {
+            tools::TerminalMode::Console
+        } else if piped.is_some() {
+            tools::TerminalMode::Pipe
+        } else {
+            tools::TerminalMode::Closed
+        };
+        self.review_installed_program(&raw, mode).map(Some)
+    }
+    pub(in crate::harness) fn review_installed_program(
+        &mut self,
+        raw: &str,
+        mode: tools::TerminalMode,
+    ) -> Result<Reply> {
+        if self.providers.contains_key(raw) || !tools::ordinary_terminal_text(raw) {
             return Err("Keep private details out of terminal commands.".into());
         }
         self.projects.check()?;
-        let program = Program::explicit(&self.workspace, &flags(&raw), interactive.is_some())?;
+        let program = Program::explicit(&self.workspace, &flags(raw), mode)?;
         let id = match self.profile().current {
             Some(n) => n,
             None => self.open_terminal()?,
         };
-        let (action, summary) = self.terminal_action(program, id, self.cwd(), None);
-        Ok(Some(self.review(action, summary)))
+        let (action, summary) = self.terminal_action(program, id, self.cwd(), None)?;
+        Ok(self.review(action, summary))
     }
 }
 

@@ -7,18 +7,21 @@ use std::sync::atomic::AtomicU64;
 pub(super) enum Source {
     Page(String),
     Selection,
+    Terminal(String),
 }
 impl Source {
     fn card(&self) -> Card {
         match self {
             Self::Page(_) => Card::Browser,
             Self::Selection => Card::Desktop,
+            Self::Terminal(_) => Card::Terminal,
         }
     }
     fn reply(&self, answer: &str) -> Reply {
         let from = match self {
             Self::Page(host) => host.as_str(),
             Self::Selection => "your selection",
+            Self::Terminal(name) => name.as_str(),
         };
         Reply::new(self.card(), format!("From {from}. {answer}"))
     }
@@ -27,6 +30,9 @@ impl Source {
             self.card(),
             match self {
                 Self::Page(_) => "I couldn't answer from that page. Say read the passage.",
+                Self::Terminal(_) => {
+                    "I couldn't answer from that screen. You can ask me to read the output."
+                }
                 Self::Selection => "I couldn't answer from that text. Try a shorter selection.",
             },
         )
@@ -122,7 +128,15 @@ impl Harness {
         job.status = Status::Running;
         let (tx, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (source, passage) = source.unzip();
+        let (source, passage) = source
+            .map(|(source, text)| {
+                let passage = match source {
+                    Source::Terminal(_) => brain::Passage::Terminal(text),
+                    _ => brain::Passage::Text(text),
+                };
+                (source, passage)
+            })
+            .unzip();
         self.model.submit(Request {
             passage,
             early_speech: self.early_speech && source.is_none(),

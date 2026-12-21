@@ -93,7 +93,7 @@ impl Harness {
             context: String::new(),
             history: Vec::new(),
             recollection: None,
-            root: PathBuf::new(),
+            project: None,
             cancel: cancel.clone(),
             events: tx,
         });

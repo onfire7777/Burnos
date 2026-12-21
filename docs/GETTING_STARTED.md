@@ -49,6 +49,7 @@ Say “Start two local agents, one to count files and one to list files.” Try 
 
 “Show tasks” lists recent requests and their status. Follow with “Read task two” for the result, “Review task two” for evidence or “Tell task two to count files” to change an active worker's goal. “Stop task two” cancels that worker and its active delegation. “Stop everything” also interrupts voice output. A process might have changed files before it stopped.
 
+- To work on an existing project, say “Browse Documents”, “Open folder one” to look inside a folder, then “Use this folder”. Check the location before confirming. [Switch projects](v2/PROJECTS.md) with “Recent projects” or “Use private workspace”.
 - For a [live terminal](v2/TERMINAL.md), say “Open a terminal”, then “Show the Rust version”. Review the program and confirm. Say “Read the output”. For longer work use “Watch the terminal”, “Read the last lines” or “Stop terminal one”.
 - On a review card, say “Read more”, “Previous page” or “Repeat that”. The current page stays visible when you say “Stop talking”. A confirmation phrase appears on the final page. An unrelated request, leaving a review or a mismatched confirmation closes it. Changing pages gives you 30 seconds to read the next page. Repeating a page leaves its deadline unchanged.
 - Say “Cancel” to decline. To proceed, say the exact phrase after “Say” and before “or cancel”. Check the target first. The app rechecks the action against its captured state. A phrase cannot confirm a review that has closed.

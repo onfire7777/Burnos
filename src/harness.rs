@@ -7,6 +7,7 @@ mod lifecycle;
 mod model_picker;
 mod personal;
 mod processes;
+mod projects;
 mod providers;
 mod tasks;
 pub(crate) use personal::declarative as is_statement;
@@ -43,6 +44,7 @@ pub enum Card {
     Volume,
     Privacy,
     Terminal,
+    Project,
     Task,
     Approval,
     Memory,
@@ -66,6 +68,7 @@ impl Card {
             Self::Volume => "Volume",
             Self::Privacy => "Local mode",
             Self::Terminal => "Terminal",
+            Self::Project => "Projects",
             Self::Task => "Tasks",
             Self::Approval => "Review action",
             Self::Memory => "Memory",
@@ -80,7 +83,7 @@ impl Card {
     }
 }
 mod views;
-pub use views::{ModelRow, TaskPage, TaskRow, View};
+pub use views::{FolderPage, ModelRow, TaskPage, TaskRow, View};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub card: Card,
@@ -120,6 +123,7 @@ impl Reply {
 #[derive(Clone, Debug)]
 enum Action {
     Edit(Edit),
+    Project(projects::Change),
     Delegate(String),
     Remember(String),
     Execute(Program, u64, PathBuf),
@@ -173,6 +177,7 @@ pub struct Harness {
     pub epoch: u64,
     pub speech_epoch: u64,
     pub workspace: PathBuf,
+    projects: projects::Picker,
     readback: Option<reading::Pages>,
     replaying: bool,
     pub last_dictation: String,
@@ -207,14 +212,9 @@ impl Harness {
         workspace: Option<&Path>,
         desktop: crate::desktop::Desktop,
     ) -> Result<Self> {
-        let store = Store::open(dir)?;
-        let root = workspace
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| store.workspace())
-            .canonicalize()?;
-        if !root.is_dir() || root.parent().is_none() {
-            return Err("Select a working folder, not an entire drive".into());
-        }
+        let mut store = Store::open(dir)?;
+        let projects = projects::Picker::initialize(&mut store, workspace)?;
+        let root = projects.root();
         let (tx, rx) = mpsc::channel();
         let library = crate::models::Library::new(model, &store.dir);
         Ok(Self {
@@ -237,6 +237,7 @@ impl Harness {
             waiting: foreground::Waiting::default(),
             task_board: None,
             workspace: root,
+            projects,
             pending: None,
             last_challenge: String::new(),
             undo: None,
@@ -276,6 +277,7 @@ impl Harness {
         self.question.is_some()
             || !self.running.is_empty()
             || self.memory.busy()
+            || self.projects.busy()
             || self.picker.busy()
             || self.providers.busy()
     }
@@ -307,6 +309,7 @@ impl Harness {
         self.task_board = None;
         self.providers.cancel_prompt();
         self.picker.cancel();
+        self.projects.close();
         self.session.clear();
         self.memory.interrupt();
         self.preview_voice = None;
@@ -324,6 +327,7 @@ impl Harness {
     pub(crate) fn close_input(&mut self, persist: bool) -> Result<()> {
         self.providers.cancel_prompt();
         self.picker.cancel();
+        self.projects.close();
         self.session.clear();
         self.task_board = None;
         self.input_off = true;
@@ -363,6 +367,7 @@ impl Harness {
         self.task_board = None;
         self.providers.cancel_prompt();
         self.picker.cancel();
+        self.projects.close();
         self.bump_speech();
         let review = self.dismiss_review();
         self.muted = !self.muted;
@@ -469,20 +474,11 @@ impl Harness {
             return Err("Give me a shorter, nonempty task".into());
         }
 
-        let p = self.data();
-        if p.jobs.len() >= 100 {
-            let n = p
-                .jobs
-                .iter()
-                .position(|j| {
-                    matches!(
-                        j.status,
-                        Status::Cancelled | Status::Failed | Status::Finished
-                    )
-                })
-                .ok_or("Finish or clear old tasks first")?;
-            p.jobs.remove(n);
+        if role != Role::Talk {
+            self.projects.check()?;
         }
+        let p = self.data();
+        p.make_room()?;
         let id = p.next_id;
         p.next_id = id.checked_add(1).ok_or("Task numbers exhausted.")?;
         let terminal = if role == Role::Terminal {
@@ -510,6 +506,9 @@ impl Harness {
         self.start(job, program, context)
     }
     fn start(&mut self, mut job: Job, program: Option<Program>, context: String) -> Result<Reply> {
+        if job.role != Role::Talk {
+            self.projects.check()?;
+        }
         let talking = self.talking();
         if job.role == Role::Talk && talking {
             return Err("Another voice reply is still in progress.".into());
@@ -597,7 +596,7 @@ impl Harness {
             } else {
                 Vec::new()
             },
-            root: self.workspace.clone(),
+            project: (job.role != Role::Talk).then(|| self.projects.handle()),
             events: self.tx.clone(),
             cancel,
         };
@@ -607,14 +606,17 @@ impl Harness {
             self.monitors.insert(id, monitor.clone());
             self.terminal_workers.spawn(move || {
                 req.step("Running");
-                let res = tools::execute_with_output(
-                    &program,
-                    &req.root,
-                    &req.job.cwd,
-                    &req.cancel,
-                    &monitor,
-                )
-                .and_then(|(ok, text)| if ok { Ok(text) } else { Err(text.into()) });
+                let res = req
+                    .in_workspace(|root| {
+                        tools::execute_with_output(
+                            &program,
+                            root,
+                            &req.job.cwd,
+                            &req.cancel,
+                            &monitor,
+                        )
+                    })
+                    .and_then(|(ok, text)| if ok { Ok(text) } else { Err(text.into()) });
                 req.finish(res, vec![format!("Program: {}", program.display())])
             });
         } else if let Some(route) = remote {
@@ -627,32 +629,37 @@ impl Harness {
         {
             std::thread::spawn(move || {
                 req.step("Checking workspace");
-                let result = if let Some(s) = task.strip_prefix("find ") {
-                    tools::search(&req.root, &req.job.cwd, s, &req.cancel)
-                } else if let Some(s) = task.strip_prefix("read file ") {
-                    tools::read(
-                        &req.root,
-                        &req.job.cwd.join(tools::file_name(
-                            recall::spoken_tail(&req.job.goal, s)
-                                .trim_end_matches(['.', '!', '?', ',', ':']),
-                        )),
-                    )
-                } else if matches!(task.as_str(), "count files" | "count the files") {
-                    std::fs::read_dir(&req.root)
-                        .map(|dir| {
-                            let count = dir
-                                .filter_map(|r| r.ok())
-                                .filter(|e| {
-                                    e.file_type().is_ok_and(|t| t.is_file())
-                                        && !e.file_name().to_string_lossy().starts_with('.')
-                                })
-                                .count();
-                            format!("{count} visible file{}.", if count == 1 { "" } else { "s" })
-                        })
-                        .map_err(Into::into)
-                } else {
-                    tools::list(&req.root, &req.job.cwd)
-                };
+                let result = req.in_workspace(|root| {
+                    if let Some(s) = task.strip_prefix("find ") {
+                        tools::search(root, &req.job.cwd, s, &req.cancel)
+                    } else if let Some(s) = task.strip_prefix("read file ") {
+                        tools::read(
+                            root,
+                            &req.job.cwd.join(tools::file_name(
+                                recall::spoken_tail(&req.job.goal, s)
+                                    .trim_end_matches(['.', '!', '?', ',', ':']),
+                            )),
+                        )
+                    } else if matches!(task.as_str(), "count files" | "count the files") {
+                        std::fs::read_dir(root)
+                            .map(|dir| {
+                                let count = dir
+                                    .filter_map(|r| r.ok())
+                                    .filter(|e| {
+                                        e.file_type().is_ok_and(|t| t.is_file())
+                                            && !e.file_name().to_string_lossy().starts_with('.')
+                                    })
+                                    .count();
+                                format!(
+                                    "{count} visible file{}.",
+                                    if count == 1 { "" } else { "s" }
+                                )
+                            })
+                            .map_err(Into::into)
+                    } else {
+                        tools::list(root, &req.job.cwd)
+                    }
+                });
                 let entry = format!("Workspace read: {}", req.job.goal);
                 req.finish(result, vec![entry])
             });
@@ -879,6 +886,11 @@ impl Harness {
         if let Some(reply) = self.poll_provider() {
             return Some(reply);
         }
+        match self.poll_projects() {
+            Ok(None) => {}
+            Ok(reply) => return reply,
+            Err(e) => return Some(Reply::error(e)),
+        }
         match self.poll_models() {
             Ok(None) => {}
             Ok(reply) => return reply,
@@ -892,6 +904,7 @@ impl Harness {
         let occupied = occupied
             || self.in_conversation()
             || self.memory.busy()
+            || self.projects.busy()
             || self.providers.connecting()
             || self.picker.busy();
         match self.waiting_reply(occupied) {
@@ -910,6 +923,7 @@ impl Harness {
     }
     fn propose_tool(&mut self, tool: brain::Tool, child: bool) -> Result<(Action, String)> {
         use brain::Tool;
+        self.projects.check()?;
         match tool {
             Tool::Terminal { command } => {
                 let program = Program::parse(command.trim())?;
@@ -956,6 +970,11 @@ impl Harness {
         }
     }
     fn review(&mut self, action: Action, summary: String) -> Reply {
+        let summary = if matches!(action, Action::Execute(..) | Action::Edit(_)) {
+            self.in_project(summary)
+        } else {
+            summary
+        };
         let mut request = Pending::new(action, summary);
         let r = request.present(&mut self.last_challenge);
         self.pending = Some(request);
@@ -1011,6 +1030,7 @@ impl Harness {
     }
     fn perform(&mut self, action: Action) -> Result<Reply> {
         match action {
+            Action::Project(action) => self.apply_project(action),
             Action::Remember(text) => {
                 if self.profile().facts.len() >= 500 {
                     return Err("Memory is full".into());
@@ -1025,6 +1045,7 @@ impl Harness {
             }
             Action::Delegate(goal) => self.new_job(&goal, Role::Agent, None, String::new()),
             Action::Edit(edit) => {
+                self.projects.check()?;
                 edit.apply(&self.workspace)?;
                 self.undo = edit.before.as_ref().map(|s| Edit {
                     name: edit.name.clone(),
@@ -1070,6 +1091,7 @@ impl Harness {
                 p.history.clear();
                 p.new_conversation()?;
                 p.jobs.clear();
+                p.projects.clear_history();
                 p.terminals.clear();
                 p.current = None;
                 self.readback = None;
@@ -1118,6 +1140,7 @@ impl Harness {
         Ok(id)
     }
     fn terminal(&mut self, line: &str) -> Result<Reply> {
+        self.projects.check()?;
         let card = |s: String| Reply::new(Card::Terminal, s);
         match line {
             "terminal"
@@ -1600,7 +1623,7 @@ impl Harness {
         if line == "clear history" {
             return Ok(Some(self.review(
                 Action::Clear,
-                "Stop tasks and clear local chat, task and terminal history? Mnemosyne keeps its memories.".into(),
+                "Stop tasks and clear local chat, recent projects, task and terminal history in all folders? Project files and Mnemosyne memories stay.".into(),
             )));
         }
         if line == "show history" || line.starts_with("search history for ") {
@@ -1641,6 +1664,7 @@ impl Harness {
                 .find(" saying ")
                 .map(|i| raw[i + 8..].trim())
                 .unwrap_or(body);
+            self.projects.check()?;
             let edit = Edit::propose(&self.workspace, name.into(), content.into())?;
             let summary = if let Some(old) = &edit.before {
                 format!(
@@ -1664,6 +1688,7 @@ impl Harness {
             )));
         }
         if let Some(name) = suffix(line, &["read note ", "show note "]) {
+            self.projects.check()?;
             return Ok(card(
                 Card::Note,
                 tools::read(&self.workspace, Path::new(&tools::note_name(name)?))?,
@@ -1717,6 +1742,9 @@ impl Harness {
                 return Reply::new(Card::Credential, "Connection cancelled.");
             }
         }
+        if !line.is_empty() && self.projects.busy() {
+            self.projects.close();
+        }
         if !line.is_empty() && self.picker.busy() {
             self.picker.cancel();
             if matches!(
@@ -1728,6 +1756,10 @@ impl Harness {
         }
         self.replaying = false;
         let reply = self.route(&line, raw).unwrap_or_else(Reply::error);
+        if !line.is_empty() && !self.replaying && !matches!(reply.card, Card::Project | Card::Error)
+        {
+            self.projects.close();
+        }
         if !line.is_empty() && !matches!(reply.view, View::Controls(_)) && reply.card != Card::Error
         {
             self.desktop.dismiss_controls();
@@ -1956,6 +1988,7 @@ impl Harness {
         }
         if matches!(line, "cancel" | "never mind" | "nevermind") {
             self.stop_chat()?;
+            self.projects.close();
             self.memory.interrupt();
             self.bump_speech();
             return Ok(Reply::silent(Card::Caption, "Dismissed."));
@@ -2002,6 +2035,9 @@ impl Harness {
                 Card::Welcome,
                 "I'm BurnOS, your voice assistant. Ask a question or tell me what you want to work on.",
             ));
+        }
+        if let Some(r) = self.project_command(line)? {
+            return Ok(r);
         }
         if let Some(r) = self.provider_command(line)? {
             return Ok(r);

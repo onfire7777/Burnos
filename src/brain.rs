@@ -26,7 +26,7 @@ use frink_inference::{
 use serde::Deserialize;
 use std::{
     cell::OnceCell,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, atomic::Ordering, mpsc::Sender},
     time::{Duration, Instant},
 };
@@ -545,11 +545,25 @@ pub struct Request {
     pub context: String,
     pub history: Vec<Dialogue>,
     pub recollection: Option<crate::memory::Ticket>,
-    pub root: PathBuf,
+    pub(crate) project: Option<crate::platform::folders::OpenFolder>,
     pub cancel: Cancel,
     pub events: Sender<Event>,
 }
 impl Request {
+    // A model can spend several seconds planning. Recheck the selected
+    // directory at tool time, then withhold results if the folder changed.
+    pub(crate) fn in_workspace<T>(&self, operation: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        let handle = self
+            .project
+            .as_ref()
+            .ok_or("This request has no project.")?;
+        self.check()?;
+        handle.verify()?;
+        let value = operation(&handle.folder.path)?;
+        handle.verify()?;
+        self.check()?;
+        Ok(value)
+    }
     pub fn check(&self) -> Result<()> {
         if self.cancel.load(Ordering::Acquire) {
             Err("Task stopped".into())
@@ -843,7 +857,7 @@ fn work(
             return Err("Repeated action or step budget reached".into());
         }
         req.step("Reading local files");
-        let observation = action.run(&req.root, &req.job.cwd, &req.cancel)?;
+        let observation = req.in_workspace(|root| action.run(root, &req.job.cwd, &req.cancel))?;
         trace.push(desc);
         question.push_str(&format!(
             "\nRead result {}: {}\nAnswer the original question.",

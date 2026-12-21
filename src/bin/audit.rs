@@ -19,11 +19,11 @@ const LOCK: &str = "1ff6befe2974cf42f8f21ed93a921f9852526c917bd4829c2b2fc23e88f4
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
-        "cd5895b3e1cf1a53b0bcc858408b3a227ad8b783017acf9f4e170f6184a6614a",
+        "2a99ce3488abd3d73dbcf9d76783ad909247ddf49fbc1ab8b0c87dc4fb549b0b",
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "2d18f67a12e06beed728fedd8e68cd4163c93ff872f1deb4eb7599aef82bf990",
+        "ad11d4dfe5150f15ee824098932427219191dfc480f7e72bb15725c1c78d65c9",
     ),
 ];
 

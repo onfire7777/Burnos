@@ -1,5 +1,6 @@
 //! Versioned, isolated per-user state. A crash must never replay a side effect.
 use crate::Result;
+mod projects;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -168,6 +169,7 @@ pub struct Profile {
     pub onboarded: bool,
     pub next_id: u64,
     pub jobs: Vec<Job>,
+    pub projects: projects::Projects,
     pub terminals: BTreeMap<u64, Terminal>,
     pub current: Option<u64>,
     pub next_terminal: u64,
@@ -214,6 +216,7 @@ impl Default for Profile {
             size: 210,
             topmost: true,
             jobs: vec![],
+            projects: Default::default(),
             terminals: BTreeMap::new(),
             current: None,
             facts: vec![],
@@ -443,7 +446,7 @@ impl Store {
         data.threshold = data.threshold.clamp(0.35, 0.85);
         data.pause_ms = data.pause_ms.clamp(300, 3000);
         data.speed = data.speed.clamp(70, 150);
-        for j in &mut data.jobs {
+        for j in data.all_jobs_mut() {
             // No live approval survives a relaunch. An already approved
             // operation may have completed just before an interruption.
             match j.status {

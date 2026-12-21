@@ -68,7 +68,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
     let tool = Tool::parse(&answer)?;
     if tool.read_only() {
         req.step("Reading locally");
-        let result = tool.run(&req.root, &req.job.cwd, &req.cancel)?;
+        let result = req.in_workspace(|root| tool.run(root, &req.job.cwd, &req.cancel))?;
         trace.push(format!("Local result only. {tool:?}"));
         return Ok(Outcome::Reply(result));
     }

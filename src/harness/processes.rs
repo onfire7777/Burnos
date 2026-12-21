@@ -6,19 +6,24 @@ use super::*;
 /// the last worker must be allowed to drop its process group before the
 /// main thread exits. Stopped commands still count until cleanup finishes.
 pub(super) struct Workers {
-    lifetime: Option<Sender<()>>,
+    lifetime: Option<Arc<Sender<()>>>,
     closed: Receiver<()>,
 }
 impl Default for Workers {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
-            lifetime: Some(tx),
+            lifetime: Some(Arc::new(tx)),
             closed: rx,
         }
     }
 }
 impl Workers {
+    pub(super) fn active(&self) -> bool {
+        self.lifetime
+            .as_ref()
+            .is_some_and(|w| Arc::strong_count(w) > 1)
+    }
     pub(super) fn spawn(&self, run: impl FnOnce() + Send + 'static) {
         let token = self.lifetime.clone();
         std::thread::spawn(move || {

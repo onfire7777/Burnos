@@ -127,7 +127,7 @@ impl Pending {
     }
 
     const COLORS: [&str; 8] = [
-        "amber", "blue", "green", "silver", "yellow", "red", "orange", "purple",
+        "amber", "blue", "green", "pink", "yellow", "red", "orange", "purple",
     ];
     fn fresh_words(last: &str) -> String {
         use std::hash::{BuildHasher, RandomState};
@@ -337,24 +337,27 @@ mod tests {
         for a in Pending::COLORS {
             for b in Pending::COLORS {
                 review.words = format!("confirm {a} {b}");
-                let sample = synth.render(&format!("Confirm {a} {b}."), 0, 100)?;
-                let pcm = sample
-                    .samples
-                    .iter()
-                    .map(|s| *s as f32 / 32768.)
-                    .collect::<Vec<_>>();
-                let mut room = vec![0.; 8000];
-                room.extend(telmo::resample::resample(&pcm, sample.sample_rate, 16000));
-                room.resize(room.len() + 24000, 0.);
-                gate.reset();
-                let mut phrases = vec![];
-                for chunk in room.chunks(320) {
-                    if let Some(clip) = gate.push(chunk, profile.threshold, profile.pause_ms) {
-                        phrases.push(speech::recognize(&model, &clip, None, false)?);
+                // Both the punctuated and continuous deliveries occur in voice replays.
+                for phrase in [format!("Confirm {a} {b}."), review.words.clone()] {
+                    let sample = synth.render(&phrase, 0, 100)?;
+                    let pcm = sample
+                        .samples
+                        .iter()
+                        .map(|s| *s as f32 / 32768.)
+                        .collect::<Vec<_>>();
+                    let mut room = vec![0.; 8000];
+                    room.extend(telmo::resample::resample(&pcm, sample.sample_rate, 16000));
+                    room.resize(room.len() + 24000, 0.);
+                    gate.reset();
+                    let mut phrases = vec![];
+                    for chunk in room.chunks(320) {
+                        if let Some(clip) = gate.push(chunk, profile.threshold, profile.pause_ms) {
+                            phrases.push(speech::recognize(&model, &clip, None, false)?);
+                        }
                     }
-                }
-                if phrases.len() != 1 || !review.matches_confirmation(&normal(&phrases[0])) {
-                    errors.push((review.words.clone(), phrases));
+                    if phrases.len() != 1 || !review.matches_confirmation(&normal(&phrases[0])) {
+                        errors.push((phrase, phrases));
+                    }
                 }
             }
         }

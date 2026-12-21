@@ -27,6 +27,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Show voices” · “Preview Bella” · “Keep this voice” | Hear one of the eleven original neural voices before saving a change. |
 | “Open settings” · “Set volume to fifty” | Change the local voice or orb and see the result. |
 | “Show controls” · “Click control two” | [Choose a button by voice](docs/v2/DESKTOP.md). Review the exact match in the current window. |
+| “Browse Documents” · “Use folder one” | [Choose a project](docs/v2/PROJECTS.md) by voice. Switch back with “Use private workspace”. |
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |
 | “Watch the terminal” · “Read the last lines” · “Stop terminal one” | [Follow live output](docs/v2/TERMINAL.md) from an approved command or interrupt it. |
 | “Start two local agents, one to count files and one to list files” | [Track both workers](docs/v2/TASKS.md) by number. Try “Read the first agent” and “What did the other agent find?” |

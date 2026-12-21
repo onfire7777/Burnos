@@ -618,6 +618,11 @@ pub fn preview(dir: &Path) -> Result<()> {
             "Captain. Every local answer. Short answers.",
         ),
         ("controls", Card::Desktop, "Review · Calendar"),
+        (
+            "folders",
+            Card::Project,
+            "Use folder one or open folder one",
+        ),
         ("process", Card::Terminal, "Task 4 running in terminal 1."),
         ("answer", Card::Caption, "The last test passed."),
         (
@@ -629,6 +634,18 @@ pub fn preview(dir: &Path) -> Result<()> {
         let mut r = Reply::new(card, text);
         use crate::{harness::ModelRow, models::Selection};
         r.view = match card {
+            Card::Project => View::Folders(crate::harness::FolderPage {
+                title: "Folders",
+                location: "Documents".into(),
+                first: 1,
+                total: 3,
+                names: vec![
+                    "Demo".into(),
+                    "Release notes".into(),
+                    "Voice experiments".into(),
+                ],
+                hint: "Say “Open folder 1” or “Use folder 1”".into(),
+            }),
             Card::Task => {
                 use crate::{
                     harness::{TaskPage, TaskRow},

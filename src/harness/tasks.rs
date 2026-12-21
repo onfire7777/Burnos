@@ -104,18 +104,7 @@ impl Harness {
         }
         let p = self.profile();
         let first = p.next_id;
-        let needed = p.jobs.len().saturating_add(2).saturating_sub(100);
-        let removable = p
-            .jobs
-            .iter()
-            .filter(|j| {
-                matches!(
-                    j.status,
-                    Status::Failed | Status::Finished | Status::Cancelled
-                )
-            })
-            .count();
-        if first.checked_add(2).is_none() || removable < needed {
+        if first.checked_add(2).is_none() || !p.can_add_jobs(2) {
             return Err("I don't have space for two tasks. No agents started.".into());
         }
         if goals.iter().any(|g| {

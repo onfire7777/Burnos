@@ -71,6 +71,27 @@ impl Painter {
         s
     }
 
+    fn numbered(&self, s: &mut Surface, location: &str, first: usize, labels: &[String]) {
+        let window = fit(self.face, location, 14., W - EDGE * 2.);
+        draw(self.face, s, &window, [EDGE, 67.], 14., DIM);
+        for (i, label) in labels.iter().enumerate() {
+            let y = 103. + 37. * i as f32;
+            s.rect([EDGE, y - 18., 31., 25.], 7., [34, 53, 78], 255);
+            let number = (first + i).to_string();
+            let size = if number.len() > 2 { 12. } else { 14. };
+            draw(
+                self.mono,
+                s,
+                &number,
+                [EDGE + 15.5 - width(self.mono, &number, size) / 2., y],
+                size,
+                ICE,
+            );
+            let value = fit(self.face, label, 16., W - EDGE * 2. - 45.);
+            draw(self.face, s, &value, [EDGE + 44., y], 16., WHITE);
+        }
+    }
+
     pub(super) fn panel(&self, reply: &Reply, scale: f32) -> Option<Surface> {
         match &reply.view {
             View::Facts { rows, hint } => {
@@ -194,24 +215,29 @@ impl Painter {
                     36. + page.labels.len() as f32 * 37.,
                     &footer,
                 );
-                let window = fit(self.face, &page.window, 14., W - EDGE * 2.);
-                draw(self.face, &mut s, &window, [EDGE, 67.], 14., DIM);
-                for (i, label) in page.labels.iter().enumerate() {
-                    let y = 103. + 37. * i as f32;
-                    s.rect([EDGE, y - 18., 31., 25.], 7., [34, 53, 78], 255);
-                    let number = (page.first + i).to_string();
-                    let size = if number.len() > 2 { 12. } else { 14. };
-                    draw(
-                        self.mono,
-                        &mut s,
-                        &number,
-                        [EDGE + 15.5 - width(self.mono, &number, size) / 2., y],
-                        size,
-                        ICE,
-                    );
-                    let value = fit(self.face, label, 16., W - EDGE * 2. - 45.);
-                    draw(self.face, &mut s, &value, [EDGE + 44., y], 16., WHITE);
-                }
+                self.numbered(&mut s, &page.window, page.first, &page.labels);
+                Some(s)
+            }
+            View::Folders(page) => {
+                let aside = if page.names.is_empty() {
+                    "No matches".to_owned()
+                } else {
+                    format!(
+                        "{}–{} of {}",
+                        page.first,
+                        page.first + page.names.len() - 1,
+                        page.total
+                    )
+                };
+                let mut s = self.sheet(
+                    scale,
+                    page.title,
+                    &aside,
+                    ICE,
+                    36. + page.names.len() as f32 * 37.,
+                    &page.hint,
+                );
+                self.numbered(&mut s, &page.location, page.first, &page.names);
                 Some(s)
             }
             View::Process {

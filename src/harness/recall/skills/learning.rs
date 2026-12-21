@@ -231,7 +231,7 @@ impl Harness {
                 digest,
             },
         );
-        Ok(self.review(Action::SavedSkill(call), summary))
+        Ok(self.review(Action::SavedSkill(call), self.in_project(summary)))
     }
     pub(super) fn run_terminal_skill(
         &mut self,

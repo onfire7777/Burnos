@@ -8,7 +8,7 @@ The image uses a sample result from the Rust renderer. Run `cargo run --locked -
 
 ## Check a project
 
-Open BurnOS with `BURNOS_WORKSPACE` set to a trusted project folder. By default the app uses its own private workspace. A terminal remembers a working directory and the most recent output. “List files” and “Change folder” use built-in Rust tools. No interactive shell is running in the background.
+Say **“Browse Documents”**, then **“Use folder one”** to [select a trusted project](PROJECTS.md). Check the location before confirming. A development launch can also set `BURNOS_WORKSPACE`. By default the app uses its own private workspace. A terminal remembers a working directory and the most recent output. “List files” and “Change folder” use built-in Rust tools. No interactive shell is running in the background.
 
 | Say | Result |
 |---|---|

@@ -19,6 +19,7 @@ pub enum View {
         total: usize,
     },
     Controls(crate::desktop::Controls),
+    Folders(FolderPage),
     Tasks(TaskPage),
     Process {
         task: u64,
@@ -32,6 +33,16 @@ pub enum View {
         selected: usize,
         preview: Option<usize>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderPage {
+    pub title: &'static str,
+    pub location: String,
+    pub first: usize,
+    pub total: usize,
+    pub names: Vec<String>,
+    pub hint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

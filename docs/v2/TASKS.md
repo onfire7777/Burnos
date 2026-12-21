@@ -28,6 +28,8 @@ The worker receives only your question and the selected outputs. Long results co
 
 ## What runs
 
+Say **“Show project”** to check where tasks will run. Each [project folder](PROJECTS.md) has its own task results, working directories and terminals. A folder change closes the current task selection.
+
 When a single agent request matches a saved skill, say **“Review skill one”** to inspect it or **“Skip skills”** to continue with your original request. [Skill discovery](MEMORY.md#find-a-skill-for-a-local-task) runs only for eligible local tasks.
 
 - **Two independent goals.** “Start two agents, one to … and one to …” follows the selected agent route. Include “local” to keep both on the device. Direct workspace reads always run locally. Each worker receives only its own goal. Independent file reads can run at the same time. A shared local language model processes one request at a time, giving foreground conversation [priority](LATENCY.md#voice-priority-during-agent-work).

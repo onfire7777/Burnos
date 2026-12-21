@@ -220,7 +220,7 @@ impl Harness {
                 self.memory.skills = Default::default();
                 self.memory.sources.clear();
                 self.readback = None;
-                for j in &mut self.data().jobs {
+                for j in self.data().all_jobs_mut() {
                     if j.skill.as_ref().is_some_and(|s| s.id == skill.id) {
                         j.skill = None;
                         j.evidence.retain(|e| !e.starts_with("Mnemosyne skill “"));

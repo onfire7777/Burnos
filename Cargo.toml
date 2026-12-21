@@ -33,7 +33,7 @@ frink-inference = { version = "=0.80.0", default-features = false }
 libc = "0.2.192"
 objc2 = "0.6.5"
 block2 = "=0.6.2"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry", "NSRange", "NSData", "NSDate", "NSObjCRuntime", "objc2-core-foundation", "block2", "NSURLSession", "NSURLRequest", "NSURLResponse", "NSURL", "NSError", "NSOperation", "NSHTTPCookieStorage", "NSURLCredentialStorage", "NSURLCache"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSPathUtilities", "NSArray", "NSGeometry", "NSRange", "NSData", "NSDate", "NSObjCRuntime", "objc2-core-foundation", "block2", "NSURLSession", "NSURLRequest", "NSURLResponse", "NSURL", "NSError", "NSOperation", "NSHTTPCookieStorage", "NSURLCredentialStorage", "NSURLCache"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 matrixmultiply = "0.3.11"
@@ -47,7 +47,7 @@ windows-sys = { version = "0.101.0", features = [
   "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_Networking_WinHttp",
   "Win32_System_Threading", "Win32_System_Pipes", "Win32_UI_Controls", "Win32_System_Memory",
   "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Credentials",
-  "Win32_System_Com", "Win32_UI_Accessibility"
+  "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_Shell", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"
 ] }
 
 [profile.release]

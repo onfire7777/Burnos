@@ -79,6 +79,7 @@ impl App {
             Card::Welcome
             | Card::Settings
             | Card::Models
+            | Card::Project
             | Card::Cloud
             | Card::Error
             | Card::Microphone

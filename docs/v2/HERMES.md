@@ -27,6 +27,7 @@ On Apple silicon, isolated source archives of BurnOS passed **15 of 15** library
 
 | Evidence through `5f58a65` | Remaining proof for the target scenario |
 |---|---|
+| [Project folders](PROJECTS.md) support spoken browsing, reviewed selection, recent entries and separate terminal and task histories. | Worktrees, pane focus, session takeover and cross-computer project sync are outside these checks. |
 | [Later terminal checks](TERMINAL.md) ran a real local Rust project using synthetic audio, followed live output, stopped a child process and verified the result of a fresh run. | Live microphone, interactive input, physical Windows and detached-process behavior. |
 | Text routed through the same command handler as a transcript opened and switched terminals. A confirmed `rustc --version` process produced output. A requested test run was cancelled before launch. | Spoken command and approval through a microphone, interactive terminal input, live output and process-tree cancellation on both systems. |
 | A reviewed note was written, read back and found by a worker. A redirected task rejected a stale result. Tests covered stop, restart, saved facts, profile separation and erasure. | A model choosing and completing multiple actions, isolated review by another model, evidence exchange and interrupted external effects. |

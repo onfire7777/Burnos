@@ -17,10 +17,7 @@ const MODELS: [(&str, &str); 5] = [
         "parakeet.pack",
         "a0deeb5ece236fda043fd669f8e1114832f7b0707f19041c85066bd5a51af848",
     ),
-    (
-        "qwen3.gguf",
-        "7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa",
-    ),
+    ("qwen3.gguf", burnos::models::BUILTIN_SHA256),
 ];
 fn copy_tree(src: &Path, out: &Path) -> Result<()> {
     fs::create_dir(out)?;

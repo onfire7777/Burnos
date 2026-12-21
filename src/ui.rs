@@ -326,6 +326,7 @@ impl Painter {
                 Terminal => "Say “Read the output” or “Close terminal”",
                 Voice => "Say “Open settings”",
                 Memory => "Say “What do you remember?”",
+                Models => "Try “Use chat model one” or “Show models”",
                 Conversation => "Say “Show conversations” or “New chat”",
                 Task => "Say “Review task” or “Show tasks”",
                 Skill => "Say “Show skills”",
@@ -432,6 +433,16 @@ pub fn preview(dir: &Path) -> Result<()> {
             "Task 2. Run cargo test --locked in terminal 1, workspace/? The project will have your account's access.\nSay confirm silver blue, or cancel.",
         ),
         ("volume", Card::Volume, "Volume 72 percent."),
+        (
+            "models",
+            Card::Models,
+            "1. Built-in Qwen3 0.6B  ·  523 MB\n2. Qwen3 1.7B  ·  1.4 GB\n3. Qwen3 8B  ·  5.2 GB\nSay “Use agent model 2”.",
+        ),
+        (
+            "memory",
+            Card::Conversation,
+            "Conversation 1  ·  4 of 16 turns\nMnemosyne for chats and saves\nSay “short context”, “standard context” or “extended context”.",
+        ),
         (
             "terminal",
             Card::Terminal,

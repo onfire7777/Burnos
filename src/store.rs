@@ -116,6 +116,8 @@ pub struct Profile {
     pub device: Option<String>,
     pub input_off: bool,
     pub muted: bool,
+    pub chat_model: crate::models::Selection,
+    pub agent_model: crate::models::Selection,
     pub skill_pins: BTreeMap<String, String>,
 }
 impl Default for Profile {
@@ -149,6 +151,8 @@ impl Default for Profile {
             device: None,
             input_off: false,
             muted: false,
+            chat_model: Default::default(),
+            agent_model: Default::default(),
             skill_pins: BTreeMap::new(),
         }
     }
@@ -362,7 +366,7 @@ impl Store {
                 j.progress = "Interrupted during the last session".into();
             }
         }
-        for name in ["workspace", "skills"] {
+        for name in ["workspace", "skills", "models"] {
             private_dir(&dir.join(name))?;
         }
         Ok(Self {

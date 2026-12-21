@@ -34,6 +34,7 @@ pub mod harness;
 pub mod kokoro;
 mod mcp;
 pub mod memory;
+pub mod models;
 pub mod orb;
 pub mod phonemes;
 pub mod platform;

@@ -1,5 +1,6 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
 mod conversation;
+mod model_picker;
 mod personal;
 pub(crate) use personal::declarative as is_statement;
 mod recall;
@@ -18,7 +19,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender, SyncSender},
+        mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
 };
@@ -28,6 +29,7 @@ pub enum Card {
     Welcome,
     Caption,
     Settings,
+    Models,
     Voice,
     Volume,
     Privacy,
@@ -49,6 +51,7 @@ impl Card {
             Self::Welcome => "Welcome to BurnOS",
             Self::Caption => "BurnOS",
             Self::Settings => "Voice settings",
+            Self::Models => "Local models",
             Self::Voice => "Voice",
             Self::Volume => "Volume",
             Self::Privacy => "Local mode",
@@ -129,7 +132,8 @@ pub struct Harness {
     pub last_page: usize,
     tx: Sender<Event>,
     rx: Receiver<Event>,
-    model: SyncSender<Request>,
+    model: brain::Dispatcher,
+    picker: model_picker::Picker,
     running: BTreeMap<u64, Cancel>,
     pending: Option<Pending>,
     undo: Option<Edit>,
@@ -160,6 +164,7 @@ impl Harness {
             return Err("Select a working folder, not an entire drive".into());
         }
         let (tx, rx) = mpsc::channel();
+        let library = crate::models::Library::new(model, &store.dir);
         Ok(Self {
             memory: recall::Recall::default(),
             session: brain::window::Window::default(),
@@ -167,7 +172,8 @@ impl Harness {
             input_off: store.data.input_off,
             muted: store.data.input_off || store.data.muted,
             store,
-            model: brain::start(model),
+            model: brain::start(library.clone()),
+            picker: model_picker::Picker::new(library),
             tx,
             rx,
             running: BTreeMap::new(),
@@ -191,7 +197,7 @@ impl Harness {
         &self.store.data
     }
     pub fn busy(&self) -> bool {
-        !self.running.is_empty() || self.memory.busy()
+        !self.running.is_empty() || self.memory.busy() || self.picker.busy()
     }
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -239,6 +245,7 @@ impl Harness {
         Ok(())
     }
     pub fn hard_stop(&mut self) -> Reply {
+        self.picker.cancel();
         self.session.clear();
         self.memory.interrupt();
         self.preview_voice = None;
@@ -267,6 +274,7 @@ impl Harness {
         Reply::silent(Card::Caption, "Stopped")
     }
     pub(crate) fn close_input(&mut self, persist: bool) -> Result<()> {
+        self.picker.cancel();
         self.session.clear();
         self.input_off = true;
         self.muted = true;
@@ -302,6 +310,7 @@ impl Harness {
     }
 
     pub fn toggle(&mut self) -> Reply {
+        self.picker.cancel();
         self.bump_speech();
         self.pending = None;
         self.muted = !self.muted;
@@ -433,6 +442,11 @@ impl Harness {
         let cancel = Arc::new(AtomicBool::new(false));
         self.running.insert(id, cancel.clone());
         let req = Request {
+            model: if job.role == Role::Talk {
+                self.profile().chat_model.clone()
+            } else {
+                self.profile().agent_model.clone()
+            },
             session: (job.role == Role::Talk).then(|| self.session.lease()),
             recollection: self.lookup(&job, &cancel),
             job: job.clone(),
@@ -482,11 +496,8 @@ impl Harness {
                 };
                 req.finish(result, vec![format!("Workspace read: {task}")])
             });
-        } else if let Err(e) = self.model.try_send(req) {
-            match e {
-                mpsc::TrySendError::Full(r) | mpsc::TrySendError::Disconnected(r) => r,
-            }
-            .finish(Err("Model queue unavailable".into()), vec![]);
+        } else {
+            self.model.submit(req);
         }
         Ok(match job.role {
             Role::Talk => Reply::silent(Card::Caption, "Thinking"),
@@ -628,6 +639,11 @@ impl Harness {
         {
             self.pending = None;
             return Some(Reply::silent(Card::Approval, "Request expired"));
+        }
+        match self.poll_models() {
+            Ok(None) => {}
+            Ok(reply) => return reply,
+            Err(e) => return Some(Reply::error(e)),
         }
         match self.poll_memory() {
             Ok(None) => {}
@@ -1224,7 +1240,7 @@ impl Harness {
                 return Ok(Some(Reply {
                     card: Card::Settings,
                     text: format!(
-                        "{name}  ·  Volume {}%  ·  Speed {}%\nPause {} ms  ·  Orb {}\nSay “show voices” or “microphone settings”.",
+                        "{name}  ·  Volume {}%  ·  Speed {}%\nPause {} ms  ·  Orb {}\nSay “show models”, “show voices” or “microphone settings”.",
                         p.volume, p.speed, p.pause_ms, p.size
                     ),
                     spoken: speaker::SETTINGS.into(),
@@ -1649,6 +1665,15 @@ impl Harness {
         if !self.muted && self.awake && !self.dictating && !line.is_empty() {
             self.memory.turn += 1;
         }
+        if !line.is_empty() && self.picker.busy() {
+            self.picker.cancel();
+            if matches!(
+                line.as_str(),
+                "cancel" | "never mind" | "nevermind" | "cancel model change"
+            ) {
+                return Reply::new(Card::Models, "Cancelled. Your models haven't changed.");
+            }
+        }
         let reply = self.route(&line, raw).unwrap_or_else(Reply::error);
         if !reply.text.is_empty()
             && !matches!(reply.card, Card::Approval | Card::Credential | Card::Error)
@@ -1929,6 +1954,9 @@ impl Harness {
             return Ok(Reply::quiet());
         }
         if let Some(r) = self.settings(line)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.model_command(line)? {
             return Ok(r);
         }
         if let Some(r) = self.conversation_command(line)? {
@@ -2348,8 +2376,8 @@ mod tests {
         })
     }
     fn model_review(h: &mut Harness, json: &str) -> Result<Reply> {
-        let (tx, _rx) = mpsc::sync_channel(8);
-        h.model = tx;
+        let _rx;
+        (h.model, _rx) = brain::Dispatcher::dormant();
         let _ = h.new_job("model request", Role::Agent, None, String::new())?;
         let job = h.profile().jobs.last().unwrap();
         let event = Event::Propose {

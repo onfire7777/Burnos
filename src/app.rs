@@ -65,9 +65,12 @@ impl App {
         }
         let seconds = match r.card {
             Card::Approval if self.h.has_pending() => 31,
-            Card::Welcome | Card::Settings | Card::Error | Card::Microphone | Card::Credential => {
-                30
-            }
+            Card::Welcome
+            | Card::Settings
+            | Card::Models
+            | Card::Error
+            | Card::Microphone
+            | Card::Credential => 30,
             Card::Terminal | Card::Task | Card::Note => 18,
             _ => (r.text.chars().count() / 12 + 3).clamp(4, 20),
         };

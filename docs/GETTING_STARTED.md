@@ -37,6 +37,8 @@ cargo run --release --locked --bin burnos -- replay test-profile models/qwen3.gg
 
 ## Local model data
 
+For optional local chat and agent choices, see [choosing models by voice](v2/MODELS.md). The following steps prepare the bundled defaults.
+
 Keep models outside Git. The [model checksums](../src/bin/package.rs), [speech source checks](../src/speech.rs) and [dependency and data notes](v2/DEPENDENCIES.md) define the inputs. To prepare the recognition pack from NVIDIA’s [pinned model revision](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/tree/541d1f99c6b0c3cd0b11a95167540bb8edefd82b), put `parakeet-tdt-0.6b-v3.q8_0.gguf` and `tokenizer.json` into `models`. Use a fresh output path.
 
 ```sh

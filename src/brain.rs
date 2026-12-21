@@ -1,11 +1,13 @@
 //! A resident, CPU-only decoder. No local server and no automatic network fallback.
 //! An agent can propose actions. Only the owner of the active turn can authorize them.
+mod dispatch;
 pub(crate) mod window;
 use crate::{
     Result,
     store::{Dialogue, Job, Role},
     tools::{self, Cancel, clip},
 };
+pub(crate) use dispatch::{Dispatcher, start};
 use frink_inference::{
     core::cache::KvCache,
     gguf::GgufFile,
@@ -19,11 +21,7 @@ use serde::Deserialize;
 use std::{
     cell::OnceCell,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::Ordering,
-        mpsc::{self, Sender, SyncSender},
-    },
+    sync::{Arc, atomic::Ordering, mpsc::Sender},
     time::{Duration, Instant},
 };
 
@@ -104,12 +102,20 @@ impl Brain {
         if data.metadata_str("general.architecture") != Some("qwen3") {
             return Err("Select a dense Qwen3 GGUF".into());
         }
-        let tokens = GgufBpeTokenizer::from_gguf(&data)?;
-        let stop = StopTokens::from_gguf(&data);
         let mut config = ModelConfig::from_gguf(&data)?;
-        if config.n_layers > 64 || config.hidden_dim > 32768 || config.vocab_size > 200000 {
+        if !(1..=64).contains(&config.n_layers)
+            || !(256..=8192).contains(&config.hidden_dim)
+            || !(1..=64).contains(&config.n_heads)
+            || !(1..=config.n_heads).contains(&config.n_kv_heads)
+            || !(32..=256).contains(&config.head_dim)
+            || config.v_head_dim() != config.head_dim
+            || !(1..=200_000).contains(&config.vocab_size)
+        {
             return Err("Unsupported model dimensions".into());
         }
+        let tokens = GgufBpeTokenizer::from_gguf(&data)?;
+        let stop = StopTokens::from_gguf(&data);
+        drop(data);
         config.apply_runtime_context(MAX_INPUT);
         let model = Decoder::from_gguf(path, config)?;
         Ok(Self {
@@ -367,6 +373,7 @@ pub enum Event {
 }
 
 pub struct Request {
+    pub(crate) model: crate::models::Selection,
     pub(crate) session: Option<window::Lease>,
     pub job: Job,
     pub context: String,
@@ -549,40 +556,6 @@ fn work(model: &Brain, req: &Request, trace: &mut Vec<String>) -> Result<Outcome
         ));
     }
     Err("Step budget reached".into())
-}
-
-pub fn start(path: PathBuf) -> SyncSender<Request> {
-    let (tx, rx) = mpsc::sync_channel::<Request>(4);
-    std::thread::spawn(move || {
-        let mut brain = None;
-        while let Ok(req) = rx.recv() {
-            if req.check().is_err() {
-                continue;
-            }
-            let mut trace = Vec::new();
-            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->Result<Outcome>{
-                if brain.is_none(){
-                    req.step("Loading local model");
-                    if !path.is_file(){return Err("Local chat model missing. Voice controls and tools still work. Say open settings.".into())}
-                    brain=Some(Brain::load(&path)?);
-                }
-                work(brain.as_ref().unwrap(),&req,&mut trace)
-            })).unwrap_or_else(|_|{brain=None;Err("Local inference stopped unexpectedly".into())});
-            match result {
-                Ok(Outcome::Review(tool)) => {
-                    let _ = req.events.send(Event::Propose {
-                        id: req.job.id,
-                        run: req.job.run,
-                        tool,
-                        trace,
-                    });
-                }
-                Ok(Outcome::Reply(answer)) => req.finish(Ok(answer), trace),
-                Err(e) => req.finish(Err(e), trace),
-            }
-        }
-    });
-    tx
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 |---|---|
 | “Show context” · “New conversation” | Check this chat’s window or start fresh. |
 | “Show conversations” · “Resume conversation one” | Switch to an earlier retained chat. “What did I ask first?” repeats your own words. |
+| “Show models” · “Use agent model two” | [Choose local models](docs/v2/MODELS.md) separately for chat and agent work. |
 | “Show voices” · “Preview Bella” · “Keep this voice” | Hear one of the eleven original neural voices before saving a change. |
 | “Open settings” · “Set volume to fifty” | Change the local voice or orb and see the result. |
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |
@@ -33,7 +34,7 @@ Click to mute, double-click to stop, or drag to move. Muting leaves a local list
 
 This is an **alpha** in the existing Burnos repository. Both desktop targets use [one Cargo workspace](Cargo.toml). The native Mac app has run with microphone onboarding on Apple silicon. The Windows x64 app has been cross-compiled and inspected on a Mac. Physical Windows audio, input, DPI changes and installation still need a Windows run.
 
-The offline loop supports local speech, a dense Qwen3 GGUF, workspace tools, [Mnemosyne memory](docs/v2/MEMORY.md) and task controls. A model can propose a change. The app owns the decision to apply it. Tool scope, provider support, voice fidelity and platform checks are still evolving. The [migration cases](docs/v2/LEGACY.md) and [research inventory](docs/v2/SOURCES.md) distinguish implemented behavior from planned work.
+The offline loop supports local speech, dense Qwen3 GGUF models, workspace tools, [Mnemosyne memory](docs/v2/MEMORY.md) and task controls. A model can propose a change. The app owns the decision to apply it. Tool scope, provider support, voice fidelity and platform checks are still evolving. The [migration cases](docs/v2/LEGACY.md) and [research inventory](docs/v2/SOURCES.md) distinguish implemented behavior from planned work.
 
 - [Conversations, recall, sources and erasure](docs/v2/MEMORY.md) · The packaged Mnemosyne service is the sole non-Rust runtime exception.
 - [Architecture](docs/ARCHITECTURE.md) and [Rust dependency review](docs/v2/DEPENDENCIES.md)

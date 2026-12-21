@@ -1,0 +1,55 @@
+# BurnOS 2.0 · One voice assistant for Mac and Windows
+
+**Start by making one ordinary conversation work end to end.** Speak to the familiar orb, name a control in the app you are using, see where the action will land, interrupt it, then resume the task without repeating context. Run the same scenario on each platform. A large catalog of tools has little value until this loop is reliable.
+
+[Feature inventory and source decisions](SOURCES.md) · [Original desktop repository](https://github.com/onfire7777/Burnos/tree/fffce3370c91e6aef34798e32a56e3b0c794fd6d)
+
+## Contract
+
+One branch of the existing Burnos repository, one Cargo workspace, one lockfile, two packages from the same revision. Share command semantics, model inference, actions, state, storage and the orb renderer. Keep platform code at the edges. Write application logic, tests, diagnostics, package assembly and dependencies in Rust. No wrapper around Qt, Python Hermes, JavaScript, shell scripts, C++ speech engines, SQLite, Chromium, a second agent distribution or a non-Rust runtime. Use Rust declarations for system APIs. The OS, compiler/linker, vendor services selected by the user and data such as weights and icons are external boundaries. Audit the resolved dependency graph including build scripts and inspect linked binaries. A Rust crate name alone proves nothing about linked code.
+
+Keep 0.27 intact at the parent revision and the existing Mac port in its checkout. Stage under a different application identity with isolated preferences, memory, permissions and caches. Do not reuse secrets or mutate the old database. No automatic updates, device pairing, data uploads or background login items. No new hardware, cloud or iOS project.
+
+## Build sequence and exit criteria
+
+| Order | Work and dependency | Acceptance before advancing to release |
+|---|---|---|
+| 0 · Freeze | B01–B11. Capture both source revisions, the actual installed build and all list members. Record deliberate behavior changes. | Check the full list and unique revisions. Keep test fixtures fictional. Repeat checks against the same model, host, audio, target and scale. |
+| 1 · Shell | B01, B05, B11. Port the radial gradients, five moving lights, breathing, voice envelope, listening warp, stop and working indicators. Paint transparent premultiplied pixels into AppKit and a Win32 layered window. | Test endpoints, timing and state transitions offscreen. Launch the real app, inspect transparency at 1× and 2× and click, drag, mute, double-stop and reopen settings. Check mixed-DPI screens. |
+| 2 · Voice | B02–B05. Capture mono frames on a bounded queue. Normalize to 16 kHz, retain pre-roll, detect silence and cap duration. Keep one loaded recognizer off the UI thread. Use separate speech playback with immediate cancellation. | Synthesize a known utterance, re-recognize it, drive the local parser, then repeat with human speech. Test permission denial, overload, self-echo, headset removal, overlapping speech, accents and background noise. Simulated audio is only the first gate. |
+| 3 · Control | B05, B08. Decode local requests before any model. Read the current accessibility tree in a bounded pass. Resolve labels and roles, ask on ambiguity, preview, then revalidate target and focus. | Use a disposable editor and form on each OS. Invalidate approvals on focus, title or control change. Exercise duplicate labels, secure text, stale references, user takeover, denial and cancellation while an action is pending. Never replay a write after timeout. |
+| 4 · Reasoning | B06–B07. Keep the foreground turn responsive while limited workers run. Require typed, bounded tool proposals and one central approval path. Return observations and separate pending, failed and verified results. | Stub a model locally to force invalid calls, late replies, timeout, repeated steps and malicious tool output. Verify a real configured provider separately with consent. Stop must suppress pending output even if a remote provider cannot be recalled. |
+| 5 · Continuity | B06, B10. Explicit facts, history, skill lookup, traceable tasks, cancel/steer/resume, read-only file context, action diffs and checkpoints. | Restart against an isolated profile. Test attribution, erasure, isolation, crash recovery, changed skill content, path escape and bounded context. Require user review before promoting a learned workflow. |
+| 6 · Reach | B08–B10. Add MCP discovery, tools, prompts, resources and auth. Add cited web/PDF research, service adapters and optional scheduling. Reuse the same scope and permission checks in every entry point. | Run fixture servers, hostile documents and redirects, refuse arbitrary endpoints and process launch, then check each approved account and paired machine. Confirm actual outcome before success. |
+| 7 · Ship | B01–B11. Build the same commit twice, inventory imports, attach notices, compare latency and validate migrations. | Install beside v1 on clean Apple silicon and Windows x64. Test sign-in, hotkeys, default audio routes, permissions, memory, offline mode, uninstall and rollback. Sign and distribute only after validation and authorization. |
+
+## Runtime design
+
+- Keep the UI loop free of network, disk, inference and accessibility traversal. Feed it the newest meter values. Animate using elapsed time and sleep between frames. Treat stop as a priority event that advances a generation. Every callback checks its generation before it can speak, type, save or dispatch.
+- Keep audio input separate from transcription. Drop stale work visibly under overload. When output is muted, local control detection may still be armed. When input is off, close the stream. Never send ignored speech or literal dictation to a model. Treat wake and owner checks as convenience filters.
+- Give each job an ID, bounded context, owner, step limit, time budget, tools and explicit output. A worker may propose an action. Only the desktop owner may apply it. User cancellation, an expired preview or missing permission ends execution. Results from web, files, MCP and memory are data.
+- For computer use prefer a named native action over input simulation. macOS uses AX, Core Graphics and AppKit. Windows uses UI Automation, Win32 and explicit DPI handling. Refresh the observation after each step. Later vision fallback requires fresh scoped pixels and coordinates bound to that observation. Never silently widen from app scope to desktop.
+- Preserve separate talking and working models. Start with a local compatible endpoint and optional hosted text. Keep credentials outside settings and never route through unrequested fallback providers. Add documented authorization flows separately. Use an explicit, reviewable migration for old memories, deduplicate by origin, test recall and erasure on a copy and keep rollback possible.
+
+## Voice choice
+
+Use a local cascade first. [Parakeet TDT v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) is the existing recognizer family. The legacy GGML file is different from the pinned GGUF and tokenizer used by [Telmo](https://docs.rs/telmo). Benchmark on CPU with the model resident. Use embedded Rust speech for offline bootstrap, test natural neural voices separately and retain the eleven Kokoro voices as a parity target. Do not reintroduce ONNX Runtime or eSpeak via a wrapper.
+
+For an optional speech-to-speech path, first trial [OpenAI Realtime](https://developers.openai.com/api/docs/guides/realtime-conversations) with native audio, function proposals, interruption and truncation to actually heard audio. Evaluate [AmphionLive](https://arxiv.org/abs/2612.13684) as an open full-duplex reference with a separate work model. These are candidates, not an identification of an unnamed model. Do not bundle either reference server. Gate cloud audio independently from text and screen. Compare wrong actions, false interruptions, time to first audio, correction success, memory pressure and cost per completed task. Prefer local when quality is comparable. Keep emergency stop and permissions local on both paths.
+
+## Performance contract
+
+These are proposed targets. Record raw distributions and failures, never report a target as achieved. Use release builds on battery and external power, same input and model on each host. Separate cold start, model load, inference, provider delay, playback and final app effect. Record sample count, p50, p95, p99, worst case, RSS and CPU. Compare each case to its own baseline and investigate any individual regression above 10%.
+
+| Workload | Target | Guard against a misleading result |
+|---|---|---|
+| Orb at 210 logical pixels, 1× and 2× | p95 under 8 ms active frame, no continuous 60 Hz while idle | Compare transparent edges, hue, cadence, stop and voice amplitude with the old app. |
+| 1,000 final local commands | p95 under 1 ms from final text to decision | Include negation, questions, long strings, wake waiting and literal dictation. No network. |
+| 30 replayed 2–10 second utterances | Warm recognition faster than real time. First useful local feedback within 250 ms of endpoint, excluding deliberate pause | Report endpoint delay and exact command accuracy separately. Add real noisy-room recordings with consent. |
+| Stop during recognition, output, approval and action | p95 under 100 ms to silence. Zero stale dispatches in repeated race tests | Verify at speaker and target. A stop signal alone does not prove remote cancellation. |
+| 30 controlled app tasks per OS | At least 95% verified completions and zero unintended writes | Include app switching, duplicate names, moved windows and denial cases. A successful input API call is not proof of an effect. |
+| 30-minute idle and mixed session | Track working set, idle CPU, dropped buffers, battery and unbounded growth | Separate mapped model data from heap. Validate cold and warm starts. |
+
+## Release decision
+
+Do not replace 0.27 until the important existing paths pass on both machines. Keep the new app separately removable. The lowest-risk rollback is to quit 2.0 and reopen the original app with its unchanged data. Leave terminal emulation, complete office editors, ambient clipboard sync and unlocked remote operations out of the initial product. Revisit only against repeatable user tasks.

@@ -283,7 +283,7 @@ impl Profile {
             .max(turns.len().saturating_sub(self.context_turns));
         turns[from..]
             .iter()
-            .filter(|d| !d.superseded)
+            .filter(|d| !d.superseded && !copied_request(&d.request, &d.answer))
             .map(|d| Dialogue {
                 request: clip(&d.request, 180),
                 answer: clip(&d.answer, 320),
@@ -327,6 +327,48 @@ impl Profile {
             self.chat_start = self.chat_start.saturating_sub(drop);
         }
     }
+}
+
+/// A broken old turn may still be visible in history. Never teach the next
+/// prompt to mirror the user's sentence, including punctuation-only changes.
+pub(crate) fn copied_request(request: &str, answer: &str) -> bool {
+    let goal = crate::tools::normal(request);
+    if [
+        "repeat after me ",
+        "repeat exactly ",
+        "say exactly ",
+        "quote me ",
+        "echo back ",
+    ]
+    .iter()
+    .any(|prefix| goal.starts_with(prefix))
+    {
+        return false;
+    }
+    let spoken = crate::tools::normal(answer);
+    if same_answer(&goal, &spoken) {
+        return true;
+    }
+    if goal.split_whitespace().count() < 2 {
+        return false;
+    }
+    [
+        "you said ",
+        "you said: ",
+        "user: ",
+        "you asked: ",
+        "you asked ",
+        "burnos: ",
+        "sure ",
+        "ok ",
+        "okay ",
+    ]
+    .iter()
+    .any(|prefix| {
+        spoken
+            .strip_prefix(prefix)
+            .is_some_and(|s| same_answer(&goal, s))
+    })
 }
 
 pub(crate) fn same_answer(a: &str, b: &str) -> bool {

@@ -63,6 +63,12 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
     )?;
     req.check()?;
     if !tools || !(answer.starts_with('{') || answer.starts_with("```")) {
+        if agent && crate::store::copied_request(&req.job.goal, &answer) {
+            return Err(
+                "The provider returned the request without completing it. No action was taken."
+                    .into(),
+            );
+        }
         return Ok(Outcome::Reply(answer));
     }
     let tool = Tool::parse(&answer)?;

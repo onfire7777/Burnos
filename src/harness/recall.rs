@@ -299,6 +299,22 @@ impl Harness {
                 }]);
             }
             let mut reply = match answer {
+                Answer::EarlierAnswer(value) => {
+                    self.memory.sources.clear();
+                    self.memory.clear_selection();
+                    if let Some(quote) = value {
+                        self.memory.sources.push(quote.source());
+                        Reply::new(
+                            Card::Conversation,
+                            format!("I previously answered, “{}”", quote.words()),
+                        )
+                    } else {
+                        Reply::new(
+                            Card::Conversation,
+                            "I couldn't verify an earlier reply about that.",
+                        )
+                    }
+                }
                 Answer::VoicePreference(setting, hit) => self.describe_choice(setting, hit)?,
                 Answer::CurrentChoice(_) | Answer::ChangeChoice(_) => {
                     return Err("Unexpected preference receipt.".into());

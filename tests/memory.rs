@@ -1171,3 +1171,57 @@ fn voice_offers_an_agent_skill_before_running_any_step() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the isolated packaged service"]
+fn earlier_answer_uses_a_source_without_asking_the_model_or_learning_from_it() -> Result<()> {
+    use burnos::memory::{Client, Operation, Reply as MemoryReply};
+    let dir = ProfileDir::fresh("past-replies")?;
+    let service = Client::start(
+        std::env::var("BURNOS_TEST_MEMORY")?.into(),
+        dir.0.join("mnemosyne/memory"),
+    );
+    let request = service.request(Operation::Observe {
+        session: "voice-7".into(),
+        id: "prior-7".into(),
+        mentioned_at: "2026-11-25T18:00:00Z".into(),
+        request: "What can penguins do?".into(),
+        answer: "They can swim.".into(),
+    })?;
+    assert!(matches!(
+        request.recv_timeout(Duration::from_secs(15))??,
+        MemoryReply::Observed { .. }
+    ));
+    drop(service);
+    let mut h = dir.open(dir.0.join("absent"))?;
+    let r = hear(&mut h, "What did you tell me about penguins?");
+    assert_eq!(r.spoken, "I previously answered, “They can swim.”");
+    assert!(
+        hear(&mut h, "Show sources")
+            .text
+            .contains("BurnOS reply, 2026-11-25.")
+    );
+    assert!(
+        hear(&mut h, "What did you say about hedgehogs?")
+            .text
+            .contains("couldn't verify")
+    );
+    assert!(
+        hear(&mut h, "What did you say about penguins in this chat?")
+            .text
+            .contains("couldn't verify")
+    );
+    assert!(
+        !hear(&mut h, "What did I say about penguins?")
+            .text
+            .contains("They can swim.")
+    );
+    hear(&mut h, "Pause memory");
+    assert!(
+        hear(&mut h, "What did you say about penguins?")
+            .text
+            .contains("paused")
+    );
+    assert!(h.profile().jobs.is_empty() && h.profile().history.is_empty());
+    Ok(())
+}

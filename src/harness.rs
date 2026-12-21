@@ -1,4 +1,5 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
+mod applications;
 mod controls;
 mod conversation;
 mod foreground;
@@ -178,6 +179,7 @@ pub struct Harness {
     pub speech_epoch: u64,
     pub workspace: PathBuf,
     projects: projects::Picker,
+    applications: applications::Menu,
     readback: Option<reading::Pages>,
     replaying: bool,
     pub last_dictation: String,
@@ -238,6 +240,7 @@ impl Harness {
             task_board: None,
             workspace: root,
             projects,
+            applications: Default::default(),
             pending: None,
             last_challenge: String::new(),
             undo: None,
@@ -277,6 +280,7 @@ impl Harness {
         self.question.is_some()
             || !self.running.is_empty()
             || self.memory.busy()
+            || self.applications.busy()
             || self.projects.busy()
             || self.picker.busy()
             || self.providers.busy()
@@ -309,6 +313,7 @@ impl Harness {
         self.task_board = None;
         self.providers.cancel_prompt();
         self.picker.cancel();
+        self.applications.clear();
         self.projects.close();
         self.session.clear();
         self.memory.interrupt();
@@ -327,6 +332,7 @@ impl Harness {
     pub(crate) fn close_input(&mut self, persist: bool) -> Result<()> {
         self.providers.cancel_prompt();
         self.picker.cancel();
+        self.applications.clear();
         self.projects.close();
         self.session.clear();
         self.task_board = None;
@@ -367,6 +373,7 @@ impl Harness {
         self.task_board = None;
         self.providers.cancel_prompt();
         self.picker.cancel();
+        self.applications.clear();
         self.projects.close();
         self.bump_speech();
         let review = self.dismiss_review();
@@ -886,6 +893,11 @@ impl Harness {
         if let Some(reply) = self.poll_provider() {
             return Some(reply);
         }
+        match self.poll_applications() {
+            Ok(None) => {}
+            Ok(reply) => return reply,
+            Err(e) => return Some(Reply::error(e)),
+        }
         match self.poll_projects() {
             Ok(None) => {}
             Ok(reply) => return reply,
@@ -904,6 +916,7 @@ impl Harness {
         let occupied = occupied
             || self.in_conversation()
             || self.memory.busy()
+            || self.applications.busy()
             || self.projects.busy()
             || self.providers.connecting()
             || self.picker.busy();
@@ -1742,6 +1755,9 @@ impl Harness {
                 return Reply::new(Card::Credential, "Connection cancelled.");
             }
         }
+        if !line.is_empty() {
+            self.applications.cancel();
+        }
         if !line.is_empty() && self.projects.busy() {
             self.projects.close();
         }
@@ -1759,6 +1775,13 @@ impl Harness {
         if !line.is_empty() && !self.replaying && !matches!(reply.card, Card::Project | Card::Error)
         {
             self.projects.close();
+        }
+        if !line.is_empty()
+            && !matches!(reply.view, View::Apps(_))
+            && reply.card != Card::Error
+            && !self.applications.busy()
+        {
+            self.applications.clear();
         }
         if !line.is_empty() && !matches!(reply.view, View::Controls(_)) && reply.card != Card::Error
         {
@@ -2066,7 +2089,7 @@ impl Harness {
         ) {
             return Ok(Reply::new(
                 Card::Welcome,
-                "Try open a terminal, start a subagent to list files, remember that, open settings, read note, start dictation, or what are you working on. Say stop at any time.",
+                "Try open Discord, show apps, open a terminal, start a subagent to list files, remember that, open settings, read note, start dictation, or what are you working on. Say stop at any time.",
             ));
         }
         if matches!(line, "hide that" | "dismiss" | "close settings") {
@@ -2168,6 +2191,9 @@ impl Harness {
             return self.terminal(line);
         }
         if let Some(reply) = self.control_command(line, raw)? {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.application_command(line)? {
             return Ok(reply);
         }
         self.stop_chat()?;

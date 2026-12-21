@@ -1,0 +1,339 @@
+//! Direct foreground requests only. A model never receives the installed
+//! app list or a way to call the native launcher.
+use super::*;
+use crate::platform::applications::{App, Outcome, Request as AppRequest};
+
+const LIMIT: usize = 4;
+const CHANGED: &str = "Say show apps, then open app and its number.";
+
+#[derive(Default)]
+pub(super) struct Menu {
+    pending: Option<PendingApp>,
+    page: Option<Page>,
+}
+
+struct PendingApp {
+    stop: Cancel,
+    sent: Instant,
+    results: Receiver<Result<Outcome>>,
+}
+impl Drop for PendingApp {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+struct Page {
+    shown: Instant,
+    items: Vec<App>,
+    offset: usize,
+}
+
+impl Menu {
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn cancel(&mut self) {
+        self.pending = None;
+    }
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+    fn choices(&mut self) -> Result<&mut Page> {
+        self.page
+            .as_mut()
+            .filter(|p| p.shown.elapsed() < Duration::from_secs(90))
+            .ok_or(CHANGED.into())
+    }
+    pub fn page(&mut self, direction: Option<bool>) -> Result<Reply> {
+        let page = self.choices()?;
+        match direction {
+            Some(true) if page.offset + LIMIT >= page.items.len() => {
+                return Err(
+                    "That's the last app. Say previous apps or find apps for a name.".into(),
+                );
+            }
+            Some(true) => page.offset += LIMIT,
+            Some(false) => page.offset = page.offset.saturating_sub(LIMIT),
+            None => {}
+        }
+        let first = page.offset + 1;
+        let names = page
+            .items
+            .iter()
+            .skip(page.offset)
+            .take(LIMIT)
+            .map(|app| app.label.clone())
+            .collect::<Vec<_>>();
+        let hint = if page.offset + LIMIT < page.items.len() {
+            format!("Say “Open app {first}” or “More apps”")
+        } else {
+            format!("Say “Open app {first}” or “Cancel”")
+        };
+        let mut text = String::from("Installed apps.");
+        for (i, label) in names.iter().enumerate() {
+            text.push_str(&format!(" {}. {label}.", first + i));
+        }
+        text.push(' ');
+        text.push_str(&hint);
+        let mut r = Reply::new(Card::Desktop, text);
+        r.view = View::Apps(FolderPage {
+            title: "Applications",
+            location: "On this computer".into(),
+            total: page.items.len(),
+            first,
+            names,
+            hint,
+        });
+        if direction.is_some() {
+            page.shown = Instant::now();
+        }
+        Ok(r)
+    }
+}
+
+fn open_request(line: &str) -> Option<&str> {
+    let line = commands::polite(line);
+    if line.starts_with("open source ") || line.starts_with("open ended ") {
+        return None;
+    }
+    let name = suffix(
+        line,
+        &[
+            "open up ",
+            "open ",
+            "launch ",
+            "switch to ",
+            "bring up ",
+            "start the app ",
+            "start app ",
+        ],
+    )
+    .or_else(|| line.strip_prefix("bring ")?.strip_suffix(" to the front"))?;
+    let name = name.strip_suffix(" for me").unwrap_or(name);
+    let name = name.strip_prefix("the ").unwrap_or(name);
+    let name = name
+        .strip_prefix("application ")
+        .or_else(|| name.strip_prefix("app "))
+        .unwrap_or(name);
+    Some(name.strip_suffix(" app").unwrap_or(name))
+}
+
+impl Harness {
+    pub(super) fn application_command(&mut self, line: &str) -> Result<Option<Reply>> {
+        let plain = commands::polite(line);
+        let request = if matches!(
+            plain,
+            "show apps"
+                | "show my apps"
+                | "show installed apps"
+                | "list apps"
+                | "list applications"
+                | "show applications"
+                | "what apps can you open"
+        ) {
+            AppRequest::Find(String::new())
+        } else if matches!(plain, "more apps" | "next apps" | "previous apps") {
+            return self
+                .applications
+                .page(Some(plain != "previous apps"))
+                .map(Some);
+        } else if let Some(q) = suffix(
+            plain,
+            &[
+                "find apps for ",
+                "find application ",
+                "search apps for ",
+                "find app ",
+            ],
+        ) {
+            AppRequest::Find(q.to_owned())
+        } else if let Some(name) = open_request(plain) {
+            if name.is_empty()
+                || name.len() > 110
+                || name.contains(['/', '\\', ':', ';', '&', '|', '<', '>', '"', '\u{60}', '$'])
+                || name.split_whitespace().any(|s| {
+                    s.starts_with('-')
+                        || matches!(
+                            s,
+                            "then" | "and" | "http" | "https" | "sudo" | "run" | "execute"
+                        )
+                })
+            {
+                return Err(
+                    "Say the name of one installed app, without a file, link or extra action."
+                        .into(),
+                );
+            }
+            if let Some(n) = number(name.trim_start_matches("number "))
+                && (plain.contains("app ") || plain.contains("application "))
+            {
+                let page = self.applications.choices()?;
+                let i = (n as usize)
+                    .checked_sub(1)
+                    .filter(|i| *i >= page.offset && *i < page.offset + LIMIT)
+                    .ok_or(CHANGED)?;
+                AppRequest::Select(page.items.get(i).ok_or(CHANGED)?.clone())
+            } else {
+                AppRequest::Open(name.to_owned())
+            }
+        } else {
+            return Ok(None);
+        };
+        self.stop_chat()?;
+        self.desktop.clear();
+        self.applications.clear();
+        let launcher = self
+            .desktop
+            .launcher
+            .filter(|_| !self.desktop.preview_only)
+            .ok_or("Preview only. No app opened.")?;
+        let stop = Cancel::default();
+        let cancel = stop.clone();
+        let (tx, results) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("BurnOS application".into())
+            .spawn(move || {
+                let result = launcher(request, &cancel);
+                let _ = tx.send(result);
+            })?;
+        self.applications.pending = Some(PendingApp {
+            stop,
+            sent: Instant::now(),
+            results,
+        });
+        Ok(Some(Reply::silent(
+            Card::Desktop,
+            "Checking installed apps…",
+        )))
+    }
+
+    pub(super) fn poll_applications(&mut self) -> Result<Option<Reply>> {
+        let Some(pending) = self.applications.pending.as_ref() else {
+            return Ok(None);
+        };
+        if self.input_off || self.muted || !self.awake || self.dictating || self.has_pending() {
+            self.applications.clear();
+            return Ok(None);
+        }
+        let result = match pending.results.try_recv() {
+            Ok(res) => res,
+            Err(mpsc::TryRecvError::Empty) if pending.sent.elapsed() < Duration::from_secs(15) => {
+                return Ok(None);
+            }
+            _ => Err("No confirmation from the desktop. Check the app window.".into()),
+        };
+        self.applications.clear();
+        match result? {
+            Outcome::Opened(label) => {
+                Ok(Some(Reply::new(Card::Desktop, format!("Opening {label}."))))
+            }
+            Outcome::Choices(items) => {
+                self.applications.page = Some(Page {
+                    shown: Instant::now(),
+                    items,
+                    offset: 0,
+                });
+                self.applications.page(None).map(Some)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Desktop, Detached};
+    use crate::platform::applications::resolve;
+    use std::fs;
+
+    fn fake(request: AppRequest, stop: &AtomicBool) -> Result<Outcome> {
+        let list = [
+            "Discord",
+            "Discord Beta",
+            "Notes",
+            "Maps",
+            "Spotify",
+            "Visual Studio Code",
+        ]
+        .into_iter()
+        .map(|s| {
+            (
+                App {
+                    label: s.into(),
+                    key: format!("id-{s}"),
+                },
+                s,
+            )
+        })
+        .collect();
+        resolve(request, list, stop, |target| {
+            assert!(matches!(target, "Discord" | "Visual Studio Code"));
+            Ok(())
+        })
+    }
+    fn hear(h: &mut Harness, line: &str) -> Reply {
+        let mut r = h.hear(line);
+        let start = Instant::now();
+        while h.busy() {
+            if let Some(end) = h.poll() {
+                r = end;
+            }
+            assert!(start.elapsed() < Duration::from_secs(4));
+            std::thread::yield_now();
+        }
+        r
+    }
+    #[test]
+    fn open_discord_bypasses_chat_and_partial_matches_require_a_choice() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false).with_launcher(fake),
+        )?;
+        for s in [
+            "Open Discord.",
+            "Can you open Discord?",
+            "Open up Discord.",
+            "Switch to Dis cord.",
+            "Launch the Discord app.",
+        ] {
+            assert_eq!(hear(&mut h, s).spoken, "Opening Discord.");
+        }
+        assert!(matches!(hear(&mut h, "Open Disco").view, View::Apps(_)));
+        assert_eq!(hear(&mut h, "Open app one").spoken, "Opening Discord.");
+        assert_eq!(hear(&mut h, "Open app one").card, Card::Error);
+        assert_eq!(
+            hear(&mut h, "Open VS Code").spoken,
+            "Opening Visual Studio Code."
+        );
+        assert!(matches!(hear(&mut h, "Show apps").view, View::Apps(_)));
+        assert!(
+            hear(&mut h, "More apps")
+                .text
+                .contains("Visual Studio Code")
+        );
+        assert_eq!(hear(&mut h, "Open app one").card, Card::Error);
+        assert_eq!(
+            hear(&mut h, "Open app six").spoken,
+            "Opening Visual Studio Code."
+        );
+        for unsupported in [
+            "Open Discord and send a message",
+            "Open ../Discord",
+            "Launch https://example.com",
+            "Open Discord --test",
+            "Open missing",
+        ] {
+            assert_eq!(hear(&mut h, unsupported).card, Card::Error);
+        }
+        assert_eq!(hear(&mut h, "Open a terminal").card, Card::Terminal);
+        assert_eq!(hear(&mut h, "Open settings").card, Card::Settings);
+        assert!(h.profile().history.is_empty() && h.profile().jobs.is_empty());
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

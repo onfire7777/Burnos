@@ -42,12 +42,66 @@ impl Harness {
         text
     }
 
+    fn answer_about(&mut self, topic: &str, period: Option<when::When>) -> Result<Reply> {
+        self.memory.sources.clear();
+        self.memory.clear_selection();
+        let p = self.profile();
+        let scope = period.map(|t| when::in_period(p, t));
+        let found = p.history.iter().rev().find(|turn| {
+            usable(turn)
+                && !crate::store::copied_request(&turn.request, &turn.answer)
+                && !turn.answer.trim().is_empty()
+                && !sensitive(&normal(&turn.answer))
+                && commands::earlier_answer(&normal(&turn.request)).is_none()
+                && scope.as_ref().is_none_or(|in_scope| in_scope(turn))
+                && (memory::contains_topic(topic, &turn.request)
+                    || memory::contains_topic(topic, &turn.answer))
+        });
+        if let Some(turn) = found {
+            let origin = if turn.session == 0 {
+                "archived history".to_string()
+            } else {
+                format!("local conversation {}", turn.session)
+            };
+            let text = format!("I previously answered, “{}”", turn.answer);
+            self.memory
+                .sources
+                .push(format!("BurnOS reply in {origin}."));
+            return Ok(Reply::new(Card::Conversation, text));
+        }
+        if period.is_some() {
+            return Ok(Reply::new(
+                Card::Conversation,
+                "I couldn't verify an earlier reply about that from that time.",
+            ));
+        }
+        if !p.memory_on || !self.memory.connected() {
+            return Ok(Reply::new(
+                Card::Conversation,
+                if p.memory_on {
+                    "I couldn't find an earlier reply about that in local history."
+                } else {
+                    "I couldn't find a matching reply in local history. Long-term memory is paused."
+                },
+            ));
+        }
+        self.request_memory(Op::EarlierAnswer(topic.into()), None, None)
+    }
+
     pub(in crate::harness) fn past_command(&mut self, line: &str) -> Result<Option<Reply>> {
         let line = commands::polite(line);
         let line = line
             .strip_prefix("do you remember ")
             .or_else(|| line.strip_prefix("tell me "))
             .unwrap_or(line);
+        let scoped = when::time_suffix(line);
+        if let Some(topic) = commands::earlier_answer(scoped.map_or(line, |(s, _)| s)) {
+            let period = scoped.map(|(_, t)| t).or_else(|| {
+                line.contains(" last time about ")
+                    .then_some(when::When::Previous)
+            });
+            return self.answer_about(topic, period).map(Some);
+        }
         if let Some(ask) = when::ask(line) {
             return self.timed_quote(ask);
         }

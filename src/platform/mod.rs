@@ -1,4 +1,5 @@
 //! Thin operating system bindings. Application behavior and UI are shared.
+pub(crate) mod applications;
 pub mod audio;
 pub(crate) mod folders;
 pub(crate) mod microphone;
@@ -32,11 +33,11 @@ pub fn desktop(testing: bool) -> crate::desktop::Desktop {
     use crate::desktop::{Desktop, Detached};
     #[cfg(target_os = "macos")]
     if !testing {
-        return Desktop::new(ax::Native::default(), false);
+        return Desktop::new(ax::Native::default(), false).with_launcher(applications::run);
     }
     #[cfg(windows)]
     if !testing {
-        return Desktop::new(win_access::Native::default(), false);
+        return Desktop::new(win_access::Native::default(), false).with_launcher(applications::run);
     }
     Desktop::new(Detached, true)
 }

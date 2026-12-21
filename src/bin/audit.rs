@@ -23,7 +23,7 @@ const TARGETS: [(&str, &str); 2] = [
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "ad11d4dfe5150f15ee824098932427219191dfc480f7e72bb15725c1c78d65c9",
+        "51f9e0ed554adb0b124f7ba132332ee1e057a4a56b295f8a4a48ac0c901825f1",
     ),
 ];
 

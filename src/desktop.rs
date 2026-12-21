@@ -107,6 +107,7 @@ pub trait Backend {
 pub struct Desktop {
     backend: Box<dyn Backend>,
     pub preview_only: bool,
+    pub(crate) launcher: Option<crate::platform::applications::Launch>,
     dictation: Option<Target>,
     generation: u64,
     listing: Option<controls::Listing>,
@@ -116,10 +117,15 @@ impl Desktop {
         Self {
             backend: Box::new(backend),
             preview_only,
+            launcher: None,
             dictation: None,
             generation: 0,
             listing: None,
         }
+    }
+    pub(crate) fn with_launcher(mut self, launch: crate::platform::applications::Launch) -> Self {
+        self.launcher = Some(launch);
+        self
     }
     pub fn describe(&mut self) -> Result<String> {
         self.invalidate_list();

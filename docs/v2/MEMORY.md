@@ -20,6 +20,7 @@ BurnOS keeps the active conversation in Rust and uses [Mnemosyne](https://github
 | “New conversation” | Start a fresh conversation window. Older history and saved memories stay on disk. |
 | “Show context” | Check the active conversation number, available turns and memory mode. |
 | “Show conversations” · “Resume conversation two” · “Resume previous conversation” | Review recent chats or switch windows. The orb shows where you left off. |
+| “What did you tell me about penguins?” | [Quote a previous answer](#what-burnos-said) in BurnOS’s voice. “Show sources” identifies the transcript. |
 | “What was my last question?” · “Repeat your last answer” | Hear the original line with the speaker named. “What did I say about the garden?” checks this conversation first, then saved statements if memory is on. |
 | “Short context” · “Standard context” · “Extended context” | Choose up to 3, 16 or 40 turns. Extended mode increases local transcript retention. |
 | “Only remember what I ask” | Stop sending ordinary completed chats to memory. Explicit saves and reads still work. “Remember conversations” enables automatic recording again. |
@@ -40,6 +41,14 @@ For [the original app’s single-record behavior](https://github.com/onfire7777/
 Other saved statements, including a separate restatement, may still exist. **“Forget about my notebook”** offers a broader topic review. Task results, created files and the original pre-migration copy remain separate. “Cancel” outside a review dismisses the current answer without saving a new chat turn. Use “Stop everything” to interrupt active work too.
 
 The Apple silicon test saved two overlapping statements, removed one, reopened the private store and verified the other. Another test ran the local speech chain, declined a first review and then removed the selected statement by voice. The tests use temporary profiles.
+
+## What BurnOS said
+
+**“What did you say about penguins?”** checks retained local replies first. If the topic is missing and long-term memory is enabled, the [Rust reader](../../src/memory/answers.rs) checks up to 128 recent records with at most eight matching candidates. For a new answer, it verifies both sides of [Mnemosyne’s recorded turn](https://github.com/onfire7777/Mnemosyne/blob/89d3488b22d0da992f6bfe1bd6d0008e19b68592/src/mnemosyne/experience/runtime.py#L1879-L1891). That permits a match by question even if the answer only says “They can swim.” For an older 0.27 assistant entry it requires the stored actor, assistant role and exact dated Burnos prefix. Those entries have no reliable pairing and require an answer-side match.
+
+Say **“What did you say about penguins in this chat?”** or **“What did you tell me about penguins last time?”** to restrict the lookup to identifiable local turns. No model reconstructs missing dialogue. The quotation is a record of what BurnOS said. It can contain a mistake. The reader never turns a previous reply into a preference, personal fact, agent instruction or permission.
+
+Older replies that only copied the request stay in the archive and are excluded from model context. If the local model echoes a new request, BurnOS allows one fresh answer without the previous model outputs. The final speech check rejects a remaining copy. Hosted replies use the same check without sending another request.
 
 ## Recall across launches
 

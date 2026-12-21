@@ -16,6 +16,15 @@ Focus a window in another app. Say **“Show controls.”** BurnOS reads up to f
 
 On macOS, allow BurnOS under System Settings → Privacy & Security → Accessibility if you want desktop actions. Windows uses UI Automation in the current interactive session. Apps may omit controls, run at a different privilege level or expose an incomplete tree. The orb cannot distinguish every element on a canvas or in an inaccessible web page.
 
+## Open an app
+
+Say **“Open Discord”**, **“Can you open Discord?”**, **“Launch Discord”** or **“Switch to Discord”**. If you don't know the exact name, say **“Show apps”** or **“Find apps for disc”**. Say **“More apps”**, **“Previous apps”** or **“Open app one”**. These commands go to the [local application handler](../../src/harness/applications.rs). They don't create model requests, tasks or memory records.
+
+A unique installed name or a known alias opens directly. Partial matches present choices and ambiguous exact names do not launch. Numbered choices expire after 90 seconds and are checked against a new inventory before launch. An app can act on startup with your account's permissions. “Cancel” can dismiss the menu or a pending lookup. It does not undo an OS launch.
+
+- The [Mac launcher](../../src/platform/applications/mac.rs) looks in Applications and Utilities under the system, local and home locations, plus Finder. It asks [NSWorkspace](https://developer.apple.com/documentation/appkit/nsworkspace/openapplication%28at%3Aconfiguration%3Acompletionhandler%3A%29) to open or activate the bundle. In a local Mac rehearsal, the native launcher brought an already running Discord to the foreground and verified its bundle ID. The rehearsal used the command handler directly. A separate generated voice replay recognized all five Discord phrases and “Show apps”.
+- The [Windows launcher](../../src/platform/applications/windows.rs) follows the [old AppsFolder lookup](https://github.com/onfire7777/Burnos/blob/fffce3370c91e6aef34798e32a56e3b0c794fd6d/computeruse.cpp#L493-L571). It passes the selected [Shell item](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nn-shobjidl_core-ishellitem) to [ShellExecuteExW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw). No transcript is used as an executable, path, URI or launch argument. A successful Windows dispatch does not establish foreground focus. Native Windows verification is pending.
+
 ## Boundaries
 
 - The current list lasts 45 seconds. A different foreground target, a new list or another successful request invalidates it. Paging preserves the original discovery order. An index from a search maps back to a native reference, including when two titles are identical. A control name never becomes an instruction.

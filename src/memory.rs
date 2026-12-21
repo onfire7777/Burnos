@@ -22,8 +22,10 @@ use std::{
     time::Duration,
 };
 
+mod answers;
 mod context;
 mod remove;
+pub use answers::Quotation;
 mod revision;
 mod voice;
 pub(crate) use voice::Choice;
@@ -97,6 +99,7 @@ pub enum Operation {
     Reviewed(String),
     Recall(String),
     Personal(String),
+    EarlierAnswer(String),
     Conversation {
         query: String,
         session: String,
@@ -140,6 +143,7 @@ pub enum Reply {
         active: bool,
     },
     Hits(Vec<Hit>),
+    EarlierAnswer(Option<Quotation>),
     Verified(Hit),
     Review(Erasure),
     Removed {
@@ -260,7 +264,7 @@ fn id(value: &Value, key: &str) -> Result<String> {
 /// Original desktop ledgers kept timestamps and a speaker prefix *inside*
 /// content. Accept only the exact old envelope after checking the real actor
 /// and trust tier. Labels never establish authorship or change the citation.
-fn legacy_user_words(text: &str) -> Option<&str> {
+fn legacy_content(text: &str) -> Option<&str> {
     const STAMP: &[u8] = b"[0000-00-00 00:00:00] ";
     if let Some(header) = text.as_bytes().get(..STAMP.len())
         && header.iter().zip(STAMP).all(|(a, b)| {
@@ -271,7 +275,12 @@ fn legacy_user_words(text: &str) -> Option<&str> {
             }
         })
     {
-        let body = &text[STAMP.len()..];
+        return Some(&text[STAMP.len()..]);
+    }
+    None
+}
+fn legacy_user_words(text: &str) -> Option<&str> {
+    if let Some(body) = legacy_content(text) {
         if body.starts_with("Burnos: ") || body.starts_with("Remembered: ") {
             return None;
         }
@@ -523,6 +532,9 @@ impl Server {
             _ => None,
         };
         match operation {
+            Operation::EarlierAnswer(topic) => {
+                self.earlier_answer(&topic).map(Reply::EarlierAnswer)
+            }
             Operation::Skills(call) => self.skill_operation(call).map(Reply::Skills),
             Operation::Status => {
                 self.invoke("list_memories", json!({"limit":1}))?;
@@ -801,6 +813,17 @@ mod tests {
         drop(server);
         let mut server = open()?;
         let query = || Operation::Recall("my bicycle".into());
+        let assistant = || Operation::EarlierAnswer("my bicycle".into());
+        let Reply::EarlierAnswer(Some(quoted)) = server.apply(assistant())? else {
+            panic!("Expected the old Burnos reply, excluding Remembered suggestions")
+        };
+        assert_eq!(quoted.words(), "My bicycle is crimson.");
+        assert!(
+            quoted
+                .source()
+                .starts_with("BurnOS reply, 2026-09-30. Source ")
+        );
+        assert!(!quoted.source().contains(&source[..12]));
         let latest = hits(server.apply(Operation::Recent)?);
         assert!(
             latest.iter().any(|h| h.id == source && h.text == original),
@@ -846,6 +869,10 @@ mod tests {
             Reply::Erased { count: 4, .. }
         ));
         assert!(hits(server.apply(query())?).is_empty());
+        assert!(matches!(
+            server.apply(assistant())?,
+            Reply::EarlierAnswer(None)
+        ));
         drop(server);
         std::fs::remove_dir_all(root)?;
         Ok(())

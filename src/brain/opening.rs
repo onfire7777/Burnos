@@ -75,6 +75,7 @@ fn allowed(phrase: &str, question: &str, history: &[Dialogue]) -> bool {
     let key = comparable(phrase);
     if key.is_empty()
         || comparable(question).starts_with(&key)
+        || crate::store::copied_request(question, phrase)
         || crate::harness::sensitive(&format!("{} ", tools::normal(phrase)))
     {
         return false;

@@ -20,6 +20,7 @@ pub enum View {
     },
     Controls(crate::desktop::Controls),
     Folders(FolderPage),
+    Apps(FolderPage),
     Tasks(TaskPage),
     Process {
         task: u64,

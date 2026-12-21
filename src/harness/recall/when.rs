@@ -16,7 +16,7 @@ pub(super) struct RecallTime<'a> {
     topic: Option<&'a str>,
 }
 
-fn time_suffix(line: &str) -> Option<(&str, When)> {
+pub(super) fn time_suffix(line: &str) -> Option<(&str, When)> {
     for (time, endings) in [
         (
             Previous,
@@ -110,23 +110,32 @@ pub(super) fn ask(line: &str) -> Option<RecallTime<'_>> {
     Some(RecallTime { when, topic })
 }
 
+pub(super) fn in_period(p: &Profile, period: When) -> impl Fn(&Dialogue) -> bool + use<> {
+    let current = p.conversation;
+    let prior = p
+        .history
+        .iter()
+        .rev()
+        .find(|d| {
+            d.session != 0
+                && super::past::usable(d)
+                && (d.session != p.conversation || !d.this_launch)
+        })
+        .map(|t| t.session);
+    move |d: &Dialogue| match period {
+        Previous => {
+            prior.is_some_and(|prev| prev == d.session && (prev != current || !d.this_launch))
+        }
+        BeforeLaunch => !d.this_launch,
+        ThisLaunch => d.this_launch && d.session == current,
+        Recent => d.session == current,
+    }
+}
 impl Harness {
     pub(super) fn timed_quote(&mut self, ask: RecallTime<'_>) -> Result<Option<Reply>> {
         self.memory.sources.clear();
         let p = self.profile();
-        let prior = p.history.iter().rev().find(|d| {
-            d.session != 0
-                && super::past::usable(d)
-                && (d.session != p.conversation || !d.this_launch)
-        });
-        let in_scope = |d: &Dialogue| match ask.when {
-            Previous => prior.is_some_and(|prev| {
-                prev.session == d.session && (prev.session != p.conversation || !d.this_launch)
-            }),
-            BeforeLaunch => !d.this_launch,
-            ThisLaunch => d.this_launch && d.session == p.conversation,
-            Recent => d.session == p.conversation,
-        };
+        let in_scope = in_period(p, ask.when);
         let found = p.history.iter().rev().find(|d| {
             in_scope(d)
                 && super::past::usable(d)
@@ -157,7 +166,10 @@ impl Harness {
                     .request_memory(Op::Recall(topic.to_owned()), None, None)
                     .map(Some);
             }
-        } else if ask.when == Previous && prior.is_none() && p.memory_on && self.memory.connected()
+        } else if ask.when == Previous
+            && !p.history.iter().any(&in_scope)
+            && p.memory_on
+            && self.memory.connected()
         {
             return self
                 .request_memory(Op::Recent, Some(Inquiry::Latest { previous: true }), None)

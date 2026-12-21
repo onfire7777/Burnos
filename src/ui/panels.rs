@@ -218,7 +218,7 @@ impl Painter {
                 self.numbered(&mut s, &page.window, page.first, &page.labels);
                 Some(s)
             }
-            View::Folders(page) => {
+            View::Folders(page) | View::Apps(page) => {
                 let aside = if page.names.is_empty() {
                     "No matches".to_owned()
                 } else {

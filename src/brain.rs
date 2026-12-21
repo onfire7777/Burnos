@@ -593,7 +593,14 @@ impl Request {
                 Err("Tools are unavailable for this question.".into()),
                 trace,
             ),
-            Ok(Outcome::Reply(answer)) => self.finish(Ok(answer), trace),
+            Ok(Outcome::Reply(answer)) => {
+                let answer = if self.job.role == Role::Talk {
+                    reliable_reply(&self.job.goal, answer)
+                } else {
+                    Ok(answer)
+                };
+                self.finish(answer, trace)
+            }
             Ok(Outcome::Spoken(answer, style, cited)) => {
                 self.deliver(Ok(answer), trace, style, cited)
             }
@@ -654,6 +661,47 @@ fn attribute(goal: &str, history: &[Dialogue], answer: String) -> String {
         return format!("You asked me to {action}");
     }
     answer
+}
+
+// Discard a copied first sentence if a real answer follows it. Preserve
+// explicit quotations, dictation, and the outputs of actual tools.
+fn without_echo(goal: &str, answer: String) -> String {
+    let mut words = answer.trim();
+    for _ in 0..3 {
+        let Some(boundary) = words.find(['.', '!', '?', '\n']) else {
+            break;
+        };
+        let (first, rest) = words.split_at(boundary + 1);
+        if rest.trim().is_empty() || !crate::store::copied_request(goal, first) {
+            break;
+        }
+        words = rest.trim_start();
+    }
+    if words.len() == answer.len() {
+        answer
+    } else {
+        words.to_string()
+    }
+}
+
+fn reliable_reply(goal: &str, answer: String) -> Result<String> {
+    let answer = without_echo(goal, answer);
+    if !crate::store::copied_request(goal, &answer) {
+        return Ok(answer);
+    }
+    match tools::normal(goal).as_str() {
+        "hey" | "hi" | "hello" | "hi there" | "hello there" | "hey there" => {
+            Ok("I'm listening. How can I help?".into())
+        }
+        "testing"
+        | "test"
+        | "test one two"
+        | "testing one two three"
+        | "testing 123"
+        | "mic check" => Ok("I can hear you.".into()),
+        "thank you" | "thanks" => Ok("You're welcome.".into()),
+        _ => Err("I didn't get a useful answer. Could you put that another way?".into()),
+    }
 }
 
 // A short decoder can carry a greeting across unrelated turns and echo
@@ -822,9 +870,20 @@ fn work(
             },
         )?;
         check()?;
+        // An exact transcript copy is never a completed conversation.
+        // Give local chat one fresh answer with the current question first.
+        // It cannot call tools. Never retry a provider or a side effect here.
+        if !agent && crate::store::copied_request(&req.job.goal, &answer) {
+            req.step("Answering your question");
+            let recovery = voice_prompt!(
+                "Respond to the speaker's meaning in one helpful sentence. Do not repeat, quote or paraphrase their request. If you need information, ask one specific question."
+            );
+            answer = model.complete(&Prompt::single(recovery, &question), limit, check, None)?;
+            check()?;
+        }
         // A repeated answer can be legitimate. Check it without previous
         // assistant text before committing it for a different question.
-        if !agent
+        else if !agent
             && req.history.iter().any(|turn| {
                 crate::store::same_answer(&turn.answer, &answer)
                     && !crate::store::same_answer(&turn.request, &req.job.goal)
@@ -839,6 +898,7 @@ fn work(
         }
         if !agent {
             answer = spoken_answer(&req.job.goal, &req.history, answer);
+            answer = reliable_reply(&req.job.goal, answer)?;
             style.late_address(&mut pending, &req.history);
             return Ok(Outcome::Spoken(answer, style, cited));
         }
@@ -846,6 +906,12 @@ fn work(
             return Err("I couldn't explain that result. Say read task and its number.".into());
         }
         if !tools || !(answer.starts_with('{') || answer.starts_with("```")) {
+            if crate::store::copied_request(&req.job.goal, &answer) {
+                return Err(
+                    "The agent returned the request without completing it. No action was taken."
+                        .into(),
+                );
+            }
             return Ok(Outcome::Reply(answer));
         }
         let action = Tool::parse(&answer)?;
@@ -892,6 +958,34 @@ mod tests {
         ));
         assert!(!needs_tools(&Role::Talk, "write to notes.md"));
     }
+    #[test]
+    fn copies_are_neither_a_response_nor_future_examples() {
+        assert!(reliable_reply("Open Discord.", "Open discord!".into()).is_err());
+        assert!(reliable_reply("Make a list.", "You said, “make a list”".into()).is_err());
+        assert_eq!(
+            reliable_reply("How are you?", "How are you? I'm well.".into()).unwrap(),
+            "I'm well."
+        );
+        assert_eq!(
+            reliable_reply("Repeat after me hello", "hello".into()).unwrap(),
+            "hello"
+        );
+        let mut p = crate::store::Profile::default();
+        for (q, a) in [
+            ("Which planet is red?", "Mars."),
+            ("open discord", "Open Discord."),
+        ] {
+            p.remember_turn(Dialogue {
+                request: q.into(),
+                answer: a.into(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(p.history.len(), 2);
+        assert_eq!(p.recent_chat().len(), 1);
+        assert_eq!(p.recent_chat()[0].answer, "Mars.");
+    }
+
     #[test]
     fn suppress_repeated_personal_greetings_and_ownership_slips_only() {
         let history = [Dialogue {

@@ -227,6 +227,37 @@ pub fn ambiguous_stop(original: &str, wake: &str) -> Option<String> {
     }
     (row[n] <= bound).then(|| object.to_owned())
 }
+/// Identify an explicit request for the assistant's earlier words. Also
+/// excludes answers to older history probes from becoming the source.
+pub(crate) fn earlier_answer(line: &str) -> Option<&str> {
+    let line = polite(line);
+    let line = line
+        .strip_prefix("do you remember ")
+        .or_else(|| line.strip_prefix("tell me "))
+        .or_else(|| line.strip_prefix("remind me "))
+        .unwrap_or(line);
+    [
+        "what did you say about ",
+        "what you said about ",
+        "what did you tell me about ",
+        "what you told me about ",
+        "what was your answer about ",
+        "what was your reply about ",
+        "what did you recommend for ",
+        "what you recommended for ",
+        "what did you suggest for ",
+        "what you suggested for ",
+        "what did you say earlier about ",
+        "what did you say last time about ",
+        "what did you tell me earlier about ",
+        "what did you tell me last time about ",
+        "repeat your answer about ",
+        "repeat what you said about ",
+    ]
+    .iter()
+    .find_map(|start| line.strip_prefix(start))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

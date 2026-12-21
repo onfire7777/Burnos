@@ -126,14 +126,85 @@ impl Pending {
             == Some((first, last))
     }
 
-    const COLORS: [&str; 8] = [
-        "amber", "blue", "green", "pink", "yellow", "red", "orange", "purple",
+    // Distinct, ordered words that survived both continuous and punctuated
+    // delivery across the eleven packaged voices. Never accept a near match.
+    const PAIRS: [&str; 70] = [
+        "amber blue",
+        "amber yellow",
+        "amber red",
+        "amber orange",
+        "amber purple",
+        "amber pink",
+        "amber black",
+        "blue yellow",
+        "blue red",
+        "blue orange",
+        "blue pink",
+        "blue white",
+        "blue black",
+        "green blue",
+        "green yellow",
+        "green red",
+        "green orange",
+        "green purple",
+        "green pink",
+        "green white",
+        "green black",
+        "yellow amber",
+        "yellow blue",
+        "yellow green",
+        "yellow orange",
+        "yellow purple",
+        "yellow pink",
+        "yellow black",
+        "red amber",
+        "red blue",
+        "red green",
+        "red yellow",
+        "red orange",
+        "red pink",
+        "orange blue",
+        "orange yellow",
+        "orange red",
+        "orange purple",
+        "orange pink",
+        "orange white",
+        "orange black",
+        "purple amber",
+        "purple blue",
+        "purple yellow",
+        "purple red",
+        "purple orange",
+        "purple white",
+        "purple black",
+        "pink amber",
+        "pink blue",
+        "pink yellow",
+        "pink red",
+        "pink orange",
+        "pink white",
+        "pink black",
+        "white amber",
+        "white blue",
+        "white yellow",
+        "white red",
+        "white orange",
+        "white pink",
+        "white black",
+        "black amber",
+        "black blue",
+        "black green",
+        "black yellow",
+        "black red",
+        "black orange",
+        "black purple",
+        "black white",
     ];
     fn fresh_words(last: &str) -> String {
         use std::hash::{BuildHasher, RandomState};
-        let words = Self::COLORS;
+        let words = Self::PAIRS;
         let n = RandomState::new().hash_one(now()) as usize;
-        let phrase = |i: usize| format!("confirm {} {}", words[i % 8], words[(i / 8) % 8]);
+        let phrase = |i: usize| format!("confirm {}", words[i % words.len()]);
         let next = phrase(n);
         if next == last {
             phrase(n.wrapping_add(1))
@@ -203,6 +274,14 @@ impl Harness {
         let Some(pages) = self.readback.as_mut() else {
             return Ok(Some(Reply::new(Card::Caption, "Nothing to repeat yet.")));
         };
+        if matches!(pages.source.view, View::Apps(_)) {
+            let direction = match dir {
+                Move::Next => Some(true),
+                Move::Previous => Some(false),
+                Move::Repeat => None,
+            };
+            return self.applications.page(direction).map(Some);
+        }
         if matches!(pages.source.view, View::Tasks(_)) {
             let next = match dir {
                 Move::Next => Some(true),
@@ -334,30 +413,28 @@ mod tests {
         let profile = Profile::default();
         let mut errors = vec![];
         let mut review = Pending::new(Action::Clear, "Example".into());
-        for a in Pending::COLORS {
-            for b in Pending::COLORS {
-                review.words = format!("confirm {a} {b}");
-                // Both the punctuated and continuous deliveries occur in voice replays.
-                for phrase in [format!("Confirm {a} {b}."), review.words.clone()] {
-                    let sample = synth.render(&phrase, 0, 100)?;
-                    let pcm = sample
-                        .samples
-                        .iter()
-                        .map(|s| *s as f32 / 32768.)
-                        .collect::<Vec<_>>();
-                    let mut room = vec![0.; 8000];
-                    room.extend(telmo::resample::resample(&pcm, sample.sample_rate, 16000));
-                    room.resize(room.len() + 24000, 0.);
-                    gate.reset();
-                    let mut phrases = vec![];
-                    for chunk in room.chunks(320) {
-                        if let Some(clip) = gate.push(chunk, profile.threshold, profile.pause_ms) {
-                            phrases.push(speech::recognize(&model, &clip, None, false)?);
-                        }
+        for pair in Pending::PAIRS {
+            review.words = format!("confirm {pair}");
+            // Both the punctuated and continuous deliveries occur in voice replays.
+            for phrase in [format!("Confirm {pair}."), review.words.clone()] {
+                let sample = synth.render(&phrase, 0, 100)?;
+                let pcm = sample
+                    .samples
+                    .iter()
+                    .map(|s| *s as f32 / 32768.)
+                    .collect::<Vec<_>>();
+                let mut room = vec![0.; 8000];
+                room.extend(telmo::resample::resample(&pcm, sample.sample_rate, 16000));
+                room.resize(room.len() + 24000, 0.);
+                gate.reset();
+                let mut phrases = vec![];
+                for chunk in room.chunks(320) {
+                    if let Some(clip) = gate.push(chunk, profile.threshold, profile.pause_ms) {
+                        phrases.push(speech::recognize(&model, &clip, None, false)?);
                     }
-                    if phrases.len() != 1 || !review.matches_confirmation(&normal(&phrases[0])) {
-                        errors.push((phrase, phrases));
-                    }
+                }
+                if phrases.len() != 1 || !review.matches_confirmation(&normal(&phrases[0])) {
+                    errors.push((phrase, phrases));
                 }
             }
         }

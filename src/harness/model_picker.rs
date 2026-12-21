@@ -71,11 +71,12 @@ impl Picker {
         Ok(())
     }
 
-    fn page(&mut self) -> Reply {
+    fn page(&mut self, profile: &Profile) -> Reply {
         let start = self.offset;
         let end = (self.offset + PAGE).min(self.choices.len());
         let n = self.choices.len();
         let mut rows = Vec::new();
+        let mut items = Vec::new();
         let mut spoken = Vec::new();
         for (i, item) in self.choices[start..end].iter().enumerate() {
             let label = clip(&item.model.label(), 22);
@@ -86,6 +87,7 @@ impl Picker {
             };
             let index = i + start + 1;
             rows.push(format!("{index}. {label}  ·  {size}"));
+            items.push(ModelRow::new(index, &item.model, size.clone(), profile));
             let kind = match &item.model {
                 Selection::BuiltIn => "built in".to_owned(),
                 Selection::File { .. } => format!("local file, {size}"),
@@ -116,6 +118,7 @@ impl Picker {
         }
         self.shown = Some(Instant::now());
         Reply {
+            view: View::Models { items, total: n },
             card: Card::Models,
             text: rows.join("\n"),
             spoken: speech,
@@ -175,6 +178,10 @@ impl Harness {
             _ => "an installed local model".to_string(),
         };
         Reply {
+            view: View::Facts {
+                rows: vec![("Chat", chat.label()), ("Agents", agents.label())],
+                hint: "Say “Show models” to choose.",
+            },
             card: Card::Models,
             text: format!(
                 "Chat  ·  {}\nAgents  ·  {}\nSay “Show models” to choose.",
@@ -238,7 +245,7 @@ impl Harness {
                     self.picker.pending = None;
                     self.picker.choices = result.map_err(|_| "Local model scan failed.")?;
                     self.picker.offset = 0;
-                    self.picker.page()
+                    self.picker.page(&self.store.data)
                 }
             },
             Pending::Probe {
@@ -301,7 +308,7 @@ impl Harness {
                 } else {
                     start
                 };
-                return Ok(Some(self.picker.page()));
+                return Ok(Some(self.picker.page(&self.store.data)));
             }
             "restore default models"
             | "reset models"

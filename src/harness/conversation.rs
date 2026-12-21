@@ -99,6 +99,7 @@ impl Harness {
                 "Conversation {active}  ·  {n} of {} turns\n{memory}\nSay “short context”, “standard context” or “extended context”.",
                 p.context_turns
             );
+            reply.view = View::context(active, n, p.context_turns, memory);
             return Ok(Some(reply));
         }
         let length = match line {

@@ -1,0 +1,268 @@
+//! Layout for small, typed, transient voice controls.
+use super::*;
+use crate::speaker::NAMES;
+const W: f32 = 388.;
+const EDGE: f32 = 21.;
+const RULE: Rgb = [76, 97, 123];
+const MINT: Rgb = [143, 246, 202];
+
+fn fit(font: &Font, text: &str, size: f32, available: f32) -> String {
+    if width(font, text, size) <= available {
+        return text.into();
+    }
+    let mut label = String::new();
+    let mut x = width(font, "…", size);
+    for ch in text.chars() {
+        x += font.metrics(ch, size).advance_width;
+        if x > available {
+            break;
+        }
+        label.push(ch);
+    }
+    label.push('…');
+    label
+}
+
+fn right(font: &Font, s: &mut Surface, text: &str, x: f32, y: f32, size: f32, color: Rgb) {
+    draw(font, s, text, [x - width(font, text, size), y], size, color)
+}
+
+impl Painter {
+    fn sheet(
+        &self,
+        scale: f32,
+        title: &str,
+        aside: &str,
+        accent: Rgb,
+        body: f32,
+        footer: &str,
+    ) -> Surface {
+        let lines = wrap(self.face, footer, 14., W - 2. * EDGE);
+        let h = 54. + body + 32. + lines.len() as f32 * 19.;
+        let mut s = Surface::new(
+            (W * scale).round() as usize,
+            (h * scale).round() as usize,
+            scale,
+        );
+        s.rect([0., 0., W, h], 20., [101, 127, 158], 164);
+        s.rect([1., 1., W - 2., h - 2.], 19., [13, 20, 32], 249);
+        for (i, length) in [6., 12., 18., 10., 5.].into_iter().enumerate() {
+            s.rect(
+                [EDGE + i as f32 * 3.8, 26. - length / 2., 2.4, length],
+                1.2,
+                accent,
+                255,
+            );
+        }
+        draw(self.face, &mut s, title, [47., 32.], 17., accent);
+        right(self.face, &mut s, aside, W - EDGE, 31., 13., DIM);
+        let y = 54. + body;
+        s.rect([EDGE, y, W - 2. * EDGE, 1.], 0., RULE, 115);
+        for (i, line) in lines.iter().enumerate() {
+            draw(
+                self.face,
+                &mut s,
+                line,
+                [EDGE, y + 26. + i as f32 * 19.],
+                14.,
+                DIM,
+            );
+        }
+        s
+    }
+
+    pub(super) fn panel(&self, reply: &Reply, scale: f32) -> Option<Surface> {
+        match &reply.view {
+            View::Facts { rows, hint } => {
+                let accent = if matches!(reply.card, Card::Memory | Card::Conversation) {
+                    MINT
+                } else {
+                    ICE
+                };
+                let aside = if reply.card == Card::Memory {
+                    "On device"
+                } else {
+                    ""
+                };
+                let mut s = self.sheet(
+                    scale,
+                    reply.card.title(),
+                    aside,
+                    accent,
+                    rows.len() as f32 * 32. + 5.,
+                    hint,
+                );
+                for (i, (key, value)) in rows.iter().enumerate() {
+                    let y = 68. + i as f32 * 32.;
+                    draw(self.face, &mut s, key, [EDGE, y], 15., DIM);
+                    let max = W - EDGE * 2. - width(self.face, key, 15.) - 18.;
+                    let value = fit(self.face, value, 15.5, max);
+                    right(self.face, &mut s, &value, W - EDGE, y, 15.5, WHITE);
+                    if let Some(n) = value.strip_suffix('%').and_then(|v| v.parse::<u16>().ok()) {
+                        let full = if *key == "Speed" { 150 } else { 100 };
+                        let x = 130.;
+                        let w = W - EDGE - x - 55.;
+                        s.rect([x, y - 7., w, 4.], 2., [50, 66, 86], 255);
+                        s.rect(
+                            [x, y - 7., w * n.min(full) as f32 / full as f32, 4.],
+                            2.,
+                            accent,
+                            255,
+                        );
+                    }
+                }
+                Some(s)
+            }
+            View::Models { items, total } => {
+                let lo = items.first()?.number;
+                let hi = items.last()?.number;
+                let aside = if *total <= 4 {
+                    "On device".to_string()
+                } else {
+                    format!("{lo}–{hi} of {total}")
+                };
+                let footer = if *total == 1 {
+                    "Add a trusted Qwen3 GGUF file to your BurnOS models folder.".into()
+                } else {
+                    let sample = lo.max(2);
+                    if hi < *total {
+                        format!("Say “Use agent model {sample}” or “Next models”")
+                    } else if lo > 1 {
+                        format!("Say “Use chat model {sample}” or “Previous models”")
+                    } else {
+                        format!("Say “Use agent model {sample}” or “Use chat model {sample}”")
+                    }
+                };
+                let mut s = self.sheet(
+                    scale,
+                    reply.card.title(),
+                    &aside,
+                    ICE,
+                    items.len() as f32 * 54. + 2.,
+                    &footer,
+                );
+                for (i, item) in items.iter().enumerate() {
+                    let y = 50. + i as f32 * 54.;
+                    let active = !item.assignment.is_empty();
+                    if active {
+                        s.rect([11., y - 2., W - 22., 51.], 11., [34, 60, 83], 150);
+                    }
+                    let (badge, color) = if active {
+                        ([37, 81, 106], ICE)
+                    } else {
+                        ([36, 47, 64], DIM)
+                    };
+                    s.rect([EDGE, y + 10., 26., 26.], 13., badge, 255);
+                    let index = item.number.to_string();
+                    draw(
+                        self.face,
+                        &mut s,
+                        &index,
+                        [EDGE + (26. - width(self.face, &index, 14.)) / 2., y + 28.],
+                        14.,
+                        color,
+                    );
+                    let text = fit(self.face, &item.label, 16., W - 79.);
+                    draw(self.face, &mut s, &text, [59., y + 20.], 16., WHITE);
+                    draw(self.face, &mut s, &item.size, [59., y + 38.], 13., DIM);
+                    right(
+                        self.face,
+                        &mut s,
+                        item.assignment,
+                        W - EDGE - 2.,
+                        y + 38.,
+                        13.,
+                        MINT,
+                    );
+                }
+                Some(s)
+            }
+            View::Voices { selected, preview } => {
+                let aside = if preview.is_some() {
+                    "Preview"
+                } else {
+                    "11 voices"
+                };
+                let tip = if preview.is_some() {
+                    "Say “Keep this voice” or “Cancel preview”"
+                } else {
+                    "Say “Preview Bella” or “Use voice two”"
+                };
+                let mut s = self.sheet(scale, "Voice", aside, ICE, 6. * 34. + 4., tip);
+                for (i, name) in NAMES.iter().enumerate() {
+                    let (x, y) = (EDGE + (i % 2) as f32 * 178., 67. + (i / 2) as f32 * 34.);
+                    let playing = preview == &Some(i);
+                    if i == *selected || playing {
+                        let (rgb, label) = if playing {
+                            (ICE, "Preview")
+                        } else {
+                            (MINT, "Current")
+                        };
+                        s.rect([x - 7., y - 21., 168., 30.], 9., rgb, 28);
+                        right(self.face, &mut s, label, x + 151., y - 1., 12., rgb);
+                    }
+                    let index = (i + 1).to_string();
+                    right(self.mono, &mut s, &index, x + 17., y, 13., DIM);
+                    draw(self.face, &mut s, name, [x + 28., y], 16., WHITE);
+                }
+                Some(s)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{harness::ModelRow, models::Selection};
+    #[test]
+    fn each_typed_panel_stays_inside_the_surface_on_both_sides_of_retina() -> Result<()> {
+        let p = Profile::default();
+        let painter = Painter::new()?;
+        let weight = Selection::File {
+            name: "W".repeat(72) + ".gguf",
+            sha256: String::new(),
+        };
+        let choices = View::Models {
+            items: vec![
+                ModelRow::new(1, &Selection::BuiltIn, "523 MB".into(), &p),
+                ModelRow::new(2, &weight, "8.5 GB".into(), &p),
+                ModelRow::new(3, &weight, "9.9 GB".into(), &p),
+                ModelRow::new(4, &weight, "10.5 GB".into(), &p),
+            ],
+            total: 12,
+        };
+        for scale in [1., 1.25, 1.5, 2., 3.] {
+            for view in [
+                View::settings(&p),
+                View::voices(&p, Some(10)),
+                choices.clone(),
+                View::context(713, 38, 40, "Mnemosyne for explicit saves"),
+            ] {
+                let r = Reply {
+                    card: Card::Settings,
+                    view,
+                    spoken: String::new(),
+                    text: "sample".into(),
+                };
+                let s = painter.panel(&r, scale).unwrap();
+                assert!(s.h as f32 / scale <= 350.);
+                assert_eq!(s.w, (W * scale).round() as usize);
+                assert!(
+                    s.pixels
+                        .iter()
+                        .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3])
+                );
+            }
+        }
+        assert!(
+            width(
+                painter.face,
+                &fit(painter.face, &"W".repeat(128), 16., 270.),
+                16.
+            ) <= 270.
+        );
+        Ok(())
+    }
+}

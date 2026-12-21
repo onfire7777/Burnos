@@ -25,6 +25,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |
 | “Start an agent to count the files” · “Show tasks” | Give a local worker a goal and follow its progress. |
 | “Remember that the test color is blue” | Save an explicit fact in this profile. |
+| “Read more” · “Previous page” · “Repeat that” | Navigate a long answer, terminal result or edit review. Confirmation appears on the last page of a review. |
 | “Stop everything” | Stop speech, invalidate pending actions and cancel active work. |
 | “Turn off the microphone” | Close audio input. Click the orb to resume. |
 
@@ -36,6 +37,7 @@ This is an **alpha** in the existing Burnos repository. Both desktop targets use
 
 The offline loop supports local speech, dense Qwen3 GGUF models, workspace tools, [Mnemosyne memory](docs/v2/MEMORY.md) and task controls. A model can propose a change. The app owns the decision to apply it. Tool scope, provider support, voice fidelity and platform checks are still evolving. The [migration cases](docs/v2/LEGACY.md) and [research inventory](docs/v2/SOURCES.md) distinguish implemented behavior from planned work.
 
+- [Using the voice controls](docs/GETTING_STARTED.md#review-and-stop-work-by-voice) · [Model picker example](docs/assets/local-models.png) · [Voice picker example](docs/assets/voice-picker.png)
 - [Conversations, recall, sources and erasure](docs/v2/MEMORY.md) · The packaged Mnemosyne service is the sole non-Rust runtime exception.
 - [Architecture](docs/ARCHITECTURE.md) and [Rust dependency review](docs/v2/DEPENDENCIES.md)
 - [Windows build checks](docs/WINDOWS_RELEASE.md) and [contributing](CONTRIBUTING.md)

@@ -1,0 +1,305 @@
+//! A voice cursor over what is actually visible. A review has a private
+//! cursor. Its content and confirmation never become ordinary readback.
+use super::*;
+
+#[derive(Debug)]
+pub(super) struct Pages {
+    source: Reply,
+    starts: Vec<usize>,
+    current: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Move {
+    Next,
+    Previous,
+    Repeat,
+}
+
+fn movement(line: &str) -> Option<Move> {
+    match commands::polite(line) {
+        "read more" | "continue reading" | "next page" | "read the next page"
+        | "show the next page" => Some(Move::Next),
+        "previous page"
+        | "go back a page"
+        | "read the previous page"
+        | "show the previous page" => Some(Move::Previous),
+        "repeat that" | "say that again" | "read that again" | "repeat the review"
+        | "review again" => Some(Move::Repeat),
+        _ => None,
+    }
+}
+
+impl Pages {
+    fn new(source: Reply) -> Self {
+        Self {
+            source,
+            starts: vec![0],
+            current: 0,
+        }
+    }
+
+    fn render(&self) -> Reply {
+        if !matches!(self.source.view, View::Standard) {
+            return self.source.clone();
+        }
+        let at = self.starts[self.current];
+        let remaining = &self.source.text[at..];
+        let cap = match self.source.card {
+            Card::Approval => 215,
+            Card::Task | Card::Terminal => 185,
+            _ => 300,
+        };
+        let n = crate::ui::page_bytes(self.source.card, remaining, cap);
+        if at == 0 && n == remaining.len() {
+            return self.source.clone();
+        }
+        let text = &remaining[..n];
+        let mut r = Reply::new(self.source.card, text);
+        r.view = View::Page {
+            number: self.current + 1,
+            more: n < remaining.len(),
+        };
+        if self.source.spoken.is_empty() {
+            r.spoken.clear()
+        }
+        r
+    }
+
+    fn move_to(&mut self, dir: Move) -> bool {
+        match dir {
+            Move::Next => {
+                if self.current + 1 == self.starts.len() {
+                    let r = self.render();
+                    let next = self.starts[self.current] + r.text.len();
+                    if next >= self.source.text.len() {
+                        return false;
+                    }
+                    self.starts.push(next);
+                }
+                self.current += 1;
+            }
+            Move::Previous => {
+                if self.current == 0 {
+                    return false;
+                }
+                self.current -= 1;
+            }
+            Move::Repeat => {}
+        }
+        true
+    }
+
+    fn response(&self) -> Reply {
+        let mut r = self.render();
+        if matches!(r.view, View::Page { more: true, .. }) && !r.spoken.is_empty() {
+            r.spoken.push_str(" Say read more.");
+        }
+        r
+    }
+}
+
+impl Pending {
+    pub(super) fn new(action: Action, summary: String) -> Self {
+        Self {
+            action,
+            owner: None,
+            expires: Instant::now() + Duration::from_secs(30),
+            words: String::new(),
+            pages: Pages::new(Reply::new(Card::Approval, summary)),
+        }
+    }
+
+    fn fresh_words(&self) -> String {
+        use std::hash::{BuildHasher, RandomState};
+        let words = [
+            "amber", "blue", "green", "silver", "yellow", "red", "orange", "purple",
+        ];
+        let n = RandomState::new().hash_one(now()) as usize;
+        let phrase = |i: usize| format!("confirm {} {}", words[i % 8], words[(i / 8) % 8]);
+        let next = phrase(n);
+        if next == self.words {
+            phrase(n.wrapping_add(1))
+        } else {
+            next
+        }
+    }
+
+    pub(super) fn present(&mut self) -> Reply {
+        let mut reply = self.pages.render();
+        let prompt = if matches!(reply.view, View::Page { more: true, .. }) {
+            self.words.clear();
+            "Say read more, or cancel.".to_string()
+        } else {
+            if self.words.is_empty() {
+                self.words = self.fresh_words();
+            }
+            format!("Say {}, or cancel.", self.words)
+        };
+        reply.text.push('\n');
+        reply.text.push_str(&prompt);
+        reply.spoken = format!("{} {prompt}", reply.spoken);
+        reply
+    }
+}
+
+impl Harness {
+    pub(crate) fn has_readback(&self) -> bool {
+        self.readback.is_some()
+    }
+
+    pub(super) fn keep(&mut self, reply: Reply) -> Reply {
+        if reply.text.is_empty()
+            || matches!(reply.card, Card::Approval | Card::Credential | Card::Error)
+        {
+            return reply;
+        }
+        let book = Pages::new(reply);
+        let front = book.response();
+        self.readback = Some(book);
+        front
+    }
+
+    pub(super) fn navigate(&mut self, line: &str) -> Result<Option<Reply>> {
+        let Some(dir) = movement(line) else {
+            return Ok(None);
+        };
+        if let Some(review) = self.pending.as_mut() {
+            if review.expires <= Instant::now() {
+                self.close_review(
+                    Status::Paused,
+                    "Review expired. Resume the task to review again.",
+                )?;
+                return Ok(Some(Reply::silent(Card::Approval, "Request expired")));
+            }
+            if review.pages.move_to(dir) && !matches!(dir, Move::Repeat) {
+                // Advancing through the review starts a new reading interval.
+                // No authority exists while another page remains unread.
+                review.expires = Instant::now() + Duration::from_secs(30);
+            }
+            return Ok(Some(review.present()));
+        }
+        let Some(pages) = self.readback.as_mut() else {
+            return Ok(Some(Reply::new(Card::Caption, "Nothing to repeat yet.")));
+        };
+        if !pages.move_to(dir) {
+            let text = if matches!(dir, Move::Previous) {
+                "That's the first page."
+            } else {
+                "That's everything."
+            };
+            return Ok(Some(Reply::new(Card::Caption, text)));
+        }
+        Ok(Some(pages.response()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        desktop::{Desktop, Detached},
+        store::fixture,
+    };
+    use std::fs;
+
+    #[test]
+    fn pages_keep_original_boundaries_and_support_backtracking() {
+        for card in [
+            Card::Caption,
+            Card::Approval,
+            Card::Task,
+            Card::Terminal,
+            Card::Memory,
+        ] {
+            for source in [
+                "line one\nline two \n\nend\n".repeat(100),
+                "abπ語🟦w".repeat(450),
+                "supercalifragilisticexpialidocious is a word. ".repeat(45),
+            ] {
+                let mut book = Pages::new(Reply::new(card, source.clone()));
+                let mut pages = Vec::new();
+                loop {
+                    let r = book.render();
+                    assert!(!r.text.is_empty());
+                    assert_eq!(
+                        crate::ui::page_bytes(card, &r.text, usize::MAX),
+                        r.text.len()
+                    );
+                    assert_eq!(r.spoken, r.text);
+                    pages.push(r.text);
+                    if !book.move_to(Move::Next) {
+                        break;
+                    }
+                }
+                assert!(pages.len() > 1);
+                assert_eq!(pages.concat(), source);
+                for expected in pages.into_iter().rev().skip(1) {
+                    assert!(book.move_to(Move::Previous));
+                    assert_eq!(book.render().text, expected);
+                }
+                assert!(!book.move_to(Move::Previous));
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_edit_can_be_read_before_approval_and_never_becomes_readback() -> Result<()> {
+        let dir = fixture();
+        let mut h = Harness::open(&dir, dir.join("absent"), None, Desktop::new(Detached, true))?;
+        let previous = h.hear("What are you written in?");
+        let text = "Quarterly notes. This sentence has a number two in it. ".repeat(12);
+        let edit = Edit::write(&h.workspace, "memo.md".into(), text.clone())?;
+        let source = edit.preview();
+        let r = h.review(Action::Edit(edit.clone()), source.clone());
+        assert!(!r.spoken.contains("confirm "));
+        assert!(r.spoken.contains("read more"));
+        assert!(h.pending.as_ref().unwrap().words.is_empty());
+        assert_eq!(h.hear("confirm").card, Card::Error);
+        assert!(!h.workspace.join("memo.md").exists());
+        let mut r = h.review(Action::Edit(edit.clone()), source.clone());
+        let mut content = String::new();
+        loop {
+            assert_eq!(h.hear("repeat that"), r);
+            let (body, hint) = r.text.rsplit_once("\nSay ").unwrap();
+            content.push_str(body);
+            if hint.starts_with("confirm ") {
+                break;
+            }
+            assert!(hint.starts_with("read more"));
+            r = h.hear("read more");
+        }
+        assert_eq!(source, content);
+        assert_eq!(h.hear("stop talking").text, r.text);
+        let words = h.pending.as_ref().unwrap().words.clone();
+        assert!(!words.is_empty());
+        assert_eq!(h.hear("previous page").card, Card::Approval);
+        assert_eq!(h.hear(&words).card, Card::Error);
+        assert!(!h.workspace.join("memo.md").exists());
+        assert_eq!(h.hear("repeat that"), previous);
+        h.review(Action::Edit(edit), source);
+        while h.pending.as_ref().unwrap().words.is_empty() {
+            h.hear("next page");
+        }
+        let words = h.pending.as_ref().unwrap().words.clone();
+        assert_eq!(h.hear(&words).card, Card::Note);
+        assert_eq!(fs::read_to_string(h.workspace.join("memo.md"))?, text);
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_cannot_be_extended_by_a_late_page_request() -> Result<()> {
+        let dir = fixture();
+        let mut h = Harness::open(&dir, dir.join("absent"), None, Desktop::new(Detached, true))?;
+        let review = h.review(Action::Clear, "detail ".repeat(100));
+        assert!(review.text.contains("read more"));
+        h.pending.as_mut().unwrap().expires = Instant::now() - Duration::from_secs(1);
+        assert!(h.hear("read more").text.contains("expired"));
+        assert!(!h.has_pending());
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

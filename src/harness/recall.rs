@@ -204,6 +204,17 @@ impl Harness {
                     };
                     let mut r =
                         Reply::new(Card::Memory, format!("Mnemosyne is {status}.{warning}"));
+                    if warning.is_empty() {
+                        r.view = View::Facts {
+                            rows: vec![
+                                ("Service", "Mnemosyne".into()),
+                                ("Recording", status.into()),
+                                ("Version", memory::VERSION.into()),
+                                ("Available tools", tools.to_string()),
+                            ],
+                            hint: "Say “Show my preferences” or “Pause memory”",
+                        }
+                    }
                     r.text.push_str(&format!(
                         "\nLocal  ·  {}  ·  {tools} tools",
                         memory::VERSION
@@ -277,13 +288,8 @@ impl Harness {
                 }
                 Answer::Observed { .. } => continue,
             };
-            if reply.card != Card::Approval {
-                self.last_reply = reply.text.clone();
-                self.last_page = page_end(&reply);
-                if reply.spoken.len() > 300 {
-                    reply.spoken = clip(&reply.text, 300);
-                    self.last_page = page_end(&reply);
-                }
+            if reply.card != Card::Approval && reply.spoken.len() > 300 {
+                reply.spoken = clip(&reply.text, 300);
             }
             return Ok(Some(reply));
         }
@@ -330,8 +336,7 @@ impl Harness {
             .retain(|j| j.role != Role::Talk || (!matches(&j.goal) && !matches(&j.result)));
         p.facts.retain(|f| !matches(&f.text));
         self.memory.sources.clear();
-        self.last_reply.clear();
-        self.last_page = 0;
+        self.readback = None;
         self.store.save()
     }
 

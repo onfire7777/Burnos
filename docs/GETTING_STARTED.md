@@ -35,6 +35,14 @@ The preview uses the system font and writes sample PNGs. The benchmark measures 
 cargo run --release --locked --bin burnos -- replay test-profile models/qwen3.gguf "I am ready" "open settings" "open a terminal" "list files" "show tasks"
 ```
 
+## Review and stop work by voice
+
+“Show tasks” lists recent requests and their status. Follow with “Read task two” for the result, “Review task two” for evidence or “Tell task two to count files” to change an active worker's goal. “Stop task two” cancels that worker and its active delegation. “Stop everything” also interrupts voice output. A process might have changed files before it stopped.
+
+- On a review card, say “Read more”, “Previous page” or “Repeat that”. The current page stays visible when you say “Stop talking”. A confirmation phrase appears on the final page. An unrelated request, leaving a review or a mismatched confirmation closes it. Changing pages gives you 30 seconds to read the next page. Repeating a page leaves its deadline unchanged.
+- Say “Cancel” to decline. To proceed, say the exact phrase after “Say” and before “or cancel”. Check the target first. The app rechecks the action against its captured state. A phrase cannot confirm a review that has closed.
+- “Resume task two” can retry an interrupted model request. A running parent waits for its delegated job. A stopped terminal or an interruption during an approved action can leave the outcome unconfirmed. Check the files or desktop before starting new work. No command resumes automatically.
+
 ## Local model data
 
 For optional local chat and agent choices, see [choosing models by voice](v2/MODELS.md). The following steps prepare the bundled defaults.

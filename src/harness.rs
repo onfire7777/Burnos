@@ -4,6 +4,7 @@ mod lifecycle;
 mod model_picker;
 mod personal;
 pub(crate) use personal::declarative as is_statement;
+mod reading;
 mod recall;
 use crate::{
     Result,
@@ -70,9 +71,12 @@ impl Card {
         }
     }
 }
+mod views;
+pub use views::{ModelRow, View};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub card: Card,
+    pub view: View,
     pub text: String,
     pub spoken: String,
 }
@@ -80,10 +84,16 @@ impl Reply {
     pub fn new(card: Card, text: impl Into<String>) -> Self {
         let text = text.into();
         let spoken = clip(&text, 330);
-        Self { card, text, spoken }
+        Self {
+            view: View::Standard,
+            card,
+            text,
+            spoken,
+        }
     }
     pub fn silent(card: Card, text: impl Into<String>) -> Self {
         Self {
+            view: View::Standard,
             card,
             text: text.into(),
             spoken: String::new(),
@@ -114,6 +124,7 @@ struct Pending {
     owner: Option<(u64, u64)>,
     expires: Instant,
     words: String,
+    pages: reading::Pages,
 }
 pub struct Harness {
     memory: recall::Recall,
@@ -128,9 +139,9 @@ pub struct Harness {
     pub epoch: u64,
     pub speech_epoch: u64,
     pub workspace: PathBuf,
-    pub last_reply: String,
+    readback: Option<reading::Pages>,
+    replaying: bool,
     pub last_dictation: String,
-    pub last_page: usize,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     model: brain::Dispatcher,
@@ -186,9 +197,9 @@ impl Harness {
             epoch: 0,
             speech_epoch: 0,
             desktop,
-            last_reply: String::new(),
+            readback: None,
+            replaying: false,
             last_dictation: String::new(),
-            last_page: 0,
             awaiting_setup: false,
             preview_voice: None,
             devices: Vec::new(),
@@ -599,13 +610,14 @@ impl Harness {
                 if self.muted || self.dictating || self.pending.is_some() || !self.awake {
                     return Ok(None);
                 }
-                self.last_reply = reply.text.clone();
-                self.last_page = page_end(&reply);
                 Ok(Some(reply))
             }
         }
     }
     pub fn poll(&mut self) -> Option<Reply> {
+        self.poll_inner().map(|r| self.keep(r))
+    }
+    fn poll_inner(&mut self) -> Option<Reply> {
         if self
             .pending
             .as_ref()
@@ -690,39 +702,16 @@ impl Harness {
         }
     }
     fn review(&mut self, action: Action, summary: String) -> Reply {
-        use std::hash::{BuildHasher, RandomState};
-        let words = [
-            "amber", "blue", "green", "silver", "yellow", "red", "orange", "purple",
-        ];
-        let rand = RandomState::new().hash_one((self.epoch, self.speech_epoch, now()));
-        let phrase = format!(
-            "confirm {} {}",
-            words[(rand % 8) as usize],
-            words[((rand >> 8) % 8) as usize]
-        );
-        self.pending = Some(Pending {
-            action,
-            owner: None,
-            expires: Instant::now() + Duration::from_secs(30),
-            words: phrase.clone(),
-        });
-        let prompt = format!("Say {phrase}, or cancel.");
-        let detail = if summary.len() > 240 {
-            format!("{} More detail on screen.", clip(&summary, 215))
-        } else {
-            summary.clone()
-        };
-        Reply {
-            card: Card::Approval,
-            text: format!("{summary}\n{prompt}"),
-            spoken: format!("{detail} {prompt}"),
-        }
+        let mut request = Pending::new(action, summary);
+        let r = request.present();
+        self.pending = Some(request);
+        r
     }
     fn confirm(&mut self, words: &str) -> Result<Reply> {
         let Some(p) = self.pending.as_ref() else {
             return Err("Nothing is waiting for approval.".into());
         };
-        if p.words != words || p.expires <= Instant::now() {
+        if p.words.is_empty() || p.words != words || p.expires <= Instant::now() {
             self.close_review(
                 Status::Paused,
                 "Confirmation expired or did not match. Nothing was run.",
@@ -826,7 +815,7 @@ impl Harness {
                 p.jobs.clear();
                 p.terminals.clear();
                 p.current = None;
-                self.last_reply.clear();
+                self.readback = None;
                 self.undo = None;
                 self.store.save()?;
                 Ok(Reply::new(
@@ -1200,6 +1189,7 @@ impl Harness {
         self.data().voice = VOICES[index].into();
         self.store.save()?;
         Ok(Some(Reply {
+            view: View::Standard,
             card: Card::Voice,
             text: format!(
                 "{} is now your voice. Say “show voices” to change it.",
@@ -1216,6 +1206,7 @@ impl Harness {
                 let p = self.profile();
                 let name = NAMES[speaker::voice_id(&p.voice).unwrap_or(0)];
                 return Ok(Some(Reply {
+                    view: View::settings(p),
                     card: Card::Settings,
                     text: format!(
                         "{name}  ·  Volume {}%  ·  Speed {}%\nPause {} ms  ·  Orb {}\nSay “show models”, “show voices” or “microphone settings”.",
@@ -1275,6 +1266,7 @@ impl Harness {
             | "list voices"
             | "what voices are available" => {
                 return Ok(Some(Reply {
+                    view: View::voices(self.profile(),self.preview_voice),
                     card: Card::Voice,
                     text: "Original · Bella · Nicole · Sarah · Sky · Adam · Michael · Emma · Isabella · George · Lewis\nSay “preview Bella” or “use voice two”.".into(),
                     spoken: "You can preview a voice by name. Try Bella, Nicole, Sarah, Sky, Adam, Michael, Emma, Isabella, George, or Lewis.".into()
@@ -1408,6 +1400,7 @@ impl Harness {
                 {
                     self.preview_voice = Some(index);
                     return Ok(Some(Reply {
+                        view: View::voices(self.profile(), Some(index)),
                         card: Card::Voice,
                         text: format!(
                             "Previewing {}. Say “keep this voice” or “cancel preview”.",
@@ -1652,18 +1645,13 @@ impl Harness {
                 return Reply::new(Card::Models, "Cancelled. Your models haven't changed.");
             }
         }
+        self.replaying = false;
         let reply = self.route(&line, raw).unwrap_or_else(Reply::error);
-        if !reply.text.is_empty()
-            && !matches!(reply.card, Card::Approval | Card::Credential | Card::Error)
-            && !matches!(
-                line.as_str(),
-                "read more" | "continue reading" | "repeat that" | "say that again"
-            )
-        {
-            self.last_reply = reply.text.clone();
-            self.last_page = page_end(&reply);
+        if self.replaying {
+            reply
+        } else {
+            self.keep(reply)
         }
-        reply
     }
     fn route(&mut self, mut line: &str, raw: &str) -> Result<Reply> {
         if line.is_empty() {
@@ -1767,6 +1755,10 @@ impl Harness {
         if wake.is_some() && !self.awake {
             return Ok(Reply::quiet());
         }
+        if let Some(reply) = self.navigate(line)? {
+            self.replaying = true;
+            return Ok(reply);
+        }
         if self.has_pending() {
             if matches!(line, "cancel" | "never mind" | "nevermind" | "deny" | "no") {
                 self.close_review(
@@ -1868,6 +1860,11 @@ impl Harness {
             self.stop_chat()?;
             self.memory.interrupt();
             self.bump_speech();
+            if let Some(pending) = self.pending.as_mut() {
+                let mut visible = pending.present();
+                visible.spoken.clear();
+                return Ok(visible);
+            }
             return Ok(Reply::quiet());
         }
         if line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes") {
@@ -1930,18 +1927,6 @@ impl Harness {
                 Card::Welcome,
                 "Try open a terminal, start a subagent to list files, remember that, open settings, read note, start dictation, or what are you working on. Say stop at any time.",
             ));
-        }
-        if matches!(line, "repeat that" | "say that again") {
-            return Ok(Reply::new(Card::Caption, self.last_reply.clone()));
-        }
-        if matches!(line, "read more" | "continue reading") {
-            let more = &self.last_reply[self.last_reply.floor_char_boundary(self.last_page)..];
-            if more.is_empty() {
-                return Ok(Reply::new(Card::Caption, "That's everything."));
-            }
-            let reply = Reply::new(Card::Caption, more);
-            self.last_page += page_end(&reply);
-            return Ok(reply);
         }
         if matches!(line, "hide that" | "dismiss" | "close settings") {
             return Ok(Reply::quiet());
@@ -2079,14 +2064,6 @@ fn suffix<'a>(s: &'a str, options: &[&str]) -> Option<&'a str> {
         .find_map(|p| s.strip_prefix(p))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-fn page_end(reply: &Reply) -> usize {
-    let len = if reply.text == reply.spoken {
-        reply.spoken.len()
-    } else {
-        reply.spoken.trim_end_matches('…').len()
-    };
-    reply.text.floor_char_boundary(len.min(reply.text.len()))
 }
 fn amount(s: &str) -> Option<u64> {
     let words = s.replace('-', " ");

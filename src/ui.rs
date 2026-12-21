@@ -2,7 +2,7 @@
 //! content, never HTML, view code, approval controls, or custom event handlers.
 use crate::{
     Result,
-    harness::{Card, Reply},
+    harness::{Card, Reply, View},
     orb::{Orb, State},
     store::Profile,
 };
@@ -10,6 +10,7 @@ use fontdue::{Font, FontSettings};
 use std::path::{Path, PathBuf};
 
 pub type Pixel = [u8; 4];
+mod panels;
 type Rgb = [u8; 3];
 const WHITE: Rgb = [244, 248, 255];
 const DIM: Rgb = [177, 192, 213];
@@ -85,7 +86,17 @@ impl Surface {
         Ok(())
     }
 }
-fn font(mono: bool) -> Result<Font> {
+fn font(mono: bool) -> Result<&'static Font> {
+    use std::sync::OnceLock;
+    static MONO: OnceLock<Option<Font>> = OnceLock::new();
+    static FACE: OnceLock<Option<Font>> = OnceLock::new();
+    let slot = if mono { &MONO } else { &FACE };
+    slot.get_or_init(|| load_font(mono).ok())
+        .as_ref()
+        .ok_or("No supported system font is available".into())
+}
+
+fn load_font(mono: bool) -> Result<Font> {
     #[cfg(target_os = "macos")]
     let (root, options) = (
         PathBuf::from("/System/Library/Fonts"),
@@ -185,10 +196,84 @@ fn wrap(f: &Font, text: &str, size: f32, max: f32) -> Vec<String> {
     rows
 }
 
+// The spoken cursor and the renderer share the same font, wrap rules
+// and row count. Never advance past undisplayed text, even for a long
+// unbroken string or a narrow paragraph with many hard line breaks.
+struct Body {
+    width: f32,
+    size: f32,
+    pitch: f32,
+    limit: usize,
+}
+fn body_style(card: Card) -> Body {
+    match card {
+        Card::Terminal => Body {
+            width: 414.,
+            size: 13.,
+            pitch: 19.,
+            limit: 10,
+        },
+        Card::Approval => Body {
+            width: 414.,
+            size: 16.,
+            pitch: 22.,
+            limit: 8,
+        },
+        Card::Caption => Body {
+            width: 378.,
+            size: 16.,
+            pitch: 22.,
+            limit: 8,
+        },
+        _ => Body {
+            width: 362.,
+            size: 16.,
+            pitch: 22.,
+            limit: 8,
+        },
+    }
+}
+
+pub(crate) fn page_bytes(card: Card, text: &str, cap: usize) -> usize {
+    let Body {
+        width, size, limit, ..
+    } = body_style(card);
+    let mut end = text.floor_char_boundary(cap.min(text.len()));
+    if let Ok(f) = font(card == Card::Terminal) {
+        let fits = |end| wrap(f, &text[..end], size, width - 44.).len() <= limit;
+        if !fits(end) {
+            let (mut low, mut high) = (0, end);
+            while low + 1 < high {
+                let guess = text.floor_char_boundary((low + high) / 2);
+                if guess == low {
+                    break;
+                }
+                if fits(guess) {
+                    low = guess
+                } else {
+                    high = guess
+                }
+            }
+            end = low;
+        }
+    }
+    if end < text.len()
+        && !text[end..].starts_with(char::is_whitespace)
+        && let Some((i, ch)) = text[..end]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+        && i > end / 2
+    {
+        end = i + ch.len_utf8();
+    }
+    end.max(text.chars().next().map_or(0, char::len_utf8))
+}
+
 pub struct Painter {
     orb: Orb,
-    face: Font,
-    mono: Font,
+    face: &'static Font,
+    mono: &'static Font,
     frame: Surface,
     panel: Option<Surface>,
     key: Option<(Reply, u8, u32)>,
@@ -265,11 +350,11 @@ impl Painter {
             if !hint.is_empty() {
                 let size = 13.;
                 let origin = [
-                    (w as f32 / scale - width(&self.face, hint, size)) / 2.,
+                    (w as f32 / scale - width(self.face, hint, size)) / 2.,
                     (panel_h as f32 + n as f32 / 2.) / scale + 4.5,
                 ];
                 draw(
-                    &self.face,
+                    self.face,
                     &mut self.frame,
                     hint,
                     origin,
@@ -283,10 +368,18 @@ impl Painter {
 
     fn card(&self, r: &Reply, scale: f32, p: &Profile) -> Surface {
         use Card::*;
+        if let Some(surface) = self.panel(r, scale) {
+            return surface;
+        }
         let terminal = r.card == Terminal;
         let review = r.card == Approval;
-        let face = if terminal { &self.mono } else { &self.face };
-        let (body_size, pitch) = if terminal { (13., 19.) } else { (16., 22.) };
+        let face = if terminal { self.mono } else { self.face };
+        let Body {
+            width: max_width,
+            size: body_size,
+            pitch,
+            limit,
+        } = body_style(r.card);
         let (body, action) = if review {
             r.text
                 .rsplit_once("\nSay ")
@@ -295,16 +388,13 @@ impl Painter {
         } else {
             (r.text.as_str(), None)
         };
-        let compact = r.card == Caption;
-        let w = if terminal || review {
-            414.
-        } else if compact {
-            (width(face, body, body_size) + 44.).clamp(122., 378.)
+        let compact = r.card == Caption && !matches!(r.view, View::Page { .. });
+        let w = if compact {
+            (width(face, body, body_size) + 44.).clamp(122., max_width)
         } else {
-            362.
+            max_width
         };
         let mut rows = wrap(face, body, body_size, w - 44.);
-        let limit = if terminal { 10 } else { 8 };
         let more = rows.len() > limit;
         if more {
             rows.truncate(limit);
@@ -318,6 +408,12 @@ impl Painter {
         let meter = r.card == Volume;
         let hint = if let Some(a) = action {
             a
+        } else if let View::Page { number, more } = r.view {
+            match (number, more) {
+                (1, _) => "Page 1  ·  Say “Read more”".into(),
+                (_, true) => format!("Page {number}  ·  “Read more” or “Previous page”"),
+                (_, false) => format!("Page {number}  ·  Say “Previous page” to go back"),
+            }
         } else if more {
             "Say “Read more”".to_string()
         } else {
@@ -362,7 +458,7 @@ impl Painter {
         };
         if !compact {
             if terminal {
-                draw(&self.mono, paper, ">_", [19., 29.], 14., accent)
+                draw(self.mono, paper, ">_", [19., 29.], 14., accent)
             } else {
                 for (i, length) in [6., 12., 18., 10., 5.].into_iter().enumerate() {
                     paper.rect(
@@ -373,14 +469,19 @@ impl Painter {
                     );
                 }
             }
-            draw(&self.face, paper, r.card.title(), [44., 29.], 14., accent);
+            draw(self.face, paper, r.card.title(), [44., 29.], 14., accent);
             if review && !hint.is_empty() {
-                let label = "30 seconds";
+                let detail = if let View::Page { number, .. } = r.view {
+                    format!("Page {number}  ·  30 seconds")
+                } else {
+                    "30 seconds".into()
+                };
+                let label = &detail;
                 draw(
-                    &self.face,
+                    self.face,
                     paper,
                     label,
-                    [w - width(&self.face, label, 12.) - 21., 29.],
+                    [w - width(self.face, label, 12.) - 21., 29.],
                     12.,
                     DIM,
                 )
@@ -405,7 +506,7 @@ impl Painter {
         if !hint.is_empty() {
             paper.rect([20., h - 46., w - 40., 1.], 0., [81, 106, 138], 110);
             draw(
-                &self.face,
+                self.face,
                 paper,
                 &hint,
                 [21., h - 17.],
@@ -433,6 +534,8 @@ pub fn preview(dir: &Path) -> Result<()> {
             "Task 2. Run cargo test --locked in terminal 1, workspace/? The project will have your account's access.\nSay confirm silver blue, or cancel.",
         ),
         ("volume", Card::Volume, "Volume 72 percent."),
+        ("settings", Card::Settings, "Voice settings"),
+        ("voices", Card::Voice, "Voices"),
         (
             "models",
             Card::Models,
@@ -455,7 +558,37 @@ pub fn preview(dir: &Path) -> Result<()> {
             "Task 2. Searching for the release notes.\nTask 1. Finished checking the build.",
         ),
     ] {
-        let r = Reply::new(card, text);
+        let mut r = Reply::new(card, text);
+        use crate::{harness::ModelRow, models::Selection};
+        r.view = match card {
+            Card::Models => {
+                let mut sample = p.clone();
+                sample.agent_model = Selection::Installed {
+                    tag: "1.7b".into(),
+                    sha256: "example".into(),
+                };
+                View::Models {
+                    items: vec![
+                        ModelRow::new(1, &sample.chat_model, "523 MB".into(), &sample),
+                        ModelRow::new(2, &sample.agent_model, "1.4 GB".into(), &sample),
+                        ModelRow::new(
+                            3,
+                            &Selection::Installed {
+                                tag: "8b".into(),
+                                sha256: "example".into(),
+                            },
+                            "5.2 GB".into(),
+                            &sample,
+                        ),
+                    ],
+                    total: 3,
+                }
+            }
+            Card::Voice => View::voices(&p, Some(1)),
+            Card::Settings => View::settings(&p),
+            Card::Conversation => View::context(1, 4, 16, "Mnemosyne for chats and saves"),
+            _ => View::Standard,
+        };
         let state = State {
             working: card == Card::Task,
             ..Default::default()

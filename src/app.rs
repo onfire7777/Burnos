@@ -93,6 +93,7 @@ impl App {
         if first {
             self.h.awaiting_setup = true;
             self.show(Reply {
+                view: Default::default(),
                 card: Card::Welcome,
                 text: "I’m listening on this device. Say “I’m ready” or ask me anything.".into(),
                 spoken: speaker::HELLO.into(),
@@ -440,7 +441,7 @@ pub fn run(options: Launch) -> Result<()> {
             break;
         }
         app.update();
-        if app.testing && !app.h.last_reply.is_empty() {
+        if app.testing && app.h.has_readback() {
             heard = true
         }
         if now >= next {

@@ -1,0 +1,89 @@
+//! Small, application-owned views. Labels can come from app state or
+//! data. A view can never introduce handlers, permissions or commands.
+use crate::{models::Selection, speaker, store::Profile};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum View {
+    #[default]
+    Standard,
+    Page {
+        number: usize,
+        more: bool,
+    },
+    Facts {
+        rows: Vec<(&'static str, String)>,
+        hint: &'static str,
+    },
+    Models {
+        items: Vec<ModelRow>,
+        total: usize,
+    },
+    Voices {
+        selected: usize,
+        preview: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelRow {
+    pub number: usize,
+    pub label: String,
+    pub size: String,
+    pub assignment: &'static str,
+}
+impl ModelRow {
+    pub(crate) fn new(number: usize, choice: &Selection, size: String, p: &Profile) -> Self {
+        let matches = |active: &Selection| match (choice, active) {
+            (Selection::File { name, .. }, Selection::File { name: selected, .. }) => {
+                name == selected
+            }
+            _ => active == choice,
+        };
+        let assignment = match (matches(&p.chat_model), matches(&p.agent_model)) {
+            (true, true) => "Chat + agents",
+            (true, false) => "Chat",
+            (false, true) => "Agents",
+            _ => "",
+        };
+        Self {
+            number,
+            label: choice.label(),
+            size,
+            assignment,
+        }
+    }
+}
+
+impl View {
+    pub(crate) fn settings(p: &Profile) -> Self {
+        let name = speaker::NAMES[speaker::voice_id(&p.voice).unwrap_or(0)];
+        Self::Facts {
+            rows: vec![
+                ("Voice", name.into()),
+                ("Volume", format!("{}%", p.volume)),
+                ("Speed", format!("{}%", p.speed)),
+                ("Pause", format!("{} ms", p.pause_ms)),
+                ("Orb size", format!("{} px", p.size)),
+            ],
+            hint: "Say “Show voices” or “Show models”",
+        }
+    }
+
+    pub(crate) fn voices(p: &Profile, preview: Option<usize>) -> Self {
+        Self::Voices {
+            selected: speaker::voice_id(&p.voice).unwrap_or(0),
+            preview,
+        }
+    }
+
+    pub(crate) fn context(active: u64, n: usize, limit: usize, memory: &str) -> Self {
+        Self::Facts {
+            rows: vec![
+                ("Conversation", active.to_string()),
+                ("Recent turns", format!("{n} of {limit}")),
+                ("Memory", memory.into()),
+            ],
+            hint: "Say “Short context” or “Extended context”",
+        }
+    }
+}

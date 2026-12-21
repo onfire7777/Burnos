@@ -45,7 +45,7 @@ impl Harness {
         self.stop_chat()?;
         self.clear_desktop_readback();
         let selected = self.desktop.selected_text()?;
-        if sensitive(&normal(&selected)) || self.providers.contains_key(&selected) {
+        if sensitive(&selected) || self.providers.contains_key(&selected) {
             return Err(
                 "That selection may contain credentials. Select only the text you want to read."
                     .into(),
@@ -62,7 +62,7 @@ impl Harness {
         }
         if question.len() > 512
             || question.trim().is_empty()
-            || sensitive(&normal(&question))
+            || sensitive(&question)
             || self.providers.contains_key(&question)
         {
             return Err("Ask a short question without credentials.".into());

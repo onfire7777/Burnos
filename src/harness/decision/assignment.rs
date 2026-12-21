@@ -38,7 +38,7 @@ impl LocalRead {
                 format!("{count} visible file{}.", if count == 1 { "" } else { "s" })
             }
         };
-        if sensitive(&normal(&answer)) {
+        if sensitive(&answer) {
             return Err(
                 "That result may contain a credential. I stopped before reading it aloud.".into(),
             );

@@ -176,7 +176,7 @@ impl Route {
         if self.connection.contains_key(std::str::from_utf8(&body)?) {
             return Err("Keep the provider key in the private field.".into());
         }
-        let mut stream = protocol::Events::default();
+        let mut stream = protocol::Events::guarded(&self.connection.key);
         self.connection
             .stream("/responses", Some(body), cancel, |bytes| {
                 stream.feed(bytes, &mut |s| {

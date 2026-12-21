@@ -73,7 +73,7 @@ impl Harness {
             return None;
         }
         let line = normal(goal);
-        if providers::local_read(&line) || sensitive(&line) || self.providers.contains_key(goal) {
+        if providers::local_read(&line) || sensitive(goal) || self.providers.contains_key(goal) {
             return None;
         }
         let cancel = Arc::new(AtomicBool::new(false));

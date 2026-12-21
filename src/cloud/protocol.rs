@@ -2,7 +2,7 @@
 //! types never become app actions. Even a complete sentence is provisional
 //! until the provider reports a completed response.
 use super::*;
-use crate::{harness::sensitive, store::Dialogue, tools::normal};
+use crate::{privacy::sensitive, store::Dialogue};
 use serde_json::{Value, json};
 
 fn valid_model(id: &str) -> bool {
@@ -12,7 +12,7 @@ fn valid_model(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-:/+".contains(&b))
         && !id.starts_with(['-', ':', '/', '.'])
         && !id.contains("..")
-        && !sensitive(&normal(id))
+        && !sensitive(id)
 }
 
 pub(super) fn catalog(provider: Provider, v: &Value) -> Result<Vec<String>> {
@@ -83,17 +83,14 @@ pub(super) fn message(
     if !valid_model(model)
         || question.len() > 4096
         || question.trim().is_empty()
-        || sensitive(&normal(question))
+        || sensitive(question)
     {
         return Err("Check the selected model and keep secrets out of your request.".into());
     }
     let mut input = vec![];
     if !agent {
         for turn in history {
-            if !turn.superseded
-                && !sensitive(&normal(&turn.request))
-                && !sensitive(&normal(&turn.answer))
-            {
+            if turn.reusable() {
                 input.push(json!({"role":"user","content":turn.request}));
                 input.push(json!({"role":"assistant","content":turn.answer}));
             }
@@ -116,14 +113,23 @@ const FAILED: &str =
 const LIMIT: usize = 16 * 1024;
 
 #[derive(Default)]
-pub(super) struct Events {
+pub(super) struct Events<'a> {
+    // Borrow the credential only for the duration of one network request.
+    // Check the full stream before deriving a shorter speech preview.
+    key: Option<&'a Secret>,
     line: Vec<u8>,
     data: Vec<u8>,
     text: String,
     complete: bool,
     usage: Option<crate::usage::Sample>,
 }
-impl Events {
+impl<'a> Events<'a> {
+    pub(super) fn guarded(key: &'a Secret) -> Self {
+        Self {
+            key: Some(key),
+            ..Self::default()
+        }
+    }
     pub fn feed(&mut self, bytes: &[u8], preview: &mut impl FnMut(&str)) -> Result<()> {
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             if self.line.len() + part.len() > 256 * 1024 {
@@ -171,9 +177,25 @@ impl Events {
                 if self.text.len() + delta.len() > LIMIT || delta.contains('\0') {
                     return Err(INVALID.into());
                 }
+                let previous = self.text.len();
                 self.text.push_str(delta);
-                if self.text.len() <= 320 && !sensitive(&normal(&self.text)) {
-                    preview(&self.text);
+                if self.text.len() <= 320
+                    && self.key.is_none_or(|k| !self.text.contains(k.as_str()))
+                    && !sensitive(&self.text)
+                {
+                    // A period can split a JWT, and ! or ? can occur before
+                    // the @ in URL credentials. Hold that last word back.
+                    // The speech guard still requires a clause with lookahead.
+                    let complete = self.text.trim_end_matches(|c: char| !c.is_whitespace());
+                    let tail = &self.text[complete.len()..];
+                    let prefix = if tail.ends_with(['?', '!']) && !tail.contains([':', '/', '@']) {
+                        &self.text
+                    } else {
+                        complete
+                    };
+                    if prefix.len() > previous {
+                        preview(prefix);
+                    }
                 }
             }
             "response.failed" | "response.incomplete" | "response.cancelled" | "error" => {
@@ -210,7 +232,7 @@ impl Events {
                 if final_text.trim().is_empty() {
                     return Err(FAILED.into());
                 }
-                if sensitive(&normal(&final_text)) {
+                if sensitive(&final_text) {
                     return Err(
                         "The response may contain a credential. I won't read it aloud.".into(),
                     );
@@ -232,5 +254,57 @@ impl Events {
             return Err(FAILED.into());
         }
         Ok((self.text.trim().to_owned(), self.usage))
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::Events;
+    use crate::cloud::tests::{completion, delta};
+
+    #[test]
+    fn normal_questions_and_exclamations_can_still_be_previewed() {
+        for ending in ["Ready?", "Welcome!"] {
+            let mut stream = Events::default();
+            let mut previews = Vec::new();
+            for part in ["Lights are on. ", ending] {
+                stream
+                    .feed(delta(part).as_bytes(), &mut |s| previews.push(s.to_owned()))
+                    .unwrap();
+            }
+            assert_eq!(
+                previews,
+                [
+                    "Lights are on. ".to_owned(),
+                    format!("Lights are on. {ending}")
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn stream_never_previews_a_credential_prefix() {
+        for secret in [
+            "AKIA0123456789ABCDEF",
+            "eyJexample.eyJexample.signature",
+            "redis://demo:sample!@local.invalid",
+            "https://demo:sample?more@local.invalid",
+        ] {
+            for split in 1..secret.len() {
+                let mut stream = Events::default();
+                let mut previews = Vec::new();
+                let mut offer = |s: &str| previews.push(s.to_owned());
+                let words = format!("Lights are on. {secret}");
+                for part in ["Lights are on. ", &secret[..split], &secret[split..]] {
+                    stream.feed(delta(part).as_bytes(), &mut offer).unwrap();
+                }
+                assert!(
+                    stream
+                        .feed(completion(&words).as_bytes(), &mut offer)
+                        .is_err()
+                );
+                assert_eq!(previews, ["Lights are on. "]);
+            }
+        }
     }
 }

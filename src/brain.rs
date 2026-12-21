@@ -807,13 +807,19 @@ impl Request {
     ) {
         let success = result.is_ok();
         let answer = result.unwrap_or_else(|e| e.to_string());
+        let hidden = self.job.role != Role::Terminal && crate::privacy::sensitive(&answer);
         let _ = self.events.send(Event::Done {
             id: self.job.id,
             run: self.job.run,
-            success,
+            success: success && !hidden,
             style,
             cited,
-            answer: clip(&answer, tools::OUTPUT),
+            answer: if hidden {
+                "This reply may contain a credential. I kept it out of speech and conversation."
+                    .into()
+            } else {
+                clip(&answer, tools::OUTPUT)
+            },
             trace,
         });
     }
@@ -1008,7 +1014,7 @@ fn work(
         let query = passage.query(&req.job.goal);
         let answer = model.complete(&Prompt::single(RESULT_READER, &query), 96, check, None)?;
         check()?;
-        if reformed::is_call(&answer) || crate::harness::sensitive(&tools::normal(&answer)) {
+        if reformed::is_call(&answer) || crate::harness::sensitive(&answer) {
             return Err("I couldn't answer from that passage.".into());
         }
         let answer = spoken_answer(&req.job.goal, &[], answer);
@@ -1212,6 +1218,45 @@ fn work(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_replies_and_errors_are_withheld_before_clipping() {
+        let deliver = |role, result| {
+            let (events, receiver) = std::sync::mpsc::channel();
+            Request {
+                passage: None,
+                early_speech: false,
+                model: Default::default(),
+                session: None,
+                job: Job::new(1, role, "Help"),
+                context: String::new(),
+                history: vec![],
+                recollection: None,
+                project: None,
+                cancel: Default::default(),
+                events,
+            }
+            .finish(result, vec![]);
+            let Event::Done {
+                success, answer, ..
+            } = receiver.try_recv().unwrap()
+            else {
+                panic!("missing result");
+            };
+            (success, answer)
+        };
+        for role in [Role::Talk, Role::Agent] {
+            let private = format!("{} API_KEY=fixture", "x".repeat(tools::OUTPUT));
+            for result in [Ok(private.clone()), Err(private.clone().into())] {
+                let (success, answer) = deliver(role.clone(), result);
+                assert!(!success && answer.starts_with("This reply may contain a credential."));
+            }
+        }
+        assert_eq!(
+            deliver(Role::Talk, Err("Offline".into())),
+            (false, "Offline".into())
+        );
+    }
+
     #[test]
     fn question_agents_cannot_decode_a_tool_call() {
         for goal in [

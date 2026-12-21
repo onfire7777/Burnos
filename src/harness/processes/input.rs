@@ -163,7 +163,7 @@ impl Harness {
             if text.contains("[sensitive output hidden]")
                 || text.contains("[console display limit reached]")
                 || crate::web::flagged(&text)
-                || sensitive(&normal(&text))
+                || sensitive(&text)
                 || self.providers.contains_key(&text)
             {
                 return Err("This terminal may contain private data or instructions to an assistant. I kept it out of the model.".into());

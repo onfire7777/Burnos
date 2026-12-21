@@ -1,63 +1,13 @@
-//! ANSI recognizer adapted from Reformed Agent 55c5449, crates/hermes-tools/src/ansi_strip.rs.
-//! Secret families follow credential_guard.rs and tools/terminal.rs.
-//! MIT. See packaging/source-licenses/Reformed-Agent.txt.
-//! Screen entire records before budget clipping, including split UTF-8 and ANSI.
-use regex::RegexSet;
-use std::borrow::Cow;
+//! Guard complete records before clipping, including split UTF-8 and ANSI.
 use std::sync::LazyLock;
-use std::sync::OnceLock;
-
-use regex::Regex;
-
-fn escape_regex() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(concat!(
-            r"\x1b(?:",
-            r"\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]", // CSI
-            r"|\][\s\S]*?(?:\x07|\x1b\\)",            // OSC, BEL or ST
-            r"|[PX^_][\s\S]*?\x1b\\",                 // DCS, SOS, PM, APC
-            r"|[\x20-\x2f]+[\x30-\x7e]",              // nF
-            r"|[\x30-\x7e]",                          // Fp, Fe, Fs
-            r")",
-            r"|\x{9b}[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]", // 8-bit CSI
-            r"|\x{9d}[\s\S]*?(?:\x07|\x{9c})",             // 8-bit OSC
-            r"|[\x{80}-\x{9f}]",                           // other C1 controls
-        ))
-        .expect("ANSI escape regex")
-    })
+/// Keep the terminal's conservative treatment of raw Basic tokens.
+pub(super) fn sensitive(text: &str) -> bool {
+    static BASIC: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bbasic\s+[a-z0-9_+/=-]{8,}").expect("terminal Basic pattern")
+    });
+    crate::privacy::sensitive(text) || BASIC.is_match(&strip_ansi(text))
 }
-
-/// `text` without its terminal escape sequences; borrowed when it has none.
-fn strip_ansi(text: &str) -> Cow<'_, str> {
-    let has_escape = text
-        .chars()
-        .any(|c| c == '\u{1b}' || ('\u{80}'..='\u{9f}').contains(&c));
-    if !has_escape {
-        return Cow::Borrowed(text);
-    }
-    escape_regex().replace_all(text, "")
-}
-
-// Whole-record suppression covers quoted values containing whitespace.
-// Do this after removing presentation sequences, before either head/tail
-// clipping or feeding a terminal result into another model call.
-static PATTERNS: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-    r#"(?i)\b[A-Z0-9_-]*(?:secret|token|api[_ -]*key|password|passwd|pwd|access[_ -]*key|private[_ -]?key|client[_ -]?secret|session[_ -]?id)[A-Z0-9_-]*["']?\s*[:=]"#,
-    r"(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key)\s*:",
-    r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9_+/=-]{8,}",
-    r"(?i)\b(?:https?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s/]+@",
-    r"(?i)\b(?:sk-|(?:s|r)k_(?:live|test)_|github_pat_|gh[pousr]_|xox[baprs]-|glpat-)[A-Za-z0-9_-]{8,}",
-    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}\b",
-    r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b",
-    r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-    r#"(?i)(?:--(?:password|token|secret|api[_-]?key)|\b(?:password|passcode|api key) is)\s+\S+"#,
-]).expect("fixed terminal redaction rules")
-});
-pub(crate) fn sensitive(text: &str) -> bool {
-    PATTERNS.is_match(text) || text.contains("PRIVATE KEY-----")
-}
+use crate::privacy::strip_ansi;
 pub(super) const HIDDEN: &str = "[sensitive output hidden]";
 pub(super) const LONG: &str = "[long line of output omitted]";
 const MAX_LINE: usize = 16 * 1024;
@@ -118,7 +68,7 @@ impl Records {
         if self.over {
             return (LONG.into(), false);
         }
-        if sensitive(text) {
+        if sensitive(&raw) {
             return (HIDDEN.into(), false);
         }
         (
@@ -153,6 +103,17 @@ mod tests {
         out.extend_from_slice(s.remaining().as_bytes());
         String::from_utf8(out).unwrap()
     }
+    #[test]
+    fn opaque_basic_fields_stay_hidden_in_output() {
+        for shape in [
+            "Basic 12345678",
+            "bAsic aaaaaaaaaaaaaaaaa",
+            "Basic \x1b[34m012345678\x1b[0m",
+        ] {
+            assert_eq!(collect(shape.as_bytes(), 1), HIDDEN);
+        }
+    }
+
     #[test]
     fn split_ansi_secrets_and_utf8_have_one_result() {
         let source = "Café \x1b[32mOK\x1b[0m\r\nAPI_\x1b[31mKEY\x1b[0m=\"fictional secret\"\n-----BEGIN TEST PRIVATE KEY-----\nnot shown\n-----END TEST PRIVATE KEY-----\r\nAuthorization: Bearer never-show\n\x1b]8;;https://example.org\x1b\\link\x1b]8;;\x1b\\ done";

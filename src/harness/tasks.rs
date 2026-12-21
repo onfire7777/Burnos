@@ -145,10 +145,7 @@ impl Harness {
             return Err("I don't have space for two tasks. No agents started.".into());
         }
         if goals.iter().any(|g| {
-            g.trim().is_empty()
-                || g.len() > 4096
-                || sensitive(&normal(g))
-                || self.providers.contains_key(g)
+            g.trim().is_empty() || g.len() > 4096 || sensitive(g) || self.providers.contains_key(g)
         }) {
             return Err("Give each agent a short goal without credentials.".into());
         }

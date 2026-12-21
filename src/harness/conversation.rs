@@ -75,7 +75,7 @@ impl Harness {
                 ),
             );
         }
-        if let Some(last) = self.profile().active_chat().last() {
+        if let Some(last) = self.profile().active_chat().last().filter(|t| !t.private()) {
             reply.text.push_str(&format!(
                 "\nYou asked  ·  {}\nBurnOS  ·  {}",
                 clip(&last.request, 85),
@@ -306,7 +306,11 @@ impl Harness {
                 rows.push(format!(
                     "{}{label}  ·  {}",
                     turn.session,
-                    clip(&turn.request, 66)
+                    if turn.private() {
+                        "Private turn hidden".into()
+                    } else {
+                        clip(&turn.request, 66)
+                    }
                 ));
             }
             if rows.is_empty() {
@@ -411,7 +415,7 @@ impl Harness {
         } else {
             ("You said", &turn.request)
         };
-        if sensitive(&normal(text)) {
+        if turn.private() || self.providers.contains_key(text) {
             return Ok(card("I can't repeat private credentials.".into()));
         }
         let source = if assistant {

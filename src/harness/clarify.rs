@@ -25,7 +25,7 @@ fn safe(text: &str) -> bool {
     let key = normal(text);
     !key.is_empty()
         && !text.chars().any(char::is_control)
-        && !sensitive(&key)
+        && !sensitive(text)
         && ![
             "password",
             "passcode",
@@ -263,7 +263,7 @@ impl Harness {
         if line.starts_with("confirm ") || matches!(line, "confirm" | "approve" | "yes") {
             return Ok(Some(q.reply(*owner)));
         }
-        if sensitive(line) || self.providers.contains_key(raw) {
+        if sensitive(raw) || self.providers.contains_key(raw) {
             return Ok(Some(Reply::new(
                 Card::Credential,
                 "Keep credentials out of voice replies.",

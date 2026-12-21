@@ -297,7 +297,7 @@ impl Index {
                 continue;
             }
             let name = self.name(doc, id, el, role);
-            if crate::harness::sensitive(&crate::tools::normal(&name)) {
+            if crate::harness::sensitive(&name) {
                 continue;
             }
             page.controls.push(Control {

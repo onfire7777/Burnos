@@ -335,7 +335,7 @@ pub(crate) fn valid_text(s: &str) -> bool {
     !line.is_empty()
         && s.len() <= 240
         && !s.chars().any(char::is_control)
-        && !crate::harness::sensitive(&line)
+        && !crate::harness::sensitive(s)
         && !super::flagged(s)
         && !s.contains('@')
         && s.chars().filter(|c| c.is_numeric()).count() < 6

@@ -292,7 +292,7 @@ pub(crate) fn recycled(previous: &str, next: &str) -> bool {
 }
 
 pub(crate) fn usable(turn: &Dialogue, earlier: &[Dialogue]) -> bool {
-    !turn.superseded
+    turn.reusable()
         && !copied_request(&turn.request, &turn.answer)
         && !prior(
             &turn.request,

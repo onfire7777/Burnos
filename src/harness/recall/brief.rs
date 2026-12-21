@@ -67,7 +67,7 @@ impl Harness {
         if goal.is_empty()
             || goal.len() > 512
             || goal.chars().any(char::is_control)
-            || sensitive(&normal(&goal))
+            || sensitive(&goal)
         {
             return Err("Use a short goal without private credentials.".into());
         }

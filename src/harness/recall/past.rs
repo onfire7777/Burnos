@@ -4,7 +4,7 @@
 use super::*;
 
 pub(super) fn usable(turn: &Dialogue) -> bool {
-    !turn.superseded && !turn.request.trim().is_empty() && !sensitive(&normal(&turn.request))
+    turn.eligible_text()
 }
 
 pub(super) fn subject(line: &str) -> Option<&str> {
@@ -51,7 +51,7 @@ impl Harness {
             usable(turn)
                 && !crate::store::copied_request(&turn.request, &turn.answer)
                 && !turn.answer.trim().is_empty()
-                && !sensitive(&normal(&turn.answer))
+                && !sensitive(&turn.answer)
                 && commands::earlier_answer(&normal(&turn.request)).is_none()
                 && scope.as_ref().is_none_or(|in_scope| in_scope(turn))
                 && (memory::contains_topic(topic, &turn.request)

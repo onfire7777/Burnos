@@ -142,7 +142,7 @@ impl Harness {
         if text.trim().is_empty()
             || text.len() > 1024
             || text.chars().any(char::is_control)
-            || sensitive(&normal(text))
+            || sensitive(text)
             || self.providers.contains_key(text)
         {
             return Err("Use short text without credentials or control characters.".into());

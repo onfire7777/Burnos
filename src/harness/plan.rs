@@ -119,7 +119,7 @@ fn valid(text: &str, max: usize) -> bool {
     text.trim() == text
         && text.len() <= max
         && !text.chars().any(char::is_control)
-        && !sensitive(&normal(text))
+        && !sensitive(text)
 }
 fn checked(row: &Item) -> Result<()> {
     if row.title.is_empty() || !valid(&row.title, 240) || !valid(&row.description, 600) {

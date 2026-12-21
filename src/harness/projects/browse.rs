@@ -63,7 +63,7 @@ impl Start {
                     '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}',
                     '\u{2067}', '\u{2068}', '\u{2069}',
                 ])
-                || sensitive(&normal(&name))
+                || sensitive(&name)
                 || !entry.file_type().is_ok_and(|t| t.is_dir())
             {
                 continue;

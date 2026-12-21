@@ -30,7 +30,7 @@ impl Choice {
             return None;
         }
         let line = normal(text);
-        if crate::harness::sensitive(&line) {
+        if crate::harness::sensitive(text) {
             return None;
         }
         match line.as_str() {

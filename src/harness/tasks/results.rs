@@ -50,7 +50,7 @@ impl Harness {
     }
 
     pub(crate) fn explain_results(&mut self, ids: &[u64], question: &str) -> Result<Reply> {
-        if !(1..=2).contains(&ids.len()) || question.len() > 512 || sensitive(&normal(question)) {
+        if !(1..=2).contains(&ids.len()) || question.len() > 512 || sensitive(question) {
             return Err("Choose one or two tasks and ask a short question.".into());
         }
         let mut inputs = Vec::new();
@@ -66,9 +66,9 @@ impl Harness {
             if job.memory_source.is_some() || job.skill.is_some() {
                 return Err("Ask about the original memory or saved skill directly.".into());
             }
-            if sensitive(&normal(&job.result))
+            if sensitive(&job.result)
                 || self.providers.contains_key(&job.result)
-                || sensitive(&normal(&job.goal))
+                || sensitive(&job.goal)
                 || self.providers.contains_key(&job.goal)
             {
                 return Err("This task may contain credentials. Check it privately.".into());

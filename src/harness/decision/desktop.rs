@@ -168,7 +168,7 @@ impl Harness {
                         let value = p
                             .value
                             .clone()
-                            .filter(|v| !sensitive(&normal(v)) && !self.providers.contains_key(v));
+                            .filter(|v| !sensitive(v) && !self.providers.contains_key(v));
                         if fill && value.is_none() {
                             return Ok(None);
                         }

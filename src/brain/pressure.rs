@@ -27,7 +27,8 @@ pub(super) fn recap<'a>(
     let explicit = normal(focus);
     for (position, d) in turns.enumerate() {
         let text = d.request.trim();
-        if d.superseded
+        // The rollover buffer contains the owner’s statement alone.
+        if !d.eligible_text()
             || !crate::harness::is_statement(text)
             || text.split_whitespace().count() < 3
             || crate::store::mirror::literal(text).is_some()
@@ -204,6 +205,7 @@ mod tests {
                 ..dialogue("We chose Red for the workshop.", "retired")
             },
             dialogue("My password is not for the workshop", "credential"),
+            dialogue("The workshop is held on Monday.", "AP\u{200b}I_KEY=sample"),
         ];
         let recap = recap(items.iter(), "What is the name of the workshop?", "");
         assert_eq!(recap, vec![items[0].request.clone()]);

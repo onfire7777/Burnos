@@ -62,6 +62,9 @@ impl Server {
             return Err("The source is unavailable for correction.".into());
         }
         let mut text = string(r, "content")?.trim();
+        if crate::privacy::sensitive(text) || !super::scope_matches(r) {
+            return Err("Choose another source for correction.".into());
+        }
         if r["source_type"] == "conversation" {
             text = legacy_user_words(text).ok_or("Choose your own statement.")?;
         }

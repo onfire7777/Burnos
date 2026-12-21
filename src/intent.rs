@@ -232,7 +232,7 @@ impl Router {
                     | "stop that"
             )
             || line.starts_with("confirm ")
-            || crate::harness::sensitive(line)
+            || crate::harness::sensitive(raw)
         {
             return None;
         }

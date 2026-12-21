@@ -69,7 +69,7 @@ fn safe(label: &str) -> bool {
             '/', '\\', ':', '|', ';', '\u{202e}', '\u{202d}', '\u{2066}', '\u{2067}', '\u{2068}',
             '\u{2069}',
         ])
-        && !crate::harness::sensitive(&plain)
+        && !crate::harness::sensitive(label)
         && !plain.split_whitespace().any(|s| {
             matches!(
                 s,

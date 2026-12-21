@@ -162,7 +162,7 @@ impl Step {
     }
     pub(super) fn bind(&self, input: &str) -> Result<String> {
         let input = input.trim_end_matches(['.', '!', '?', ',', ':']).trim();
-        if input.len() > 350 || input.chars().any(char::is_control) || sensitive(&normal(input)) {
+        if input.len() > 350 || input.chars().any(char::is_control) || sensitive(input) {
             return Err("Use a short value without secrets.".into());
         }
         let (verb, example) = match self {

@@ -15,7 +15,7 @@ fn safe(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 320
         && !s.chars().any(char::is_control)
-        && !sensitive(&normal(s))
+        && !sensitive(s)
         && !flagged(s)
 }
 
@@ -258,7 +258,7 @@ pub(super) fn parse(address: PageUrl, raw: &str, refs: &str, raw_links: &str) ->
         if line.is_empty()
             || line.starts_with("ref=")
             || line.starts_with("...(")
-            || sensitive(&normal(line))
+            || sensitive(line)
         {
             continue;
         }

@@ -96,6 +96,7 @@ fn allowed(phrase: &str, question: &str, history: &[Dialogue]) -> bool {
             phrase,
             history.iter().map(|t| t.request.as_str()),
         )
+        || crate::harness::sensitive(phrase)
         || crate::harness::sensitive(&format!("{} ", tools::normal(phrase)))
     {
         return false;

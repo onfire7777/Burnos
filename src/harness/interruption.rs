@@ -109,10 +109,7 @@ impl Harness {
         text: &str,
         source: Option<(Source, String)>,
     ) -> Result<Reply> {
-        if !self.available_for_question()
-            || sensitive(&normal(text))
-            || self.providers.contains_key(text)
-        {
+        if !self.available_for_question() || sensitive(text) || self.providers.contains_key(text) {
             return Ok(self.keep_review());
         }
         // Keep the selected local chat model. Do not touch the hosted route,

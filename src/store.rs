@@ -205,6 +205,20 @@ pub struct Dialogue {
     pub(crate) usage: Option<crate::usage::Usage>,
 }
 
+impl Dialogue {
+    pub(crate) fn private(&self) -> bool {
+        crate::privacy::sensitive(&self.request) || crate::privacy::sensitive(&self.answer)
+    }
+    /// Check the original, complete exchange before clipping, recap, retry
+    /// or reuse. Retiring one side invalidates the other as context too.
+    pub(crate) fn eligible_text(&self) -> bool {
+        !self.superseded && !self.request.trim().is_empty() && !self.private()
+    }
+    pub(crate) fn reusable(&self) -> bool {
+        self.eligible_text() && !self.answer.trim().is_empty()
+    }
+}
+
 pub const CHAT_HISTORY: usize = 16;
 pub const EXTENDED_HISTORY: usize = 40;
 

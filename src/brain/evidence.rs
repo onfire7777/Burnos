@@ -80,7 +80,7 @@ impl Ledger {
         req.check()?;
         let ok = result.is_ok();
         let text = result.unwrap_or_else(|e| e.to_string());
-        if crate::harness::sensitive(&tools::normal(&text)) {
+        if crate::harness::sensitive(&text) {
             return Err("That file may contain credentials. I stopped the agent.".into());
         }
         self.consecutive_errors = if ok { 0 } else { self.consecutive_errors + 1 };

@@ -229,7 +229,7 @@ pub(crate) fn declarative(text: &str) -> bool {
     !s.is_empty()
         && !matches!(s.as_str(), "cancel" | "never mind" | "nevermind")
         && !text.contains('?')
-        && !sensitive(&s)
+        && !sensitive(text)
         && !matches!(
             s.split_whitespace().next(),
             Some(

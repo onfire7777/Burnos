@@ -195,7 +195,7 @@ impl Harness {
     }
 
     pub(super) fn lookup(&self, job: &Job, cancel: &Cancel) -> Option<memory::Ticket> {
-        if job.role != Role::Talk || !self.profile().memory_on || sensitive(&normal(&job.goal)) {
+        if job.role != Role::Talk || !self.profile().memory_on || sensitive(&job.goal) {
             return None;
         }
         let client = self.memory.client.as_ref()?;
@@ -220,7 +220,7 @@ impl Harness {
             && (2..5).contains(&query.split_whitespace().count())
             && let Some(last) = self.profile().recent_chat().last()
             && last.allow_lookup
-            && !sensitive(&normal(&last.request))
+            && !sensitive(&last.request)
         {
             query = format!("{} {}", clip(&last.request, 160), query);
         }
@@ -399,7 +399,7 @@ impl Harness {
                             "records"
                         };
                         let summary = format!(
-                            "Forget {} matching {noun} about “{}” and remove matching chat turns? {}",
+                            "Forget {} matching {noun} about “{}” across all memory branches and remove matching chat turns? {}",
                             preview.count,
                             preview.query,
                             examples.join(" · ")
@@ -585,7 +585,7 @@ impl Harness {
         let current = local
             .iter()
             .rev()
-            .find(|d| !d.superseded && question.matches(&d.request))
+            .find(|d| d.eligible_text() && question.matches(&d.request))
             .map(|d| d.request.clone());
         self.memory.sources.clear();
         if let Some(h) = hit

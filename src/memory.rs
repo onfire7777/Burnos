@@ -198,9 +198,10 @@ impl Client {
                         .ok_or("Memory is unavailable")?
                         .apply(packet.op)
                 })();
-                // A rejected call can include private server diagnostics. Only
-                // return our fixed messages. Reconnect on the next request.
-                if answer.is_err() {
+                // A local validation failure or a matching, well-framed
+                // rejection doesn't strand an RPC. Keep the warm service.
+                // Never replay an operation here, even after a timeout.
+                if engine.as_ref().is_some_and(|s| !s.connection.reusable()) {
                     engine = None;
                 }
                 let _ = packet.reply.send(answer);
@@ -289,8 +290,58 @@ fn legacy_user_words(text: &str) -> Option<&str> {
     Some(text)
 }
 
+fn identity_matches(value: &Value) -> bool {
+    value.is_object()
+        && value.get("tenant_id").is_none_or(|v| v == TENANT)
+        && value.get("user_id").is_none_or(|v| v == OWNER)
+}
+
+// Lean search results omit tenant/branch, and list_memories omits
+// sensitivity. Both calls are scoped by the host and pinned to main.
+// Reject contradictory scope metadata or unknown sensitivity when sent.
+fn scope_matches(value: &Value) -> bool {
+    identity_matches(value)
+        && value.get("branch").is_none_or(|v| v == "main")
+        && value
+            .get("sensitivity")
+            .is_none_or(|n| n.as_u64() == Some(0))
+        && value.get("erased").is_none_or(|v| v == false)
+        && value.get("privacy").is_none_or(|privacy| {
+            privacy.is_object()
+                && privacy.get("redacted").is_none_or(|v| v == false)
+                && privacy
+                    .get("access_decision")
+                    .is_none_or(|v| v == "allowed")
+        })
+}
+
+fn record_scope_matches(item: &Value) -> bool {
+    scope_matches(item) && item.get("metadata").is_none_or(scope_matches)
+}
+
+fn preview_examples(data: &Value) -> Result<Vec<String>> {
+    let matches = data["matches"].as_array().ok_or("Missing memory matches")?;
+    // Erasure spans branches. Check ownership across the whole response
+    // before showing any examples or accepting its confirmation token.
+    if !identity_matches(data)
+        || matches.iter().any(|m| {
+            !identity_matches(m) || m.get("metadata").is_some_and(|v| !identity_matches(v))
+        })
+    {
+        return Err("Unable to verify the memory owner.".into());
+    }
+    Ok(matches
+        .iter()
+        .filter(|m| record_scope_matches(m))
+        .filter_map(|m| m["snippet"].as_str())
+        .filter(|s| !crate::privacy::sensitive(s))
+        .take(3)
+        .map(|s| clip(s, 120))
+        .collect())
+}
+
 fn hit(item: &Value, recent: bool) -> Option<Hit> {
-    let metadata = if recent { item } else { &item["metadata"] };
+    let metadata = if recent { item } else { item.get("metadata")? };
     let tier = item["trust_tier"].as_u64()?;
     let proposal = recent
         && tier == 2
@@ -298,7 +349,7 @@ fn hit(item: &Value, recent: bool) -> Option<Hit> {
         && metadata["source_type"] == "burnos_approved_proposal";
     if !proposal && (tier > 1 || metadata["actor"] != "user")
         || (!recent && item["kind"] != "evidence")
-        || item["sensitivity"].as_u64().unwrap_or(0) > 0
+        || !record_scope_matches(item)
     {
         return None;
     }
@@ -312,7 +363,7 @@ fn hit(item: &Value, recent: bool) -> Option<Hit> {
     } else {
         raw
     };
-    if text.is_empty() || crate::harness::sensitive(&normal(text)) {
+    if text.is_empty() || crate::privacy::sensitive(text) {
         return None;
     }
     let created_at = string(metadata, "created_at")
@@ -385,7 +436,7 @@ fn preference(v: &Value, tenant: &str, owner: &str) -> Option<Hit> {
     } else {
         text
     };
-    if crate::harness::sensitive(&normal(text)) {
+    if crate::privacy::sensitive(text) {
         return None;
     }
     Some(Hit {
@@ -541,10 +592,7 @@ impl Server {
                 Ok(Reply::Ready { tools: self.tools })
             }
             Operation::Remember(text) | Operation::Reviewed(text) => {
-                if text.trim().is_empty()
-                    || text.len() > 2048
-                    || crate::harness::sensitive(&normal(&text))
-                {
+                if text.trim().is_empty() || text.len() > 2048 || crate::privacy::sensitive(&text) {
                     return Err("Use a short, non-sensitive fact".into());
                 }
                 if !reviewed && let Some(answer) = self.check_replacement(&text)? {
@@ -587,7 +635,7 @@ impl Server {
             } => {
                 if [request.as_str(), answer.as_str()]
                     .iter()
-                    .any(|s| s.trim().is_empty() || crate::harness::sensitive(&normal(s)))
+                    .any(|s| s.trim().is_empty() || crate::privacy::sensitive(s))
                 {
                     return Err("Skipped private conversation".into());
                 }
@@ -605,8 +653,11 @@ impl Server {
             Operation::Recall(query)
             | Operation::Personal(query)
             | Operation::Conversation { query, .. } => {
+                if crate::privacy::sensitive(&query) {
+                    return Err("Keep credentials out of memory queries.".into());
+                }
                 let mut args = json!({
-                    "query":clip(&query,600),"lean":true,"token_budget":650,
+                    "query":clip(&query,600),"branch":"main","lean":true,"token_budget":650,
                     "max_trust_tier":1,"max_sensitivity":0
                 });
                 if let Some(session) = &session {
@@ -674,17 +725,12 @@ impl Server {
                 read_hits(data, true)
             }
             Operation::Preview(query) => {
+                if crate::privacy::sensitive(&query) {
+                    return Err("Choose a public phrase to find the memories.".into());
+                }
                 let data = self.invoke("forget_matching", json!({"query":query,"dry_run":true}))?;
                 let count = data["count"].as_u64().ok_or("Unable to preview erasure")?;
-                let examples = data["matches"]
-                    .as_array()
-                    .ok_or("Missing memory matches")?
-                    .iter()
-                    .filter_map(|v| v["snippet"].as_str())
-                    .filter(|s| !crate::harness::sensitive(&normal(s)))
-                    .take(3)
-                    .map(|s| clip(s, 120))
-                    .collect();
+                let examples = preview_examples(&data)?;
                 Ok(Reply::Review(Erasure {
                     query,
                     count,
@@ -899,10 +945,80 @@ mod tests {
     }
 
     #[test]
+    fn erasure_checks_all_owners_but_only_displays_public_main_examples() {
+        let mut data = json!({"matches":[
+            {"branch":"alternate","snippet":"other branch"},
+            {"privacy":{"redacted":true},"snippet":"redacted"},
+            {"metadata":{"privacy":{"access_decision":"denied"}},"snippet":"denied"},
+            {"sensitivity":1,"snippet":"sensitive"},
+            {"privacy":false,"snippet":"malformed"},
+            {"snippet":format!("{} API_KEY=fixture", "x".repeat(121))},
+            {"snippet":"one","tenant_id":TENANT,"user_id":OWNER,"branch":"main"},
+            {"snippet":"two"},
+            {"snippet":"three"},
+            {"snippet":"extra"}
+        ]});
+        assert_eq!(preview_examples(&data).unwrap(), ["one", "two", "three"]);
+        let last = data["matches"].as_array_mut().unwrap().last_mut().unwrap();
+        *last = json!({"tenant_id":"another"});
+        assert!(preview_examples(&data).is_err());
+        *data["matches"].as_array_mut().unwrap().last_mut().unwrap() =
+            json!({"metadata":{"user_id":"someone else"}});
+        assert!(preview_examples(&data).is_err());
+    }
+
+    #[test]
+    fn recent_items_must_also_pass_any_nested_scope_checks() {
+        let mut item = json!({
+            "actor":"user", "trust_tier":1, "cid":"a".repeat(64), "text":"My bicycle is blue."
+        });
+        assert!(hit(&item, true).is_some());
+        item["metadata"] = json!({"branch":"main","privacy":{"access_decision":"allowed"}});
+        assert!(hit(&item, true).is_some());
+        for metadata in [
+            json!(null),
+            json!([]),
+            json!({"privacy":false}),
+            json!({"privacy":{"access_decision":"denied"}}),
+            json!({"privacy":{"redacted":true}}),
+            json!({"user_id":"someone else"}),
+            json!({"sensitivity":1}),
+            json!({"branch":"alternate"}),
+        ] {
+            item["metadata"] = metadata;
+            assert!(hit(&item, true).is_none());
+        }
+    }
+
+    #[test]
     fn answer_and_unattributed_hits_never_become_user_facts() {
         let key = "e".repeat(64);
         let mut user = json!({"id":key,"kind":"evidence","provenance":[key],"metadata":{"actor":"user"},"text":"Blue ink","trust_tier":1,"sensitivity":0});
         assert!(hit(&user, false).is_some());
+        for (k, v) in [
+            ("tenant_id", json!("other")),
+            ("user_id", json!("somebody")),
+            ("branch", json!("unrelated")),
+            ("erased", json!(true)),
+            ("privacy", json!({"redacted":true})),
+            ("privacy", json!(null)),
+            ("privacy", json!([])),
+            ("privacy", json!("allowed")),
+            ("sensitivity", json!("0")),
+        ] {
+            let mut wrong = user.clone();
+            wrong[k] = v.clone();
+            assert!(hit(&wrong, false).is_none());
+            let mut misplaced = user.clone();
+            misplaced["metadata"][k] = v;
+            assert!(hit(&misplaced, false).is_none());
+        }
+        let mut hidden = user.clone();
+        hidden["text"] = json!(format!(
+            "{}redis://test:sample@local.invalid",
+            "text ".repeat(120)
+        ));
+        assert!(hit(&hidden, false).is_none());
         user["metadata"]["actor"] = json!("assistant");
         assert!(hit(&user, false).is_none());
         user["metadata"]["actor"] = json!("user");
@@ -936,6 +1052,16 @@ mod tests {
                 )
                 .is_err()
         );
+        assert!(first.connection.reusable());
+        let before = first.connection.calls();
+        assert!(
+            first
+                .apply(Operation::Recall(
+                    "redis://test:sample@local.invalid".into()
+                ))
+                .is_err()
+        );
+        assert_eq!(first.connection.calls(), before);
         let time = std::time::Instant::now();
         let Reply::Saved(cid) = first.apply(Operation::Remember(text.into()))? else {
             panic!("missing cid")
@@ -1008,6 +1134,7 @@ mod tests {
             "{receipt:?}"
         );
         assert!(second.apply(Operation::Erase(old)).is_err());
+        assert!(second.connection.reusable());
         assert!(
             hits(second.apply(Operation::Recall("purple shelf".into()))?)
                 .iter()
@@ -1023,7 +1150,26 @@ mod tests {
         let mut third = open()?;
         assert_eq!(preview(third.apply(check())?).count, 0);
         assert!(hits(third.apply(query())?).is_empty());
+        // An expired read can still leave a late frame on stdout. Do
+        // not assign this session another ID or misread it as a reply.
+        assert!(
+            third
+                .connection
+                .rpc("tools/list", json!({}), Duration::ZERO)
+                .is_err()
+        );
+        assert!(!third.connection.reusable());
+        let expired = third.connection.calls();
+        assert!(third.apply(Operation::Status).is_err());
+        assert_eq!(third.connection.calls(), expired);
         drop(third);
+        let mut recovered = open()?;
+        assert!(matches!(
+            recovered.apply(Operation::Status)?,
+            Reply::Ready { .. }
+        ));
+        assert!(hits(recovered.apply(query())?).is_empty());
+        drop(recovered);
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

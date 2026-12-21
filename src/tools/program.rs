@@ -42,7 +42,7 @@ impl Location {
 
 pub(crate) fn ordinary(s: &str) -> bool {
     !s.chars().any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'|'\u{200b}'..='\u{200f}'|'\u{feff}'))
-        && !output::scrub::sensitive(s) && !crate::harness::sensitive(&normal(s))
+        && !crate::privacy::sensitive(s)
 }
 fn label(s: &str) -> bool {
     !s.is_empty()

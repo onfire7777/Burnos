@@ -311,7 +311,7 @@ impl Harness {
         let location = self.projects.review_path(folder);
         if location.len() > 1000
             || location.chars().any(char::is_control)
-            || sensitive(&normal(&location))
+            || sensitive(&location)
             || self.providers.contains_key(&location)
         {
             return Err("Choose a project with a short, public name.".into());

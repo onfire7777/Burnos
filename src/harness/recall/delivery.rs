@@ -26,11 +26,7 @@ impl Delivery {
 }
 
 fn allowed(turn: &Dialogue) -> bool {
-    !turn.superseded
-        && !crate::store::copied_request(&turn.request, &turn.answer)
-        && [&turn.request, &turn.answer]
-            .iter()
-            .all(|s| !s.trim().is_empty() && !sensitive(&normal(s)))
+    turn.reusable() && !crate::store::copied_request(&turn.request, &turn.answer)
 }
 
 impl Harness {
@@ -247,6 +243,78 @@ mod tests {
         assert!(h.profile().history.last().unwrap().pending.is_some());
         h.hear("Pause memory");
         assert!(h.profile().history.iter().all(|t| t.pending.is_none()));
+        drop(h);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn privacy_is_checked_before_review_recap_and_retry_after_restart() -> Result<()> {
+        let dir = crate::store::fixture();
+        let reopen = || {
+            Harness::open(
+                &dir,
+                dir.join("unused"),
+                None,
+                crate::desktop::Desktop::new(crate::desktop::Detached, true),
+            )
+        };
+        let mut h = reopen()?;
+        let private = "redis://demo:sample@local.invalid";
+        for question in [
+            "Repeat exactly",
+            "Remember that the example is",
+            "Start an agent to inspect",
+        ] {
+            let reply = h.hear(&format!("{question} {private}"));
+            assert_eq!(reply.card, Card::Credential);
+            assert!(!reply.text.contains(private) && !reply.spoken.contains(private));
+        }
+        assert!(h.profile().history.is_empty() && h.profile().jobs.is_empty() && !h.has_pending());
+        // A historical build marked an exchange for delivery. Put the
+        // credential past the prompt truncation point on the answer side.
+        let safe = "Our goal is to finish the lighthouse before winter.";
+        h.data().remember_turn(Dialogue {
+            request: safe.into(),
+            answer: "Got it.".into(),
+            ..Default::default()
+        });
+        h.data().remember_turn(Dialogue {
+            request: "Our goal is to finish the private windmill first.".into(),
+            answer: format!("{} {private}", "fixture ".repeat(80)),
+            pending: Some(Observation {
+                id: 3,
+                run: 2,
+                said: now(),
+            }),
+            ..Default::default()
+        });
+        h.store.save()?;
+        drop(h);
+        let mut h = reopen()?;
+        assert_eq!(h.profile().history.len(), 2);
+        assert!(h.profile().history[1].pending.is_some());
+        let used = h.profile().recent_chat();
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].request, safe);
+        h.attach_memory(dir.join("absent"));
+        h.deliver_dialogue();
+        assert!(h.profile().history[1].pending.is_none());
+        assert!(h.memory.delivery.sending.is_none());
+        assert!(h.memory.delivery.missed);
+        for command in [
+            "show history",
+            "show chats",
+            "what did you just say",
+            "resume conversation one",
+        ] {
+            let reply = h.hear(command);
+            assert!(
+                !reply.text.contains(private) && !reply.spoken.contains(private),
+                "{command}"
+            );
+            assert!(!reply.text.contains("private windmill"), "{command}");
+        }
         drop(h);
         std::fs::remove_dir_all(dir)?;
         Ok(())

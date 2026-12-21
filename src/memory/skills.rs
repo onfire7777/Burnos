@@ -119,7 +119,7 @@ pub enum Response {
 fn plain(s: &str) -> bool {
     !s.trim().is_empty()
         && !s.contains(['\0', '\u{202e}', '\u{202d}'])
-        && !crate::harness::sensitive(&normal(s))
+        && !crate::harness::sensitive(s)
 }
 
 fn items(v: &Value, key: &str) -> Result<Vec<String>> {

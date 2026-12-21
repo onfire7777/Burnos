@@ -113,7 +113,7 @@ impl Page {
                 excerpt.push_str(text)
             }
         }
-        if crate::harness::sensitive(&normal(&excerpt)) {
+        if crate::harness::sensitive(&excerpt) {
             return Err(
                 "That passage might contain private information. Try reading a section instead."
                     .into(),

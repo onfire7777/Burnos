@@ -412,7 +412,8 @@ fn unavailable_service_recovers_once_without_reviving_erased_evidence() -> Resul
     assert_ne!(answer, "My telescope is named Comet.");
     let expected = 1 + usize::from(answer.to_lowercase().contains("telescope"));
     assert!(
-        review.text.contains(&format!("{expected} matching record")),
+        review.text.contains(&format!("{expected} matching record"))
+            && review.text.contains("across all memory branches"),
         "{review:?}"
     );
     assert_eq!(

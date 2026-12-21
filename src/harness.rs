@@ -577,6 +577,9 @@ impl Harness {
         self.start(job, program, context)
     }
     fn start(&mut self, mut job: Job, program: Option<Program>, context: String) -> Result<Reply> {
+        if sensitive(&job.goal) || self.providers.contains_key(&job.goal) {
+            return Err("That task may contain a credential. Please ask again without it.".into());
+        }
         if job.role != Role::Talk {
             self.projects.check()?;
         }
@@ -1183,7 +1186,7 @@ impl Harness {
                 Ok((Action::Delegate(goal), msg))
             }
             Tool::Remember { text }
-                if !text.trim().is_empty() && text.len() <= 220 && !sensitive(&normal(&text)) =>
+                if !text.trim().is_empty() && text.len() <= 220 && !sensitive(&text) =>
             {
                 if !self.profile().memory_on {
                     return Err("Memory is paused. Say turn on memory first.".into());
@@ -1872,7 +1875,13 @@ impl Harness {
                 .history
                 .iter()
                 .rev()
-                .map(|d| format!("{} — {}", d.request, d.answer))
+                .map(|d| {
+                    if d.private() {
+                        "Private turn hidden.".to_owned()
+                    } else {
+                        format!("{} — {}", d.request, d.answer)
+                    }
+                })
                 .filter(|t| normal(t).contains(q))
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -2164,6 +2173,12 @@ impl Harness {
         if wake.is_some() && !self.awake {
             return Ok(Reply::quiet());
         }
+        if sensitive(raw) || self.providers.contains_key(raw) {
+            return Ok(Reply::new(
+                Card::Credential,
+                "Please keep credentials out of speech.",
+            ));
+        }
         if let Some(reply) = self.navigate(line)? {
             self.replaying = true;
             return Ok(reply);
@@ -2259,12 +2274,6 @@ impl Harness {
                 | "what language are you written in"
         ) {
             return Ok(Reply::new(Card::Caption, "BurnOS 2 is written in Rust."));
-        }
-        if sensitive(line) || self.providers.contains_key(raw) {
-            return Ok(Reply::new(
-                Card::Credential,
-                "Please keep credentials out of speech.",
-            ));
         }
         // Literal quoting has its own voice command. Neither the words inside it
         // nor a generated answer may be routed back as another command.
@@ -2520,55 +2529,7 @@ impl Harness {
         self.open_request(decision, question)
     }
 }
-pub(crate) fn sensitive(line: &str) -> bool {
-    [
-        "my key is ",
-        "my api key is ",
-        "openai key ",
-        "open ai key ",
-        "openrouter key ",
-        "open router key ",
-        "a p i key ",
-        "sk proj ",
-        "s k proj ",
-        "sk or v1 ",
-        "s k or v1 ",
-        "password is ",
-        "password:",
-        "password=",
-        "my password ",
-        "passcode is ",
-        "secret key ",
-        "api key:",
-        "api_key=",
-        "api-key:",
-        "my api key ",
-        "access_token=",
-        "token is ",
-        "auth token ",
-        "xoxb-",
-        "xoxp-",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "bearer ",
-        "api key is ",
-        "ghp_",
-        "access token is ",
-        "private key-----",
-    ]
-    .iter()
-    .any(|s| line.contains(s))
-        || line
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-            .any(|w| w.starts_with("sk-"))
-        || line.split_once("api key ").is_some_and(|(_, tail)| {
-            tail.split_whitespace()
-                .next()
-                .is_some_and(|w| w.len() >= 12)
-        })
-}
+pub(crate) use crate::privacy::sensitive;
 fn suffix<'a>(s: &'a str, options: &[&str]) -> Option<&'a str> {
     options
         .iter()

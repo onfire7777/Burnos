@@ -30,7 +30,7 @@ fn visible(record: &Value, tenant: &str, owner: &str, cid: &str) -> bool {
         && record["privacy"]["redacted"] == false
         && record["modality"] == "text"
         && record["content"].as_str().is_some_and(|s| {
-            !s.trim().is_empty() && s.len() <= 8192 && !crate::harness::sensitive(&normal(s))
+            !s.trim().is_empty() && s.len() <= 8192 && !crate::harness::sensitive(s)
         })
 }
 
@@ -100,7 +100,7 @@ fn quote(r: &Value, body: &str, time_field: &str) -> Option<Quotation> {
             b.is_ascii_digit()
         }
     }) || body.trim().is_empty()
-        || crate::harness::sensitive(&normal(body))
+        || crate::harness::sensitive(body)
     {
         return None;
     }

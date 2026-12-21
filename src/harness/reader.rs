@@ -9,7 +9,91 @@ const COUNT: usize = 4;
 const NONE: &str = "Say read website, followed by a domain such as example dot com.";
 const CHOOSE: &str = "First show the page links or headings, then say a number on that list.";
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Overview,
+    Links,
+    Text,
+    Summary,
+}
+#[derive(Debug, Clone)]
+pub(super) struct Visit {
+    url: PageUrl,
+    mode: Mode,
+}
+impl Visit {
+    fn proposal(self) -> (Action, String) {
+        let op = match self.mode {
+            Mode::Overview => "Read",
+            Mode::Links => "List links from",
+            Mode::Text => "Read text aloud from",
+            Mode::Summary => "Summarize locally from",
+        };
+        let summary = format!(
+            "{op} {} in BurnOS? The site will receive this request. No sign-in or scripts.",
+            self.url.url()
+        );
+        (Action::ReadPage(self), summary)
+    }
+}
+pub(super) fn direct_agent(raw: &str) -> Option<brain::Tool> {
+    let normalized = normal(raw);
+    let line = commands::polite(&normalized);
+    let (site, extract, links) = if let Some(q) = suffix(
+        line,
+        &[
+            "navigate to ",
+            "read website ",
+            "read webpage ",
+            "read web page ",
+            "visit website ",
+            "visit ",
+        ],
+    ) {
+        (q, false, false)
+    } else if let Some(q) = suffix(
+        line,
+        &["list links on ", "show links on ", "extract links from "],
+    ) {
+        (q, true, true)
+    } else {
+        (
+            suffix(line, &["extract text from ", "read text from "])?,
+            true,
+            false,
+        )
+    };
+    let url = PageUrl::spoken(&recall::spoken_tail(raw, site)).ok()?.url();
+    Some(if extract {
+        brain::Tool::WebExtract {
+            url,
+            include_links: links,
+        }
+    } else {
+        brain::Tool::BrowserNavigate { url }
+    })
+}
+pub(super) fn agent_visit(goal: &str, url: &str, mode: Mode) -> Result<(Action, String)> {
+    let page = PageUrl::spoken(url)?;
+    let name = goal.replace(" dot ", ".").replace(" dash ", "-");
+    let named = name.split_whitespace().any(|part| {
+        let part = part.trim_matches(['“', '”', '"', '(', ')', ',', '!', '?']);
+        part.contains('.') && PageUrl::spoken(part).is_ok_and(|p| p == page)
+    });
+    let direct = match direct_agent(goal) {
+        Some(brain::Tool::BrowserNavigate { url } | brain::Tool::WebExtract { url, .. }) => {
+            url == page.url()
+        }
+        _ => false,
+    };
+    if !named && !direct {
+        return Err("Name the exact website in your agent request. I didn't send anything.".into());
+    }
+    Ok(Visit { url: page, mode }.proposal())
+}
 struct Transfer {
+    owner: Option<(u64, u64)>,
+    mode: Mode,
     cancel: Cancel,
     since: Instant,
     rx: Receiver<Result<Page>>,
@@ -57,7 +141,14 @@ impl Reader {
     pub fn cancel(&mut self) {
         self.pending = None
     }
-    pub fn start(&mut self, url: PageUrl) -> Result<Reply> {
+    pub fn owner(&self) -> Option<(u64, u64)> {
+        self.pending.as_ref()?.owner
+    }
+    pub fn start(&mut self, visit: Visit, owner: Option<(u64, u64)>) -> Result<Reply> {
+        if self.busy() {
+            return Err("The reader already has a request.".into());
+        }
+        let Visit { url, mode } = visit;
         WORKERS
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < 3).then_some(n + 1)
@@ -75,6 +166,8 @@ impl Reader {
                 let _ = tx.send(Page::load(url, &flag));
             })?;
         self.pending = Some(Transfer {
+            owner,
+            mode,
             cancel,
             since: Instant::now(),
             rx,
@@ -82,7 +175,7 @@ impl Reader {
         self.menu = None;
         Ok(r)
     }
-    pub fn poll(&mut self) -> Option<Result<Reply>> {
+    fn poll(&mut self) -> Option<Result<Page>> {
         let transfer = self.pending.as_mut()?;
         let out = match transfer.rx.try_recv() {
             Ok(page) => page,
@@ -94,7 +187,7 @@ impl Reader {
             _ => Err("That page took too long or couldn't be read.".into()),
         };
         self.cancel();
-        Some(out.and_then(|page| self.visit(page)))
+        Some(out)
     }
     fn visit(&mut self, page: Page) -> Result<Reply> {
         if self.pages.len() >= 4 {
@@ -311,19 +404,99 @@ impl Reader {
 }
 
 impl Harness {
+    pub(super) fn interrupt_reader(&mut self) -> bool {
+        let owner = self.reader.owner();
+        self.reader.cancel();
+        if let Some(key) = owner {
+            self.end_chain(
+                key,
+                Status::Cancelled,
+                "The page read was interrupted. No website content was saved.".into(),
+            );
+        }
+        owner.is_some()
+    }
+    pub(super) fn poll_reader(&mut self) -> Option<Result<Reply>> {
+        let transfer = self.reader.pending.as_ref()?;
+        let owner = transfer.owner;
+        let mode = transfer.mode;
+        if let Some(key) = owner
+            && !self
+                .profile()
+                .jobs
+                .iter()
+                .any(|j| (j.id, j.run) == key && j.status == Status::Applying)
+        {
+            self.reader.cancel();
+            return None;
+        }
+        let result = self.reader.poll()?;
+        Some(self.finish_page(result, owner, mode))
+    }
+    fn finish_page(
+        &mut self,
+        result: Result<Page>,
+        owner: Option<(u64, u64)>,
+        mode: Mode,
+    ) -> Result<Reply> {
+        let page = match result {
+            Ok(page) => page,
+            Err(e) => {
+                if let Some(key) = owner {
+                    self.settle(key, false, e.to_string())?
+                }
+                return Err(e);
+            }
+        };
+        // No page body, link labels or titles enter the persisted task.
+        let meta = format!(
+            "Read {}. Found {} headings and {} links.",
+            page.address.host(),
+            page.headings.len(),
+            page.links.len()
+        );
+        let flagged = page.flagged;
+        let overview = self.reader.visit(page)?;
+        let out = if flagged {
+            Ok(overview)
+        } else {
+            match mode {
+                Mode::Overview => Ok(overview),
+                Mode::Links => self.reader.list(Items::Links, None),
+                Mode::Text => self.reader.read(None),
+                Mode::Summary => self.ask_website("Summarize this page."),
+            }
+        };
+        if let Some(key) = owner {
+            let refused = flagged && mode != Mode::Overview;
+            let message = if refused {
+                "Read the page. I withheld the requested content because it may contain instructions.".into()
+            } else if let Err(e) = &out {
+                e.to_string()
+            } else {
+                meta
+            };
+            self.settle(key, out.is_ok() && !refused, message)?;
+        }
+        out
+    }
     pub(super) fn close_reader(&mut self) {
+        self.interrupt_reader();
         self.reader = Reader::default();
         if self.web_readback() {
             self.readback = None
         }
     }
 
-    fn request_page(&mut self, page: PageUrl) -> Reply {
-        let summary = format!(
-            "Read {} in BurnOS? The site will receive this request. No sign-in or scripts.",
-            page.url()
-        );
-        self.review(Action::ReadPage(page), summary)
+    fn request_page(&mut self, url: PageUrl) -> Reply {
+        self.request_visit(Visit {
+            url,
+            mode: Mode::Overview,
+        })
+    }
+    fn request_visit(&mut self, visit: Visit) -> Reply {
+        let (action, summary) = visit.proposal();
+        self.review(action, summary)
     }
 
     fn ask_website(&mut self, q: &str) -> Result<Reply> {
@@ -372,6 +545,21 @@ impl Harness {
                 Card::Browser,
                 format!("From {}.\n{source}", self.reader.current()?.address.host()),
             )));
+        }
+        if let Some(site) = suffix(
+            line,
+            &[
+                "summarize website ",
+                "summarize the website ",
+                "summarize web page ",
+                "summarize the page at ",
+            ],
+        ) {
+            let url = PageUrl::spoken(&recall::spoken_tail(raw, site))?;
+            return Ok(Some(self.request_visit(Visit {
+                url,
+                mode: Mode::Summary,
+            })));
         }
         if let Some(site) = suffix(
             line,
@@ -505,6 +693,80 @@ impl Harness {
 mod tests {
     use super::*;
     use crate::desktop::{Desktop, Detached};
+    #[test]
+    fn agent_requests_require_the_named_address_and_settle_only_after_reading() -> Result<()> {
+        use brain::Tool;
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false),
+        )?;
+        let _ = h.hear("Start a local agent to list links on example dot org");
+        let review = h.poll().ok_or("No proposal")?;
+        assert_eq!(review.card, Card::Approval, "{}", review.text);
+        assert!(review.text.contains("https://example.org/"));
+        assert!(
+            agent_visit(
+                "read website example.org",
+                "https://example.org/Unexpected",
+                Mode::Text
+            )
+            .is_err()
+        );
+        assert!(
+            agent_visit(
+                "read website example.org",
+                "https://elsewhere.org",
+                Mode::Text
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            Tool::parse(
+                r#"{"name":"browser_navigate","arguments":{"url":"https://example.org/"}}"#
+            )?,
+            Tool::BrowserNavigate { .. }
+        ));
+        assert!(matches!(
+            Tool::parse(
+                r#"{"name":"web_extract","arguments":{"url":"https://example.org/","include_links":true}}"#
+            )?,
+            Tool::WebExtract {
+                include_links: true,
+                ..
+            }
+        ));
+        assert!(Tool::parse(r#"{"name":"web_extract","arguments":{"url":"https://example.org/","approved":true}}"#).is_err());
+        let pending = h.pending.take().unwrap();
+        let owner = pending.owner.unwrap();
+        h.begin_action(owner)?;
+        let (tx, rx) = mpsc::channel();
+        h.reader.pending = Some(Transfer {
+            owner: Some(owner),
+            mode: Mode::Links,
+            cancel: Arc::new(AtomicBool::new(false)),
+            since: Instant::now(),
+            rx,
+        });
+        assert!(h.poll().is_none());
+        assert_eq!(h.profile().jobs.last().unwrap().status, Status::Applying);
+        tx.send(Page::parse(
+            PageUrl::spoken("example.org")?,
+            r#"<title>test</title><a href="/articles">Unknown page string</a>"#,
+        ))
+        .unwrap();
+        let r = h.poll().unwrap();
+        assert!(matches!(r.view, View::Website(_)));
+        let j = h.profile().jobs.last().unwrap();
+        assert_eq!(j.status, Status::Finished);
+        assert!(!serde_json::to_string(h.profile())?.contains("Unknown page string"));
+        assert!(h.profile().history.is_empty() && !h.busy());
+        drop(h);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[test]
     fn every_fetch_gets_a_review_and_local_navigation_never_saves_a_turn() -> Result<()> {
         let dir = crate::store::fixture();

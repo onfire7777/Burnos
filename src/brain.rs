@@ -479,6 +479,8 @@ const AGENT: &str = r#"You are BurnOS. To act, output exactly ONE JSON object. E
 {"tool":"write","path":"notes.md","content":"the note"}
 {"tool":"patch","path":"src/main.rs","old":"exact match","new":"replacement"}
 {"tool":"desktop","action":"click save"}
+{"tool":"browser_navigate","url":"https://example.org/"}
+{"tool":"web_extract","url":"https://example.org/","include_links":true}
 {"tool":"delegate","goal":"count files"}
 {"tool":"remember","text":"a preference"}
 {"tool":"mkdir","name":"Drafts"}
@@ -549,6 +551,16 @@ pub enum Tool {
     },
     Desktop {
         action: String,
+    },
+    #[serde(rename = "browser_navigate")]
+    BrowserNavigate {
+        url: String,
+    },
+    #[serde(rename = "web_extract")]
+    WebExtract {
+        url: String,
+        #[serde(default)]
+        include_links: bool,
     },
     Delegate {
         goal: String,

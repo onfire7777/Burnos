@@ -133,7 +133,7 @@ enum Action {
     Edit(Edit),
     Project(projects::Change),
     Visit(crate::web::Site),
-    ReadPage(crate::web::PageUrl),
+    ReadPage(reader::Visit),
     QuickSearch(crate::web::Engine),
     Delegate(String),
     Remember(String),
@@ -466,7 +466,8 @@ impl Harness {
     }
 
     fn voice_job(&mut self, goal: &str, role: Role) -> Result<Reply> {
-        let direct = role == Role::Agent && providers::local_read(&normal(goal));
+        let direct = role == Role::Agent
+            && (providers::local_read(&normal(goal)) || reader::direct_agent(goal).is_some());
         let provider = self
             .providers
             .route(&role)
@@ -652,6 +653,18 @@ impl Harness {
             && job.answers.is_empty()
             && req.context.is_empty()
             && job.result_inputs.is_empty()
+            && let Some(tool) = reader::direct_agent(&job.goal)
+        {
+            let _ = self.tx.send(Event::Propose {
+                id: job.id,
+                run: job.run,
+                tool,
+                trace: vec!["Website request".into()],
+            });
+        } else if job.role == Role::Agent
+            && job.answers.is_empty()
+            && req.context.is_empty()
+            && job.result_inputs.is_empty()
             && let Some(name) = clarify::folder_name(&job.goal)
         {
             let _ = self.tx.send(Event::Propose {
@@ -818,6 +831,20 @@ impl Harness {
                         choices,
                     )
                     .map(|q| (Action::Clarify(q), String::new())),
+                    brain::Tool::BrowserNavigate { url } => reader::agent_visit(
+                        &self.select(Some(id), false)?.goal,
+                        &url,
+                        reader::Mode::Overview,
+                    ),
+                    brain::Tool::WebExtract { url, include_links } => reader::agent_visit(
+                        &self.select(Some(id), false)?.goal,
+                        &url,
+                        if include_links {
+                            reader::Mode::Links
+                        } else {
+                            reader::Mode::Text
+                        },
+                    ),
                     tool => self.propose_tool(tool, child),
                 };
                 match proposal {
@@ -949,7 +976,7 @@ impl Harness {
         if let Some(reply) = self.poll_provider() {
             return Some(reply);
         }
-        if let Some(reply) = self.reader.poll() {
+        if let Some(reply) = self.poll_reader() {
             return Some(reply.unwrap_or_else(Reply::error));
         }
         match self.poll_applications() {
@@ -1095,9 +1122,10 @@ impl Harness {
             return result;
         }
         let initial = self.profile().next_id;
-        let outcome = self.perform(p.action);
+        let outcome = self.perform(p.action, p.owner);
         if let Some(owner) = p.owner {
             match &outcome {
+                Ok(_) if self.reader.owner() == Some(owner) => {}
                 Ok(r) if self.profile().next_id > initial => {
                     if let Some(job) = self.data().jobs.iter_mut().find(|j| j.id == initial) {
                         job.parent = Some(owner)
@@ -1116,9 +1144,9 @@ impl Harness {
         }
         outcome
     }
-    fn perform(&mut self, action: Action) -> Result<Reply> {
+    fn perform(&mut self, action: Action, owner: Option<(u64, u64)>) -> Result<Reply> {
         match action {
-            Action::ReadPage(page) => self.reader.start(page),
+            Action::ReadPage(page) => self.reader.start(page, owner),
             Action::Visit(site) => self.launch(crate::platform::applications::Request::Visit(site)),
             Action::Clarify(_) => Err("A question cannot approve an action.".into()),
             Action::Directory(name) => self.make_directory(&name),
@@ -1885,7 +1913,11 @@ impl Harness {
         }
         if !line.is_empty() {
             self.applications.cancel();
-            self.reader.cancel();
+            if self.interrupt_reader()
+                && let Err(e) = self.store.save()
+            {
+                return Reply::error(e);
+            }
         }
         if !line.is_empty() && self.projects.busy() {
             self.projects.close();

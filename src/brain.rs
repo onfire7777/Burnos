@@ -1,6 +1,7 @@
 //! A resident, CPU-only decoder. No local server and no automatic network fallback.
 //! An agent can propose actions. Only the owner of the active turn can authorize them.
 mod dispatch;
+pub(crate) mod evidence;
 mod hosted;
 mod opening;
 mod style;
@@ -427,6 +428,7 @@ const AGENT: &str = r#"You are BurnOS. To act, output exactly ONE JSON object. E
 {"tool":"read","path":"notes.md"}
 {"tool":"find","text":"query"}
 {"tool":"terminal","command":"cargo test --locked"}
+{"tool":"terminal","command":"cargo test --locked","follow_up":"explain_failures"}
 {"tool":"write","path":"notes.md","content":"the note"}
 {"tool":"patch","path":"src/main.rs","old":"exact match","new":"replacement"}
 {"tool":"desktop","action":"click save"}
@@ -469,6 +471,8 @@ pub enum Tool {
     },
     Terminal {
         command: String,
+        #[serde(default)]
+        follow_up: Option<crate::store::FollowUp>,
     },
     Write {
         path: String,
@@ -820,7 +824,7 @@ fn work(
             cited.push(h.clone());
         }
     }
-    let mut question = if context.is_empty() {
+    let original = if context.is_empty() {
         req.job.goal.clone()
     } else {
         format!(
@@ -836,7 +840,9 @@ fn work(
     } else {
         style.local_answer(&req.job.goal)
     };
-    for round in 0..=3 {
+    let mut question = original.clone();
+    let mut ledger = evidence::Ledger::default();
+    for round in 0..=evidence::MAX_STEPS {
         check()?;
         req.step(if round == 0 {
             "Thinking"
@@ -914,22 +920,17 @@ fn work(
             }
             return Ok(Outcome::Reply(answer));
         }
+        if round == evidence::MAX_STEPS {
+            return Err(
+                "The agent reached its source limit. Ask about a smaller set of files.".into(),
+            );
+        }
         let action = Tool::parse(&answer)?;
         if !action.read_only() {
             return Ok(Outcome::Review(action));
         }
-        let desc = format!("{action:?}");
-        if trace.contains(&desc) || round == 3 {
-            return Err("Repeated action or step budget reached".into());
-        }
-        req.step("Reading local files");
-        let observation = req.in_workspace(|root| action.run(root, &req.job.cwd, &req.cancel))?;
-        trace.push(desc);
-        question.push_str(&format!(
-            "\nRead result {}: {}\nAnswer the original question.",
-            round + 1,
-            clip(&observation, 1600)
-        ));
+        ledger.observe(req, action, trace)?;
+        question = ledger.prompt(&original, round + 1 == evidence::MAX_STEPS);
     }
     Err("Step budget reached".into())
 }

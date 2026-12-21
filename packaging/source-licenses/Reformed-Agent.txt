@@ -1,0 +1,193 @@
+MIT License
+
+Copyright (c) 2026 Reformed Agent contributors
+Copyright (c) 2026 Shea Winkler
+Copyright (c) 2026 Lumio Research
+Copyright (c) 2025 Nous Research
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+Fork Notice and Attribution
+===========================
+
+This repository is a maintained fork:
+- Fork: https://github.com/sheawinkler/hermes-agent-rs
+- Upstream: https://github.com/Lumio-Research/hermes-agent-rs
+
+Upstream authors and contributors retain credit for upstream-authored work.
+
+Fork maintainer:
+- Shea Winkler
+
+Representative fork-authored integration work:
+- 69ca3a0 build(gateway): enable full adapter feature set and unblock compilation
+- da4cf7c feat(gateway): wire api-server and multi-adapter runtime routing
+- fb79b98 merge parity integration branch into main
+
+This NOTICE is attribution metadata only and does not grant new rights for
+upstream-authored material.
+
+See LICENSE and UPSTREAM_ATTRIBUTION.md for licensing scope and provenance.
+
+Reformed Agent
+--------------
+
+Reformed Agent (https://github.com/yungSNAT/reformed-agent) is a fork of
+Hermes Agent Ultra (https://github.com/sheawinkler/hermes-agent-ultra). The
+notice above is Ultra's and is kept unchanged. Credit for work written before
+the fork stays with its authors.
+
+Hermes Agent
+------------
+
+Reformed Agent, like Hermes Agent Ultra before it, ports Hermes Agent
+(https://github.com/NousResearch/hermes-agent) and redistributes files from
+it, including files under skills/ and optional-skills/. Hermes Agent is
+released under the MIT License. Its notice, as published in that repository:
+
+MIT License
+
+Copyright (c) 2025 Nous Research
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Hermes Agent RS
+---------------
+
+Hermes Agent Ultra is a fork of Lumio Research's Hermes Agent RS
+(https://github.com/Lumio-Research/hermes-agent-rs), as the notice at the top
+records. Hermes Agent RS had not published a root licence file on 20 April 2026;
+it has carried the MIT License since 8 July 2026 (commit 9a145877). Its notice,
+as published in that repository:
+
+MIT License
+
+Copyright (c) 2026 Lumio Research
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+hermes-rust
+-----------
+
+Some code in Reformed Agent is adapted from hermes-rust
+(https://github.com/DonMikone/hermes-rust), another Rust port of Hermes Agent,
+at commit 270bb913. Adapted code:
+- crates/hermes-config/src/i18n.rs: is_language_id
+- crates/hermes-tools/src/tools/doc_extract.rs: clean_stream, human_size,
+  base64_bytes, output_text, rich_output, notebook, cell_outputs,
+  column_index, Cell::text and XHTML_BLOCKS
+- crates/hermes-gateway/src/multiplex.rs: ProfileRoute, ProfileRoute::matches,
+  ProfileRoute::specificity, match_profile_route, route_text,
+  parse_profile_routes, profile_is_parked, profile_is_standalone,
+  profiles_to_serve and bot_profile_key, with 2 of their tests
+
+hermes-rust is released under the MIT License. Its notice, as published in that
+repository:
+
+MIT License
+
+Copyright (c) 2025 Nous Research
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Model provider plugins
+----------------------
+
+Reformed Agent's CoreWeave Inference, Together AI, Reka and bf16.ai providers
+port the behaviour of these Hermes Agent provider plugins to Rust; no plugin
+code is redistributed:
+
+- serverless-inference-for-hermes
+  (https://github.com/coreweave/serverless-inference-for-hermes), commit
+  799027698ca0171c8912df076649a67a25266c20. Copyright (c) 2026 CoreWeave, Inc.
+- hermes-together-provider (https://github.com/Nutlope/hermes-together-provider),
+  commit 9e5396afc4ccdb071c9db9fa1aee6564bb4d713e. Copyright (c) 2026 Pepijn
+  Devos.
+- reka-hermes (https://github.com/reka-ai/reka-hermes), commit
+  e3410cb9dfe6dabe7a5c12eb67c7ca2f0cc488f8. Copyright (c) 2026 Reka AI, Inc.
+- bf16-hermes-plugin (https://github.com/BF16-AI/bf16-hermes-plugin), commit
+  f59e9e2061635370e31f767e42b766ad39e211e2. Copyright (c) 2026 BF16 AI.
+
+Each is released under the MIT License, whose terms, as published in those
+repositories, follow:
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

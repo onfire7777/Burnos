@@ -6,6 +6,10 @@ The desktop app calls OS facilities through Rust bindings. SDKs, system fonts an
 
 The [feature inventory](docs/v2/SOURCES.md) records design references. Reviewing a project does not imply bundling its code or receiving rights to distribute its assets. See [the previous release line](https://github.com/onfire7777/Burnos/blob/fffce3370c91e6aef34798e32a56e3b0c794fd6d/THIRD_PARTY_NOTICES.md) for the earlier desktop distribution.
 
+## Reformed Agent
+
+BurnOS adapts selected Rust code and algorithms from [Reformed Agent at 55c5449](https://github.com/yungSNAT/reformed-agent/tree/55c54496cd0cc8c1352593de6758a9d0cb9f23b0). See [the original MIT license and fork notices](packaging/source-licenses/Reformed-Agent.txt) and the [implementation map](docs/v2/REFORMED.md). The packager embeds these notices on macOS and Windows. The upstream runtime, provider accounts and private state are separate from BurnOS.
+
 ## Memory service
 
 The private [Mnemosyne service](docs/v2/MEMORY.md) includes [Mnemosyne and its Rust extension](https://github.com/onfire7777/Mnemosyne/tree/89d3488b22d0da992f6bfe1bd6d0008e19b68592) under Apache-2.0. It carries its own license, CPython license, Rust crate notices, platform-dependent runtime libraries and installed package licenses. See `Notices/MNEMOSYNE.txt` and the `mnemosyne` directory in the distribution. Verify redistribution terms for each platform and the model weights before any public release.

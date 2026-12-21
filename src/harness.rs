@@ -21,7 +21,7 @@ use crate::{
     commands,
     kokoro::VOICES,
     speaker::{self, NAMES},
-    store::{Dialogue, Fact, Job, Profile, Role, Status, Store, Terminal, now},
+    store::{Dialogue, Fact, FollowUp, Job, Profile, Role, Status, Store, Terminal, now},
     tools::{self, Bundle, Cancel, Edit, Program, clip, normal, number},
 };
 use std::{
@@ -130,7 +130,7 @@ enum Action {
     QuickSearch(crate::web::Engine),
     Delegate(String),
     Remember(String),
-    Execute(Program, u64, PathBuf),
+    Execute(Program, u64, PathBuf, Option<FollowUp>),
     Forget(String),
     EraseMemory(crate::memory::Erasure),
     EraseSelected(crate::memory::Hit),
@@ -155,6 +155,7 @@ enum JobInput {
     Skill(crate::memory::skills::Skill),
     Memory(String),
     Results(Vec<(u64, u64)>),
+    Terminal(Option<FollowUp>),
 }
 
 #[derive(Debug)]
@@ -505,6 +506,7 @@ impl Harness {
         job.cwd = cwd;
         match input {
             JobInput::Local => {}
+            JobInput::Terminal(follow) => job.follow_up = follow,
             JobInput::Skill(skill) => job.skill = Some(skill),
             JobInput::Memory(source) => job.memory_source = Some(source),
             JobInput::Results(sources) => job.result_inputs = sources,
@@ -808,6 +810,7 @@ impl Harness {
                     Status::Failed
                 };
                 job.result = answer.clone();
+                let follow = job.follow_up.take().filter(|_| job.role == Role::Terminal);
                 let source_ids = cited.iter().map(|h| h.id.clone()).collect();
                 if job.role == Role::Talk {
                     self.memory.clear_selection();
@@ -863,6 +866,11 @@ impl Harness {
                 }
                 self.store.save()?;
                 self.deliver_dialogue();
+                let reply = if let Some(intent) = follow {
+                    self.follow_terminal(id, success, intent, reply)
+                } else {
+                    reply
+                };
                 if self.muted || self.dictating || self.pending.is_some() || !self.awake {
                     return Ok(None);
                 }
@@ -941,7 +949,7 @@ impl Harness {
         use brain::Tool;
         self.projects.check()?;
         match tool {
-            Tool::Terminal { command } => {
+            Tool::Terminal { command, follow_up } => {
                 let program = Program::parse(command.trim())?;
                 let id = if let Some(id) = self.profile().current {
                     id
@@ -949,8 +957,7 @@ impl Harness {
                     self.open_terminal()?
                 };
                 let cwd = self.cwd();
-                let message = program.review(id, &cwd);
-                Ok((Action::Execute(program, id, cwd), message))
+                Ok(self.terminal_action(program, id, cwd, follow_up))
             }
             Tool::Write { path, content } => {
                 let edit = Edit::write(&self.workspace, path, content)?;
@@ -1075,15 +1082,16 @@ impl Harness {
                     format!("Saved and verified {}.", edit.name),
                 ))
             }
-            Action::Execute(program, id, cwd) => {
+            Action::Execute(program, id, cwd, follow) => {
                 if self.profile().current != Some(id) || self.cwd() != cwd {
                     return Err("Terminal changed. Please ask again.".into());
                 }
-                self.new_job(
+                self.create_job(
                     &program.display(),
                     Role::Terminal,
                     Some(program),
                     String::new(),
+                    JobInput::Terminal(follow),
                 )
             }
             Action::EraseMemory(preview) => self.erase_approved(preview),
@@ -1287,8 +1295,8 @@ impl Harness {
             return self.new_job(&format!("find {q}"), Role::Agent, None, String::new());
         } else {
             let program = Program::parse(line.strip_prefix("run program ").unwrap_or(line))?;
-            let summary = program.review(id, &cwd);
-            return Ok(self.review(Action::Execute(program, id, cwd), summary));
+            let (action, summary) = self.terminal_action(program, id, cwd, None);
+            return Ok(self.review(action, summary));
         };
         self.data().terminals.get_mut(&id).unwrap().last = text.clone();
         self.store.save()?;
@@ -2117,6 +2125,9 @@ impl Harness {
         }
         if let Some(r) = self.records(line, raw)? {
             return Ok(r);
+        }
+        if let Some(reply) = self.terminal_follow_up(line)? {
+            return Ok(reply);
         }
         if let Some(reply) = self.process_command(line)? {
             return Ok(reply);

@@ -99,6 +99,10 @@ fn main() -> Result<()> {
         _ => return Err("Expected mac or windows".into()),
     };
     copy_tree(notices, &resources.join("Notices"))?;
+    fs::write(
+        resources.join("Notices/Reformed-Agent.txt"),
+        include_str!("../../packaging/source-licenses/Reformed-Agent.txt"),
+    )?;
     let service = resources.join("mnemosyne");
     copy_tree(&runtime, &service)?;
     if bundle::manifest(&service, platform)? != expected {

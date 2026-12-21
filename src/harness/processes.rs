@@ -1,6 +1,8 @@
 //! Live local terminal state. Jobs own the durable outcome. Snapshots stay
 //! in RAM, and no process output ever routes through the command parser.
 use super::*;
+mod follow;
+pub(super) use follow::diagnostic;
 
 /// Cancellation stays asynchronous while the orb is in use. On shutdown
 /// the last worker must be allowed to drop its process group before the

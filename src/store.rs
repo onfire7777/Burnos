@@ -45,8 +45,18 @@ pub enum Role {
     Agent,
     Terminal,
 }
+/// A local read of the *result*, never permission to launch another program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUp {
+    ExplainFailures,
+    Summarize,
+    Explain,
+}
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Job {
+    #[serde(skip)]
+    pub(crate) follow_up: Option<FollowUp>,
     pub id: u64,
     pub role: Role,
     pub goal: String,
@@ -96,6 +106,7 @@ impl Job {
             progress: String::new(),
             created: now(),
             terminal: None,
+            follow_up: None,
             parent: None,
             batch: None,
             cwd: PathBuf::new(),

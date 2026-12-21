@@ -49,12 +49,12 @@ impl Harness {
         Ok(Some(r))
     }
 
-    pub(super) fn explain_results(&mut self, ids: &[u64], question: &str) -> Result<Reply> {
+    pub(crate) fn explain_results(&mut self, ids: &[u64], question: &str) -> Result<Reply> {
         if !(1..=2).contains(&ids.len()) || question.len() > 512 || sensitive(&normal(question)) {
             return Err("Choose one or two tasks and ask a short question.".into());
         }
         let mut inputs = Vec::new();
-        let mut lines = Vec::new();
+        let mut sources = Vec::new();
         for &id in ids {
             let job = self.select(Some(id), false)?;
             if job.role == Role::Talk
@@ -73,13 +73,10 @@ impl Harness {
             {
                 return Err("This task may contain credentials. Check it privately.".into());
             }
-            let result = job.result.trim();
-            let limit = if ids.len() == 2 { 800 } else { 1700 };
-            let text = if result.len() <= limit {
-                result.to_owned()
+            let text = if job.role == Role::Terminal && job.status == Status::Failed {
+                processes::diagnostic(job.result.trim())
             } else {
-                let start = result.ceil_char_boundary(result.len() - limit);
-                format!("Last part only: …{}", &result[start..])
+                job.result.trim().to_owned()
             };
             let state = if job.status == Status::Finished {
                 "finished"
@@ -90,9 +87,16 @@ impl Harness {
             // It is not evidence about the object described by the result.
             // Give the reader just the output. Keep the source ID and
             // attempt available separately on the evidence card.
-            lines.push(format!("Task {id} ({state}) returned {text:?}."));
+            sources.push((id, state, text));
             inputs.push((id, job.run));
         }
+        let values: Vec<_> = sources.iter().map(|(_, _, text)| text.as_str()).collect();
+        let short = brain::evidence::fit(&values, 1800, 1950);
+        let lines = sources
+            .iter()
+            .zip(short)
+            .map(|((id, state, _), text)| format!("Task {id} ({state}) returned {text:?}."))
+            .collect::<Vec<_>>();
         let context = lines.join("\n");
         if context.len() > 2600 {
             return Err("That output is too long. Say read task and its number.".into());

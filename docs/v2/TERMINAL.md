@@ -1,5 +1,7 @@
 # Voice terminals
 
+[Ask an agent to explain the result](REFORMED.md) in the same request. Try **“Run the tests and explain what failed.”**
+
 Say **“Open a terminal”** and **“Show the Rust version.”** Check the command on the orb, then say the confirmation phrase or “Cancel”. If Rust is installed, say **“Read the output”** to hear its version.
 
 <p align="center"><img src="../assets/terminal-live.png" width="390" alt="A terminal above the orb shows a test run, workspace, elapsed time, output and spoken controls"></p>

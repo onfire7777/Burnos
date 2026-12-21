@@ -136,7 +136,13 @@ pub struct Marker {
     pub number: usize,
     pub bounds: Bounds,
 }
+pub(crate) const SELECTION_MAX: usize = 2048;
+pub(crate) const SELECT_TEXT: &str =
+    "Highlight one short passage in the front app, then say read my selection.";
 pub trait Backend {
+    fn selected_text(&mut self, _target: &Target) -> Result<String> {
+        Err(SELECT_TEXT.into())
+    }
     fn window_bounds(&mut self, _t: &Target) -> Result<Bounds> {
         Err("This window has no grid available.".into())
     }
@@ -178,6 +184,23 @@ impl Desktop {
     pub(crate) fn with_launcher(mut self, launch: crate::platform::applications::Launch) -> Self {
         self.launcher = Some(launch);
         self
+    }
+    pub(crate) fn selected_text(&mut self) -> Result<String> {
+        self.invalidate_list();
+        let target = self.available()?;
+        let text = self.backend.selected_text(&target)?;
+        if self.available()? != target {
+            return Err("The selection changed. Please ask again.".into());
+        }
+        if text.trim().is_empty()
+            || text.encode_utf16().count() > SELECTION_MAX
+            || text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+        {
+            return Err(SELECT_TEXT.into());
+        }
+        Ok(text.trim().to_string())
     }
     pub fn describe(&mut self) -> Result<String> {
         self.invalidate_list();

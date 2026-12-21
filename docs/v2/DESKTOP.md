@@ -21,6 +21,12 @@ Focus a window in another app. Say **“Show controls.”** BurnOS reads up to f
 
 On macOS, allow BurnOS under System Settings → Privacy & Security → Accessibility if you want desktop actions. Windows uses UI Automation in the current interactive session. Apps may omit controls, run at a different privilege level or expose an incomplete tree. The orb cannot distinguish every element on a canvas or in an inaccessible web page.
 
+## Work with selected text
+
+Highlight a short passage in the focused app. Say **“Read my selection”**, **“Summarize what I selected”** or **“According to the selected text, when does the team meet?”**. Each request checks the current window and selection. The [Mac adapter](../../src/platform/ax.rs) reads AXSelectedText and verifies the selected range. [Windows](../../src/platform/win_access/session.rs) uses [UI Automation GetSelection](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextpattern-getselection) and [GetText](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextrange-gettext). The app must expose a single range of up to 2,048 UTF-16 units. Protected fields and recognized credential patterns are refused. Select only what you want spoken aloud.
+
+Selection questions use a temporary local model request with no tools, camera, clipboard, browser session, conversation history, Mnemosyne or hosted route. “Read more” continues the response. Mute or stop clears that desktop readback. A local model may misinterpret a passage. “Read my selection” reads the source directly.
+
 ## Check a result
 
 Add “and show controls”, “then look for Save” or “and tell me what changed” to a click or navigation command. BurnOS can wait up to 4.5 seconds for a launch or 1.8 seconds after input, with at most five reads of the intended window’s controls. It sends input once. A new voice turn, mute or stop cancels the pending read. If the app delegates to a different process, Windows supplies no process handle or the user switches windows, BurnOS can report that the window was unverified. Bring the intended app forward and ask again. Protected fields block reading.

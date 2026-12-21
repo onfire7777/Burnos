@@ -136,6 +136,10 @@ impl Backend for Native {
     fn focus(&mut self) -> Result<Target> {
         self.call(Session::focus)
     }
+    fn selected_text(&mut self, target: &Target) -> Result<String> {
+        let target = target.clone();
+        self.call(move |session, ticket| session.selected_text(ticket, &target))
+    }
     fn refresh(&mut self, target: &Target) -> Result<Vec<String>> {
         let target = target.clone();
         self.call(move |session, ticket| session.refresh(ticket, &target))

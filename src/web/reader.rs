@@ -10,6 +10,10 @@ use argus_dom::{Document, Namespace, NodeData, NodeId};
 use iri_string::types::{UriAbsoluteStr, UriReferenceStr};
 use std::net::{IpAddr, ToSocketAddrs};
 
+pub(crate) fn flagged(text: &str) -> bool {
+    let (hidden, patterns) = guard::scan_untrusted_web_text(text);
+    hidden > 0 || !patterns.is_empty()
+}
 const ADDRESS: &str = "Use a public HTTPS page without a port, query or sign-in details.";
 const UNAVAILABLE: &str = "The reader needs a publicly reachable website.";
 
@@ -191,9 +195,7 @@ impl Page {
                 .first()
                 .map_or_else(|| page.address.host.clone(), |h| h.0.clone())
         }
-        let (hidden, patterns) =
-            guard::scan_untrusted_web_text(&format!("{}\n{}", page.title, page.text));
-        page.flagged = hidden > 0 || !patterns.is_empty();
+        page.flagged = flagged(&format!("{}\n{}", page.title, page.text));
         if page.text.is_empty() && page.links.is_empty() {
             return Err(
                 "No readable HTML. This site may need JavaScript in your usual browser.".into(),

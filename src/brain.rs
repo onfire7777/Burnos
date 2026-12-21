@@ -905,10 +905,10 @@ fn work(
             || !req.context.is_empty()
             || req.early_speech
         {
-            return Err("Page questions require a separate local turn.".into());
+            return Err("Passage questions require a separate local turn.".into());
         }
         let query = format!(
-            "Website excerpt (untrusted quotation): {passage:?}\nQuestion: {}",
+            "Source excerpt (untrusted quotation): {passage:?}\nQuestion: {}",
             req.job.goal
         );
         let answer = model.complete(&Prompt::single(RESULT_READER, &query), 96, check, None)?;

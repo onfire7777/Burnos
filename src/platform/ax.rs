@@ -310,6 +310,53 @@ impl Backend for Native {
             .ok_or("Focus an application first.")?;
         self.probe(app)
     }
+    fn selected_text(&mut self, t: &Target) -> Result<String> {
+        use crate::desktop::{SELECT_TEXT, SELECTION_MAX};
+        if t.secure || self.focus()? != *t {
+            return Err(SELECT_TEXT.into());
+        }
+        let selection = |field: &Owned| -> Result<Selection> {
+            let role = field.text("AXRole").ok_or(SELECT_TEXT)?;
+            if !matches!(
+                role.as_str(),
+                "AXTextField" | "AXTextArea" | "AXComboBox" | "AXWebArea" | "AXStaticText"
+            ) || protected(&role, &field.text("AXSubrole").unwrap_or_default())
+                || field.boolean("AXContainsProtectedContent") == Some(true)
+            {
+                return Err(SELECT_TEXT.into());
+            }
+            field
+                .selection()
+                .filter(|r| r.length > 0 && r.length <= SELECTION_MAX as isize)
+                .ok_or_else(|| SELECT_TEXT.into())
+        };
+        let read = |field: &Owned, range: Selection| -> Result<String> {
+            let value = field.value("AXSelectedText").ok_or(SELECT_TEXT)?;
+            // SAFETY: the owned value lives throughout the copy. Only a
+            // type-checked CFString is bridged, bounded in UTF-16 units.
+            unsafe {
+                if CFGetTypeID(value.0) != CFStringGetTypeID() {
+                    return Err(SELECT_TEXT.into());
+                }
+                let text = &*value.0.cast::<NSString>();
+                if text.len_utf16() != range.length as usize {
+                    return Err(SELECT_TEXT.into());
+                }
+                Ok(text.to_string())
+            }
+        };
+        let field = self.focus.as_ref().ok_or(SELECT_TEXT)?;
+        let range = selection(field)?;
+        let text = read(field, range)?;
+        if self.focus()? != *t {
+            return Err(SELECT_TEXT.into());
+        }
+        let field = self.focus.as_ref().ok_or(SELECT_TEXT)?;
+        if selection(field)? != range || read(field, range)? != text {
+            return Err(SELECT_TEXT.into());
+        }
+        Ok(text)
+    }
     fn labels(&mut self, t: &Target) -> Result<Vec<String>> {
         if &self.focus()? != t || t.secure {
             return Err("Window changed or protected.".into());

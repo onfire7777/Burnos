@@ -336,6 +336,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.interrupt_computer();
+        self.clear_desktop_readback();
         self.applications.clear();
         self.close_reader();
         self.projects.close();
@@ -357,6 +358,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.interrupt_computer();
+        self.clear_desktop_readback();
         self.applications.clear();
         self.close_reader();
         self.projects.close();
@@ -400,6 +402,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.interrupt_computer();
+        self.clear_desktop_readback();
         self.applications.clear();
         self.close_reader();
         self.projects.close();

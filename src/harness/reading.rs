@@ -242,6 +242,15 @@ impl Pending {
 }
 
 impl Harness {
+    pub(super) fn clear_desktop_readback(&mut self) {
+        if self
+            .readback
+            .as_ref()
+            .is_some_and(|p| p.source.card == Card::Desktop)
+        {
+            self.readback = None;
+        }
+    }
     pub(super) fn web_readback(&self) -> bool {
         self.readback
             .as_ref()

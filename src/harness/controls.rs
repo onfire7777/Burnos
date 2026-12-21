@@ -2,6 +2,7 @@
 //! display and approval verbs are fixed. A label is always treated as data.
 use super::*;
 mod observe;
+mod selection;
 use crate::desktop::{Command, Controls, Resolution};
 pub(super) use observe::{Inspect, Observation, split};
 
@@ -14,6 +15,9 @@ pub(super) fn display(page: Controls) -> Reply {
 impl Harness {
     pub(super) fn control_command(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
         let (plain, inspect) = split(commands::polite(line));
+        if let Some(reply) = self.selection_command(plain, raw)? {
+            return Ok(Some(reply));
+        }
         if let Some(r) = self.grid_command(plain, inspect.clone())? {
             return Ok(Some(r));
         }

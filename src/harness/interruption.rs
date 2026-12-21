@@ -4,11 +4,40 @@ use super::*;
 use crate::voice::Interruption;
 use std::sync::atomic::AtomicU64;
 
+pub(super) enum Source {
+    Page(String),
+    Selection,
+}
+impl Source {
+    fn card(&self) -> Card {
+        match self {
+            Self::Page(_) => Card::Browser,
+            Self::Selection => Card::Desktop,
+        }
+    }
+    fn reply(&self, answer: &str) -> Reply {
+        let from = match self {
+            Self::Page(host) => host.as_str(),
+            Self::Selection => "your selection",
+        };
+        Reply::new(self.card(), format!("From {from}. {answer}"))
+    }
+    fn failed(&self) -> Reply {
+        Reply::new(
+            self.card(),
+            match self {
+                Self::Page(_) => "I couldn't answer from that page. Say read the passage.",
+                Self::Selection => "I couldn't answer from that text. Try a shorter selection.",
+            },
+        )
+    }
+}
+
 pub(super) struct Question {
     events: Receiver<Event>,
     cancel: Cancel,
     run: u64,
-    website: Option<String>,
+    source: Option<Source>,
 }
 
 impl Drop for Question {
@@ -72,7 +101,7 @@ impl Harness {
     pub(super) fn isolated_answer(
         &mut self,
         text: &str,
-        source: Option<(String, String)>,
+        source: Option<(Source, String)>,
     ) -> Result<Reply> {
         if !self.available_for_question()
             || sensitive(&normal(text))
@@ -93,10 +122,10 @@ impl Harness {
         job.status = Status::Running;
         let (tx, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let (website, passage) = source.unzip();
+        let (source, passage) = source.unzip();
         self.model.submit(Request {
             passage,
-            early_speech: self.early_speech && website.is_none(),
+            early_speech: self.early_speech && source.is_none(),
             model: self.profile().chat_model.clone(),
             session: None,
             job,
@@ -107,21 +136,14 @@ impl Harness {
             cancel: cancel.clone(),
             events: tx,
         });
-        let reading = website.is_some();
+        let card = source.as_ref().map_or(Card::Caption, Source::card);
         self.question = Some(Question {
-            website,
+            source,
             events,
             cancel,
             run,
         });
-        Ok(Reply::silent(
-            if reading {
-                Card::Browser
-            } else {
-                Card::Caption
-            },
-            "Answering locally · Unsaved",
-        ))
+        Ok(Reply::silent(card, "Answering locally · Unsaved"))
     }
 
     pub(super) fn poll_question(&mut self) -> Option<Reply> {
@@ -137,7 +159,7 @@ impl Harness {
                 Err(TryRecvError::Empty) => return None,
                 Ok(Event::Step(..)) => continue,
                 Ok(Event::Opening(0, run, words))
-                    if run == attempt && self.early_speech && question.website.is_none() =>
+                    if run == attempt && self.early_speech && question.source.is_none() =>
                 {
                     let mut r = Reply::new(Card::Caption, words);
                     r.delivery = speaker::Delivery::Opening(0, run);
@@ -150,8 +172,8 @@ impl Harness {
                     answer,
                     ..
                 }) if run == attempt => {
-                    if let Some(host) = question.website.as_deref() {
-                        let r = Reply::new(Card::Browser, format!("From {host}. {answer}"));
+                    if let Some(source) = question.source.as_ref() {
+                        let r = source.reply(&answer);
                         self.question.take();
                         return Some(self.keep(r));
                     }
@@ -165,15 +187,12 @@ impl Harness {
                 // Fail closed on an invalid response. In particular, no
                 // model output from this channel can become a tool proposal.
                 _ => {
-                    let page = question.website.is_some();
+                    let reply = question.source.as_ref().map_or_else(
+                        || Reply::silent(Card::Caption, "I paused. Please ask again."),
+                        Source::failed,
+                    );
                     self.question.take();
-                    if page {
-                        return Some(Reply::new(
-                            Card::Browser,
-                            "I couldn't answer from that page. Say read the passage.",
-                        ));
-                    }
-                    return Some(Reply::silent(Card::Caption, "I paused. Please ask again."));
+                    return Some(reply);
                 }
             }
         }
@@ -245,7 +264,7 @@ mod tests {
         fixture(|h| {
             let (tx, events) = mpsc::channel();
             h.question = Some(Question {
-                website: None,
+                source: None,
                 run: 1,
                 events,
                 cancel: Arc::new(AtomicBool::new(false)),

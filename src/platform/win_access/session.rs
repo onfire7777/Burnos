@@ -355,6 +355,52 @@ impl Session {
             && self.same(&old.node, &new.node)?)
     }
 
+    pub fn selected_text(&mut self, ticket: &Ticket, target: &Target) -> Result<String> {
+        use crate::desktop::{SELECT_TEXT, SELECTION_MAX};
+        self.verify(target, ticket)?;
+        let b = self.bound(target)?;
+        // SAFETY: this apartment owns the UIA references. Inspect one
+        // non-empty range on the verified focused element, never the full
+        // document. Recheck after the cross-process text read.
+        unsafe {
+            let element = &b.focus;
+            if b.target.secure
+                || !matches!(
+                    b.role,
+                    UIA_EditControlTypeId | UIA_DocumentControlTypeId | UIA_TextControlTypeId
+                )
+                || element.CurrentIsOffscreen()?.as_bool()
+                || element.CurrentIsPassword()?.as_bool()
+                || (b.role == UIA_EditControlTypeId && !b.native_focus && !public_edit(element))
+            {
+                return Err(SELECT_TEXT.into());
+            }
+            let pattern = element
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .map_err(|_| SELECT_TEXT)?;
+            let current = || -> Result<IUIAutomationTextRange> {
+                let selection = pattern.GetSelection()?;
+                if selection.Length()? != 1 {
+                    return Err(SELECT_TEXT.into());
+                }
+                Ok(selection.GetElement(0)?)
+            };
+            let prior = current()?;
+            let value = prior.GetText((SELECTION_MAX + 1) as i32)?;
+            if value.is_empty() || value.len() > SELECTION_MAX {
+                return Err(SELECT_TEXT.into());
+            }
+            self.verify(target, ticket)?;
+            let after = current()?;
+            if !after.Compare(&prior)?.as_bool()
+                || after.GetText((SELECTION_MAX + 1) as i32)? != value
+            {
+                return Err(SELECT_TEXT.into());
+            }
+            self.verify(target, ticket)?;
+            Ok(String::from_utf16(&value)?)
+        }
+    }
     pub fn refresh(&mut self, ticket: &Ticket, target: &Target) -> Result<Vec<String>> {
         self.controls = None;
         self.labels(ticket, target)

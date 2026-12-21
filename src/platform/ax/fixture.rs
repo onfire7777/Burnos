@@ -161,6 +161,17 @@ impl Backend for Local {
             editable: !secure,
         })
     }
+    fn selected_text(&mut self, target: &Target) -> Result<String> {
+        if target.secure || &self.focus()? != target {
+            return Err("Check fixture focus.".into());
+        }
+        // SAFETY: only this sample's focused non-password cell, on the main thread.
+        let value: Option<Retained<NSString>> = unsafe {
+            let cell: Retained<Obj> = msg_send![&*self.sample.text, cell];
+            msg_send![&*cell, accessibilitySelectedText]
+        };
+        Ok(value.ok_or("Missing selected text.")?.to_string())
+    }
     fn labels(&mut self, _: &Target) -> Result<Vec<String>> {
         self.bound = self.discover()?;
         Ok(self.bound.iter().map(|(s, _)| s.clone()).collect())
@@ -241,6 +252,7 @@ pub fn test_local_controls() -> Result<()> {
             let _: bool = msg_send![&*window.window,makeFirstResponder:&*window.password];
             window.pump();
             assert!(desktop.describe().is_err());
+            assert!(desktop.selected_text().is_err());
             assert!(desktop.perform(&focus).is_err());
             let _: bool = msg_send![&*window.window,makeFirstResponder:&*window.text];
         }
@@ -259,12 +271,20 @@ pub fn test_local_controls() -> Result<()> {
         }
         window.pump();
         assert!(desktop.perform(&moved).is_err());
+        assert_eq!(desktop.selected_text()?, "Orbit");
         let replace = desktop.propose(Command::Type("🎙".into()))?;
         eprintln!("{}", desktop.perform(&replace)?);
         window.pump();
         // SAFETY: only the regular sample field is read back.
         let value: Retained<NSString> = unsafe { msg_send![&*window.text, stringValue] };
         assert_eq!(value.to_string(), "🎙 café");
+        // SAFETY: the emoji occupies two UTF-16 units in this sample.
+        unsafe {
+            let cell: Retained<Obj> = msg_send![&*window.text, cell];
+            let _: () = msg_send![&*cell,setAccessibilitySelectedTextRange:NSRange::new(0,2)];
+        }
+        window.pump();
+        assert_eq!(desktop.selected_text()?, "🎙");
         if !trusted() {
             assert!(
                 Native::default()
@@ -275,7 +295,7 @@ pub fn test_local_controls() -> Result<()> {
             );
         }
         eprintln!(
-            "AppKit click, single use, changed target, secure field, caret and insertion checked."
+            "AppKit click, single use, changed target, secure field, selected text, caret and insertion checked."
         );
         Ok(())
     })

@@ -211,11 +211,13 @@ fn target_binding() {
     );
     fixture.message(3);
     assert!(desktop.describe().is_err());
+    assert!(desktop.selected_text().is_err());
     assert!(desktop.propose(Command::Type("wrong".into())).is_err());
     fixture.message(1);
     let moved = fixture.proposal(&mut desktop, Command::Type("wrong".into()));
     fixture.message(8);
     assert!(desktop.perform(&moved).is_err(), "selection changed");
+    assert_eq!(desktop.selected_text().unwrap(), "bc");
     let insert = fixture.proposal(&mut desktop, Command::Type("🎙é".into()));
     desktop.perform(&insert).unwrap();
     assert_eq!(fixture.message(7), 1);

@@ -504,7 +504,7 @@ impl Harness {
         let host = page.address.host().to_string();
         let excerpt = page.passage(q)?;
         self.reader.passage = Some(excerpt.clone());
-        self.isolated_answer(q, Some((host, excerpt)))
+        self.isolated_answer(q, Some((interruption::Source::Page(host), excerpt)))
     }
     pub(super) fn reader_command(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
         if matches!(

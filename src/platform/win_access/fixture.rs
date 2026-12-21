@@ -21,6 +21,7 @@ use windows_sys::{
 
 const CHILD: &str = "BURNOS_TEST_UIA_CHILD";
 const CONTROL: u32 = WM_APP + 37;
+static LAST_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static PRESSES: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -29,6 +30,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         match message {
             WM_DESTROY => PostQuitMessage(0),
             WM_COMMAND if matches!(w, 4 | 5) => {
+                LAST_BUTTON.store(w, Ordering::Relaxed);
                 PRESSES.fetch_add(1, Ordering::Relaxed);
             }
             CONTROL => match w {
@@ -53,6 +55,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 9 => {
                     ShowWindow(GetDlgItem(hwnd, 4), SW_SHOW);
                 }
+                10 => return LAST_BUTTON.load(Ordering::Relaxed) as isize,
                 _ => return 0,
             },
             _ => return DefWindowProcW(hwnd, message, w, l),
@@ -236,4 +239,24 @@ fn target_binding() {
         "click proposals are single-use"
     );
     assert_eq!(fixture.message(6), 1);
+    fixture.message(9);
+    fixture.message(1);
+    // A count change can invalidate a previous discovery once.
+    let _ = desktop.controls("Apply");
+    let choices = desktop.controls("Apply").unwrap();
+    assert_eq!(choices.labels, ["Apply", "Apply"]);
+    let stale = desktop.choose("two").unwrap();
+    fixture.message(5);
+    assert!(desktop.perform(&stale).is_err());
+    assert_eq!(fixture.message(6), 1);
+    fixture.message(9);
+    fixture.message(1);
+    let _ = desktop.controls("Apply");
+    assert_eq!(desktop.controls("Apply").unwrap().total, 2);
+    let exact = desktop.choose("two").unwrap();
+    assert_eq!(exact.target.pid, fixture.0.id() as i32);
+    desktop.perform(&exact).unwrap();
+    eventually(|| fixture.message(6) == 2);
+    assert_eq!(fixture.message(10), 5, "second Apply was requested");
+    assert!(desktop.perform(&exact).is_err());
 }

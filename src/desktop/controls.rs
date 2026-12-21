@@ -1,0 +1,311 @@
+//! An explicit, short-lived numbered view of the front window. Indices in
+//! the filtered list refer back to the original native discovery order.
+use super::*;
+use crate::tools::{normal, number};
+use std::time::{Duration, Instant};
+
+const ROWS: usize = 4;
+const FRESH: Duration = Duration::from_secs(45);
+const STALE: &str = "Those controls changed or expired. Say show controls again.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Controls {
+    pub window: String,
+    pub first: usize,
+    pub labels: Vec<String>,
+    pub total: usize,
+}
+impl Controls {
+    pub(crate) fn more(&self) -> bool {
+        self.first + self.labels.len() <= self.total
+    }
+    pub(crate) fn spoken(&self) -> String {
+        let mut lines = Vec::new();
+        for (i, label) in self.labels.iter().enumerate() {
+            lines.push(format!("{}. {}", self.first + i, clip(label, 48)))
+        }
+        let next = if self.more() {
+            ". Say more controls for the next page."
+        } else {
+            ". Say click control and its number."
+        };
+        format!("{}. {}{next}", clip(&self.window, 48), lines.join(". "))
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub index: usize,
+    pub number: usize,
+    pub label: String,
+    pub occurrence: usize,
+    pub count: usize,
+}
+
+pub(super) struct Listing {
+    created: Instant,
+    target: Target,
+    labels: Vec<String>,
+    positions: Vec<usize>,
+    page: usize,
+}
+
+impl Listing {
+    pub(super) fn new(
+        target: Target,
+        labels: Vec<String>,
+        query: &str,
+        exact: bool,
+    ) -> Result<Self> {
+        let query = normal(query);
+        let positions = labels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, label)| {
+                if label.len() > 768 || label.chars().any(char::is_control) {
+                    return None;
+                }
+                let text = normal(label);
+                (!text.is_empty()
+                    && (if exact {
+                        text == query
+                    } else {
+                        query.split_whitespace().all(|word| text.contains(word))
+                    }))
+                .then_some(i)
+            })
+            .collect::<Vec<_>>();
+        if positions.is_empty() {
+            return Err(if query.is_empty() {
+                "This window doesn't expose any usable controls."
+            } else {
+                "I couldn't find a matching control. Say show controls."
+            }
+            .into());
+        }
+        Ok(Self {
+            created: Instant::now(),
+            target,
+            labels,
+            positions,
+            page: 0,
+        })
+    }
+    pub(super) fn page(&self) -> Controls {
+        let start = self.page * ROWS;
+        Controls {
+            window: self.target.window.clone(),
+            first: start + 1,
+            total: self.positions.len(),
+            labels: self.positions[start..]
+                .iter()
+                .take(ROWS)
+                .map(|&i| self.labels[i].clone())
+                .collect(),
+        }
+    }
+    pub(super) fn select(&self, spoken: &str) -> Result<Selection> {
+        let n = match spoken {
+            "first" => 1,
+            "second" | "too" | "to" => 2,
+            "third" => 3,
+            "fourth" | "for" => 4,
+            "fifth" => 5,
+            "sixth" => 6,
+            "seventh" => 7,
+            "eighth" => 8,
+            _ => number(spoken)
+                .and_then(|s| usize::try_from(s).ok())
+                .ok_or("Say click control, followed by its number.")?,
+        };
+        if n == 0 || n > self.positions.len() {
+            return Err("That number isn't in the list. Say show controls.".into());
+        }
+        if (n - 1) / ROWS != self.page {
+            return Err(
+                "Choose a control on the current page. Say more controls or previous controls."
+                    .into(),
+            );
+        }
+        let index = self.positions[n - 1];
+        let label = &self.labels[index];
+        let key = normal(label);
+        let mut count = 0;
+        let mut occurrence = 0;
+        for (i, entry) in self.labels.iter().enumerate() {
+            if normal(entry) == key {
+                count += 1;
+                if i == index {
+                    occurrence = count;
+                }
+            }
+        }
+        Ok(Selection {
+            index,
+            number: n,
+            label: label.clone(),
+            occurrence,
+            count,
+        })
+    }
+}
+
+pub enum Resolution {
+    Action(Proposal),
+    Choose(Controls),
+}
+
+impl Desktop {
+    pub(super) fn available(&mut self) -> Result<Target> {
+        let t = self.backend.focus()?;
+        if t.secure {
+            return Err("Protected field. Screen reading is paused.".into());
+        }
+        Ok(t)
+    }
+
+    pub fn controls(&mut self, query: &str) -> Result<Controls> {
+        self.invalidate_list();
+        let target = self.available()?;
+        let labels = self.backend.labels(&target)?;
+        let listing = Listing::new(target, labels, query, false)?;
+        let page = listing.page();
+        self.listing = Some(listing);
+        Ok(page)
+    }
+
+    fn checked_list(&mut self) -> Result<&mut Listing> {
+        let Some(snapshot) = &self.listing else {
+            return Err(STALE.into());
+        };
+        if snapshot.created.elapsed() > FRESH
+            || self.backend.focus().ok().as_ref() != Some(&snapshot.target)
+        {
+            self.invalidate_list();
+            return Err(STALE.into());
+        }
+        self.listing.as_mut().ok_or_else(|| STALE.into())
+    }
+
+    pub fn repeat_controls(&mut self) -> Result<Controls> {
+        Ok(self.checked_list()?.page())
+    }
+
+    pub fn page(&mut self, forward: bool) -> Result<Controls> {
+        let listing = self.checked_list()?;
+        if forward {
+            if (listing.page + 1) * ROWS >= listing.positions.len() {
+                return Err("That was the last page of controls.".into());
+            }
+            listing.page += 1;
+        } else {
+            listing.page = listing
+                .page
+                .checked_sub(1)
+                .ok_or("That's the first page of controls.")?;
+        }
+        Ok(listing.page())
+    }
+
+    pub fn choose(&mut self, spoken: &str) -> Result<Proposal> {
+        let listing = self.checked_list()?;
+        let selected = listing.select(spoken)?;
+        let target = listing.target.clone();
+        let command = Command::Click(normal(&selected.label));
+        self.listing = None;
+        Ok(Proposal {
+            command,
+            target,
+            selected: Some(selected),
+            generation: self.generation,
+        })
+    }
+    pub fn resolve(&mut self, command: Command) -> Result<Resolution> {
+        self.invalidate_list();
+        let target = self.available()?;
+        match &command {
+            Command::Type(text) => {
+                if !target.editable {
+                    return Err("Choose an editable text field first.".into());
+                }
+                if text.chars().any(char::is_control) {
+                    return Err("Control characters are not typed".into());
+                }
+            }
+            Command::Click(text) => {
+                if text.trim().is_empty() {
+                    return Err("Name a control to click.".into());
+                }
+                let labels = self.backend.labels(&target)?;
+                let listing = Listing::new(target.clone(), labels, text, true)?;
+                if listing.positions.len() > 1 {
+                    let page = listing.page();
+                    self.listing = Some(listing);
+                    return Ok(Resolution::Choose(page));
+                }
+            }
+            _ => {}
+        }
+        Ok(Resolution::Action(Proposal {
+            target,
+            command,
+            selected: None,
+            generation: self.generation,
+        }))
+    }
+    pub(crate) fn dismiss_controls(&mut self) {
+        if self.listing.is_some() {
+            self.invalidate_list();
+        }
+    }
+    pub(super) fn invalidate_list(&mut self) {
+        self.listing = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Listing {
+        let target = Target {
+            pid: 55,
+            window: "Preview".into(),
+            focus: "Field".into(),
+            secure: false,
+            editable: true,
+        };
+        let labels = [
+            "Cancel", "Apply", "Details", "Apply", "Help", "Edit", "Export",
+        ];
+        Listing::new(target, labels.map(str::to_owned).to_vec(), "", false).unwrap()
+    }
+    #[test]
+    fn expired_control_list_cannot_refresh_itself() {
+        let mut listing = sample();
+        listing.created = Instant::now() - FRESH - Duration::from_secs(1);
+        let mut desktop = Desktop::new(Detached, false);
+        desktop.listing = Some(listing);
+        assert_eq!(desktop.choose("two").unwrap_err().to_string(), STALE);
+        assert!(desktop.listing.is_none());
+        assert!(desktop.repeat_controls().is_err());
+    }
+
+    #[test]
+    fn numbered_controls_preserve_native_identity_and_original_label() {
+        let mut listing = sample();
+        assert!(listing.page().more());
+        assert_eq!(listing.select("four").unwrap().index, 3);
+        assert!(listing.select("zero").is_err());
+        assert!(listing.select("5").is_err());
+        listing.page += 1;
+        assert_eq!(listing.select("7").unwrap().label, "Export");
+        assert!(listing.select("4").is_err());
+        let filtered = Listing::new(listing.target, listing.labels, "app", false).unwrap();
+        let second = filtered.select("two").unwrap();
+        assert_eq!(second.index, 3);
+        assert_eq!(second.number, 2);
+        assert_eq!(second.occurrence, 2);
+        assert_eq!(second.count, 2);
+        assert!(filtered.select("two then exit").is_err());
+    }
+}

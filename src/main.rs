@@ -57,6 +57,8 @@ fn main() -> Result<()> {
             limit: Some(std::time::Duration::from_secs(seconds.parse()?)),
             wav: files.first().map(std::path::PathBuf::from),
         })?,
+        #[cfg(all(debug_assertions, target_os = "macos"))]
+        ["test-local-controls"] => burnos::platform::ax::test_local_controls()?,
         #[cfg(debug_assertions)]
         ["test-key-field"] => {
             println!(

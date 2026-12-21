@@ -18,6 +18,7 @@ pub enum View {
         items: Vec<ModelRow>,
         total: usize,
     },
+    Controls(crate::desktop::Controls),
     Process {
         task: u64,
         terminal: u64,

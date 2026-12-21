@@ -1,5 +1,7 @@
 //! Keep the target stable from proposal to dispatch. Only this layer can grant input.
 use crate::{Result, tools::clip};
+mod controls;
+pub use controls::{Controls, Resolution};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub pid: i32,
@@ -61,8 +63,15 @@ impl Command {
 pub struct Proposal {
     pub target: Target,
     pub command: Command,
+    selected: Option<controls::Selection>,
+    generation: u64,
 }
 impl Proposal {
+    /// Zero-based position in the complete native discovery. This is never
+    /// parsed from a model or interpreted as an on-screen coordinate.
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected.as_ref().map(|s| s.index)
+    }
     pub fn needs_review(&self) -> bool {
         !matches!(
             self.command,
@@ -71,12 +80,23 @@ impl Proposal {
     }
     pub fn summary(&self) -> String {
         let verb = match &self.command {
-            Command::Type(t) => format!("Type {}", clip(t, 100)),
-            Command::Click(t) => format!("Click {t}"),
+            Command::Type(t) => format!("Type “{t}”"),
+            Command::Click(t) => {
+                if let Some(s) = &self.selected {
+                    let specific = if s.count > 1 {
+                        format!(", match {} of {}", s.occurrence, s.count)
+                    } else {
+                        String::new()
+                    };
+                    format!("Click control {}, “{}”{}", s.number, s.label, specific)
+                } else {
+                    format!("Click “{t}”")
+                }
+            }
             Command::Press(t) => format!("Press {t}"),
             x => format!("{x:?}"),
         };
-        format!("{verb} in {}?", clip(&self.target.window, 80))
+        format!("{verb} in “{}”?", self.target.window)
     }
 }
 pub trait Backend {
@@ -88,6 +108,8 @@ pub struct Desktop {
     backend: Box<dyn Backend>,
     pub preview_only: bool,
     dictation: Option<Target>,
+    generation: u64,
+    listing: Option<controls::Listing>,
 }
 impl Desktop {
     pub fn new(backend: impl Backend + 'static, preview_only: bool) -> Self {
@@ -95,9 +117,12 @@ impl Desktop {
             backend: Box::new(backend),
             preview_only,
             dictation: None,
+            generation: 0,
+            listing: None,
         }
     }
     pub fn describe(&mut self) -> Result<String> {
+        self.invalidate_list();
         let t = self.backend.focus()?;
         if t.secure {
             return Err("Protected field. Screen reading is paused.".into());
@@ -111,34 +136,18 @@ impl Desktop {
         ))
     }
     pub fn propose(&mut self, command: Command) -> Result<Proposal> {
-        let target = self.backend.focus()?;
-        if target.secure {
-            return Err("This is a protected field.".into());
-        }
-        if matches!(command, Command::Type(_)) && !target.editable {
-            return Err("Choose an editable text field first.".into());
-        }
-        if let Command::Type(text) = &command
-            && text.chars().any(char::is_control)
-        {
-            return Err("Control characters are not typed".into());
-        }
-        if let Command::Click(ref text) = command {
-            let count = self
-                .backend
-                .labels(&target)?
-                .iter()
-                .filter(|s| crate::tools::normal(s) == *text)
-                .count();
-            match count {
-                1 => {}
-                0 => return Err("I couldn't find that control.".into()),
-                _ => return Err("More than one control has that name.".into()),
+        match self.resolve(command)? {
+            Resolution::Action(proposal) => Ok(proposal),
+            Resolution::Choose(_) => {
+                Err("There are several matches. Say show controls, then choose a number.".into())
             }
         }
-        Ok(Proposal { target, command })
     }
     pub fn perform(&mut self, p: &Proposal) -> Result<String> {
+        if self.generation != p.generation {
+            return Err("That review is no longer current.".into());
+        }
+        self.invalidate_list();
         if self.preview_only {
             return Err("Preview only. No input sent.".into());
         }
@@ -165,11 +174,14 @@ impl Desktop {
             .ok_or("Select an editable field and restart dictation.")?;
         self.perform(&Proposal {
             target: t,
+            generation: self.generation,
+            selected: None,
             command: Command::Type(format!("{} ", text.trim())),
         })?;
         Ok(())
     }
     pub fn clear(&mut self) {
+        self.invalidate_list();
         self.dictation = None
     }
 }

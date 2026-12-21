@@ -1,4 +1,5 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
+mod controls;
 mod conversation;
 mod foreground;
 mod lifecycle;
@@ -1874,6 +1875,10 @@ impl Harness {
         }
         self.replaying = false;
         let reply = self.route(&line, raw).unwrap_or_else(Reply::error);
+        if !line.is_empty() && !matches!(reply.view, View::Controls(_)) && reply.card != Card::Error
+        {
+            self.desktop.dismiss_controls();
+        }
         if !self.replaying && !line.is_empty() && !recall::sources_command(&line) {
             self.memory.clear_selection();
         }
@@ -2271,29 +2276,8 @@ impl Harness {
         {
             return self.terminal(line);
         }
-        if matches!(
-            line,
-            "what is on screen"
-                | "whats on screen"
-                | "read the screen"
-                | "what app is open"
-                | "show controls"
-        ) {
-            return Ok(Reply::new(Card::Desktop, self.desktop.describe()?));
-        }
-        if let Some(cmd) = crate::desktop::Command::parse(line, raw) {
-            let proposal = self.desktop.propose(cmd)?;
-            if self.desktop.preview_only {
-                return Ok(Reply::new(
-                    Card::Desktop,
-                    format!("Preview only. {}", proposal.summary()),
-                ));
-            }
-            if proposal.needs_review() {
-                let msg = proposal.summary();
-                return Ok(self.review(Action::Desktop(proposal), msg));
-            }
-            return Ok(Reply::new(Card::Desktop, self.desktop.perform(&proposal)?));
+        if let Some(reply) = self.control_command(line, raw)? {
+            return Ok(reply);
         }
         self.stop_chat()?;
         let question = if prefix.is_none() { raw.trim() } else { line };
@@ -2578,7 +2562,8 @@ mod tests {
     #[test]
     fn approval_consumed_once_and_bound_to_target() {
         run(|h, f| {
-            assert_eq!(h.hear("click OK").card, Card::Error);
+            assert!(matches!(h.hear("click OK").view, View::Controls(_)));
+            assert!(!h.has_pending());
             assert_eq!(h.hear("click Find").card, Card::Approval);
             let token = h.pending.as_ref().unwrap().words.clone();
             *f.1.borrow_mut() = 2;

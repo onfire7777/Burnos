@@ -376,12 +376,29 @@ impl Session {
         let b = self.bound(t)?;
         let answer = match &proposal.command {
             Command::Click(name) => {
-                let old = named(self.controls.as_deref().ok_or(STALE)?, name)?;
+                let previous = self.controls.as_deref().ok_or(STALE)?;
                 let controls = self.tree(b, ticket)?;
-                let new = named(&controls, name)?;
-                if !self.same_control(old, new)? {
-                    return Err(STALE.into());
-                }
+                let old = if let Some(index) = proposal.selected_index() {
+                    if previous.len() != controls.len() {
+                        return Err(STALE.into());
+                    }
+                    for (old, new) in previous.iter().zip(&controls) {
+                        if !ticket.pending() || !self.same_control(old, new)? {
+                            return Err(STALE.into());
+                        }
+                    }
+                    previous
+                        .get(index)
+                        .filter(|c| normal(&c.label) == *name)
+                        .ok_or(STALE)?
+                } else {
+                    let old = named(previous, name)?;
+                    let new = named(&controls, name)?;
+                    if !self.same_control(old, new)? {
+                        return Err(STALE.into());
+                    }
+                    old
+                };
                 // Dispatch to the originally retained element. The new match
                 // serves only as evidence that this same action still exists.
                 self.act(b, old, ticket)?

@@ -33,7 +33,7 @@ cargo build --locked --target x86_64-pc-windows-gnullvm --bin burnos
 llvm-readobj --coff-imports target/x86_64-pc-windows-gnullvm/debug/burnos.exe
 ```
 
-On a disposable, unlocked Windows desktop, run the following opt-in test. It launches a second instance of the Rust test executable with two edits, a password field and two identically named buttons. It checks focus and selection changes, Unicode replacement, blocked password access, button replacement, duplicate labels, one acknowledged button press and refusal to replay that click. It validates the child PID before authorizing input.
+On a disposable, unlocked Windows desktop, run the following opt-in test. It launches a second instance of the Rust test executable with two edits, a password field and two identically named buttons. It checks focus and selection changes, Unicode replacement, blocked password access, button replacement, duplicate labels, rejection after the list changes, a numbered selection with the expected control ID and refusal to replay an acknowledged click. It validates the child PID before authorizing input.
 
 ```powershell
 cargo test --locked --lib platform::win_access::fixture::target_binding -- --ignored --exact --test-threads=1

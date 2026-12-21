@@ -14,6 +14,8 @@ For a safe first run, use fictional data and an empty workspace. See [privacy](P
 
 For a different model, say **“Show models”** to see [installed choices](v2/MODELS.md). Say **“Show providers”** to see [optional cloud models](v2/CLOUD.md). An API key belongs in the private field. Never say it aloud. Say **“Use local”** to return both roles to this computer and drop provider connections.
 
+To try [desktop control](v2/DESKTOP.md), focus a disposable window and say **“Show controls.”** Say “More controls” to see another page or “Find controls for apply” to narrow it down. Say “Click control two”, verify the displayed match and say “Cancel” to practice without pressing it.
+
 ### If the microphone needs attention
 
 - On Mac, answer the [microphone permission prompt](https://developer.apple.com/documentation/avfoundation/requesting-authorization-to-capture-and-save-media) whenever you're ready. BurnOS waits before opening the device. Click the orb during a pending request to keep input off even if permission arrives later. If access was denied, review System Settings → Privacy & Security → Microphone and click the orb to retry. A locally rebuilt app can prompt again because [macOS tracks privacy permissions using code identity](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac).

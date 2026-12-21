@@ -616,6 +616,7 @@ pub fn preview(dir: &Path) -> Result<()> {
             Card::Memory,
             "Captain. Every local answer. Short answers.",
         ),
+        ("controls", Card::Desktop, "Review · Calendar"),
         ("process", Card::Terminal, "Task 4 running in terminal 1."),
         ("answer", Card::Caption, "The last test passed."),
         (
@@ -627,6 +628,14 @@ pub fn preview(dir: &Path) -> Result<()> {
         let mut r = Reply::new(card, text);
         use crate::{harness::ModelRow, models::Selection};
         r.view = match card {
+            Card::Desktop => View::Controls(crate::desktop::Controls {
+                window: "Calendar — December".into(),
+                first: 1,
+                total: 9,
+                labels: ["Back", "Today", "Add event", "Share calendar"]
+                    .map(str::to_owned)
+                    .to_vec(),
+            }),
             Card::Terminal if text.starts_with("Task ") => View::Process {
                 task: 4,
                 terminal: 1,

@@ -2,7 +2,7 @@
 use crate::{
     Result,
     desktop::{Backend, Command, Proposal, Target},
-    tools::{clip, normal},
+    tools::normal,
 };
 use objc2_foundation::NSString;
 use std::{
@@ -11,6 +11,14 @@ use std::{
     ptr::null,
     time::{Duration, Instant},
 };
+
+#[cfg(debug_assertions)]
+mod fixture;
+#[cfg(debug_assertions)]
+pub use fixture::test_local_controls;
+
+mod selection;
+use selection::Selection;
 
 type Ref = *const c_void;
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -32,6 +40,8 @@ unsafe extern "C" {
     fn CFEqual(a: Ref, b: Ref) -> u8;
     fn CFGetTypeID(obj: Ref) -> usize;
     fn CFStringGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(value: Ref) -> u8;
     fn CFArrayGetTypeID() -> usize;
     fn CFArrayGetCount(items: Ref) -> isize;
     fn CFArrayGetValueAtIndex(items: Ref, index: isize) -> Ref;
@@ -94,8 +104,19 @@ impl Owned {
             }
             let text = s.to_string();
             let text = text.trim();
-            (!text.is_empty()).then(|| clip(text, 190))
+            (!text.is_empty() && text.len() <= 768 && !text.chars().any(char::is_control))
+                .then(|| text.to_owned())
         }
+    }
+    fn boolean(&self, key: &str) -> Option<bool> {
+        let v = self.value(key)?;
+        // SAFETY: verify the CF object before reading a boolean.
+        unsafe { (CFGetTypeID(v.0) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(v.0) != 0) }
+    }
+    fn pid(&self) -> Option<i32> {
+        let mut pid = 0;
+        // SAFETY: AX node and initialized output parameter.
+        (unsafe { AXUIElementGetPid(self.0, &mut pid) } == 0 && pid > 0).then_some(pid)
     }
     fn settable(&self, name: &str) -> bool {
         let mut result = 0u8;
@@ -105,7 +126,10 @@ impl Owned {
         }
     }
     fn children(&self, limit: usize) -> Vec<Self> {
-        let Some(items) = self.value("AXChildren") else {
+        let Some(items) = self
+            .value("AXVisibleChildren")
+            .or_else(|| self.value("AXChildren"))
+        else {
             return vec![];
         };
         // SAFETY: the copied array retains its children until we have taken
@@ -142,6 +166,7 @@ pub struct Native {
     focus: Option<Owned>,
     window: Option<Owned>,
     epoch: u64,
+    selection: Option<Selection>,
     targets: Vec<(String, Owned)>,
 }
 impl Native {
@@ -153,6 +178,8 @@ impl Native {
                 .ok_or("No focused window")?
                 .children(257),
         );
+        let window = self.window.as_ref().ok_or("Window changed.")?;
+        let pid = window.pid().ok_or("Window lost.")?;
         let mut count = queue.len();
         if count > 256 {
             return Err("Too many controls. Narrow the view first.".into());
@@ -161,6 +188,15 @@ impl Native {
         while let Some(node) = queue.pop_front() {
             if Instant::now() > deadline {
                 return Err("This app took too long to answer. Try a smaller window.".into());
+            }
+            if node.same(window) {
+                return Err("This app returned a circular list of controls.".into());
+            }
+            if node.pid() != Some(pid)
+                || node.boolean("AXHidden") == Some(true)
+                || node.boolean("AXContainsProtectedContent") == Some(true)
+            {
+                continue;
             }
             let role = node.text("AXRole").unwrap_or_default();
             if matches!(
@@ -174,10 +210,11 @@ impl Native {
                     | "AXTab"
                     | "AXDisclosureTriangle"
             ) {
-                if let Some(label) = node
-                    .text("AXTitle")
-                    .or_else(|| node.text("AXDescription"))
-                    .or_else(|| node.text("AXHelp"))
+                if node.boolean("AXEnabled") == Some(true)
+                    && let Some(label) = node
+                        .text("AXTitle")
+                        .or_else(|| node.text("AXDescription"))
+                        .or_else(|| node.text("AXHelp"))
                 {
                     hits.push((label, node));
                 }
@@ -186,6 +223,9 @@ impl Native {
                 "AXTextField" | "AXTextArea" | "AXStaticText" | "AXSecureTextField" | "AXImage"
             ) {
                 let more = node.children(257 - count);
+                if more.iter().any(|child| node.same(child)) {
+                    return Err("This app returned a circular list of controls.".into());
+                }
                 count += more.len();
                 if count > 256 {
                     return Err("Too many controls. Narrow the view first.".into());
@@ -193,26 +233,68 @@ impl Native {
                 queue.extend(more);
             }
         }
+        if Instant::now() > deadline {
+            return Err("This app took too long to answer. Try a smaller window.".into());
+        }
         Ok(hits)
     }
-    fn click(&mut self, t: &Target, label: &str) -> Result<String> {
-        let old = self
-            .targets
-            .iter()
-            .find(|(s, _)| normal(s) == label)
-            .ok_or("No saved control")?;
+    fn click(&mut self, t: &Target, label: &str, selected: Option<usize>) -> Result<String> {
         let found = self.tree()?;
-        let mut matches = found.into_iter().filter(|(s, _)| normal(s) == label);
-        let (_, button) = matches.next().ok_or("The control disappeared.")?;
-        if matches.next().is_some() || !button.same(&old.1) || &self.focus()? != t {
-            return Err("The control changed. No click sent.".into());
+        let changed = "The control changed. No click sent.";
+        let chosen = checked_control(&self.targets, &found, label, selected, Owned::same)?;
+        let button = &found[chosen].1;
+        if &self.focus()? != t {
+            return Err(changed.into());
         }
         // SAFETY: button was rediscovered in the same window and checked by CF identity.
         if unsafe { AXUIElementPerformAction(button.0, ptr(&key("AXPress"))) } != 0 {
-            return Err("This app declined the press. Check its state before retrying.".into());
+            return Err(
+                "The app did not confirm the press. Check its state before retrying.".into(),
+            );
         }
         Ok(format!("Pressed {label}."))
     }
+}
+fn protected(role: &str, subrole: &str) -> bool {
+    [role, subrole]
+        .iter()
+        .any(|value| value.contains("Secure") || value.contains("Password"))
+}
+
+fn checked_control<T>(
+    old: &[(String, T)],
+    new: &[(String, T)],
+    label: &str,
+    selected: Option<usize>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Result<usize> {
+    let changed = "The control changed. No click sent.";
+    if let Some(index) = selected {
+        if new.get(index).is_none_or(|(s, _)| normal(s) != label)
+            || old.len() != new.len()
+            || !old
+                .iter()
+                .zip(new)
+                .all(|((a, x), (b, y))| a == b && same(x, y))
+        {
+            return Err(changed.into());
+        }
+        return Ok(index);
+    }
+    let unique = |list: &[(String, T)]| {
+        let mut results = list
+            .iter()
+            .enumerate()
+            .filter(|(_, (s, _))| normal(s) == label);
+        let (first, _) = results.next()?;
+        results.next().is_none().then_some(first)
+    };
+    let a = unique(old).ok_or(changed)?;
+    let b = unique(new).ok_or(changed)?;
+    if old[a].0 != new[b].0 || !same(&old[a].1, &new[b].1) {
+        return Err(changed.into());
+    }
+    Ok(b)
 }
 impl Backend for Native {
     fn focus(&mut self) -> Result<Target> {
@@ -224,65 +306,18 @@ impl Backend for Native {
         let app = system
             .element("AXFocusedApplication")
             .ok_or("Focus an application first.")?;
-        let mut pid = 0;
-        // SAFETY: app is a checked AX node. pid is an initialized out pointer.
-        if unsafe { AXUIElementGetPid(app.0, &mut pid) } != 0
-            || pid <= 0
-            || pid == std::process::id() as i32
-        {
-            return Err("Focus another app first.".into());
-        }
-        let window = app
-            .element("AXFocusedWindow")
-            .ok_or("Select a window first.")?;
-        let focus = app.element("AXFocusedUIElement");
-        let role = focus
-            .as_ref()
-            .and_then(|e| e.text("AXRole"))
-            .unwrap_or_default();
-        let sub = focus
-            .as_ref()
-            .and_then(|e| e.text("AXSubrole"))
-            .unwrap_or_default();
-        let secure = role.contains("Secure") || sub.contains("Secure") || sub.contains("Password");
-        let editable = !secure
-            && matches!(
-                role.as_str(),
-                "AXTextField" | "AXTextArea" | "AXComboBox" | "AXWebArea"
-            )
-            && focus.as_ref().is_some_and(|f| f.settable("AXSelectedText"));
-        let title = window
-            .text("AXTitle")
-            .or_else(|| app.text("AXTitle"))
-            .unwrap_or_else(|| format!("App {pid}"));
-        if !self
-            .window
-            .as_ref()
-            .is_some_and(|previous| previous.same(&window))
-            || match (&self.focus, &focus) {
-                (None, None) => false,
-                (Some(a), Some(b)) => !a.same(b),
-                _ => true,
-            }
-        {
-            self.epoch = self.epoch.wrapping_add(1);
-        }
-        self.focus = focus;
-        self.window = Some(window);
-        let focus = format!("{} {}", role.trim_start_matches("AX"), self.epoch);
-        Ok(Target {
-            pid,
-            window: title,
-            focus,
-            secure,
-            editable,
-        })
+        self.probe(app)
     }
     fn labels(&mut self, t: &Target) -> Result<Vec<String>> {
         if &self.focus()? != t || t.secure {
             return Err("Window changed or protected.".into());
         }
-        self.targets = self.tree()?;
+        self.targets.clear();
+        let targets = self.tree()?;
+        if &self.focus()? != t {
+            return Err("The window changed while I was reading it.".into());
+        }
+        self.targets = targets;
         Ok(self
             .targets
             .iter()
@@ -295,12 +330,16 @@ impl Backend for Native {
         }
         let pid = p.target.pid;
         match &p.command {
-            Command::Click(label) => self.click(&p.target, label),
+            Command::Click(label) => self.click(&p.target, label, p.selected_index()),
             Command::Type(text) => {
                 if !p.target.editable {
                     return Err("Select an editable field first.".into());
                 }
                 let field = self.focus.as_ref().ok_or("Focus lost.")?;
+                let expected = self
+                    .selection
+                    .and_then(|range| range.end_after(text))
+                    .ok_or("Select a text insertion point.")?;
                 // SAFETY: both strings live for the call. AXSelectedText replaces
                 // just the selection. Never fall back to clipboard or synthetic Enter.
                 let code = unsafe {
@@ -310,11 +349,12 @@ impl Backend for Native {
                         ptr(&key(text)),
                     )
                 };
-                if code != 0 {
+                if code != 0 || field.selection() != Some(expected) {
                     return Err(
                         "The app did not confirm insertion. Check the text before retrying.".into(),
                     );
                 }
+                self.selection = Some(expected);
                 Ok("Inserted text.".into())
             }
             Command::Scroll(delta) => {
@@ -361,5 +401,109 @@ impl Backend for Native {
                 Ok("Sent keyboard shortcut.".into())
             }
         }
+    }
+}
+impl Native {
+    fn probe(&mut self, app: Owned) -> Result<Target> {
+        let mut pid = 0;
+        // SAFETY: app is a checked AX node. pid is an initialized out pointer.
+        if unsafe { AXUIElementGetPid(app.0, &mut pid) } != 0
+            || pid <= 0
+            || pid == std::process::id() as i32
+        {
+            return Err("Focus another app first.".into());
+        }
+        let window = app
+            .element("AXFocusedWindow")
+            .ok_or("Select a window first.")?;
+        if window.same(&app) || window.pid() != Some(pid) {
+            return Err("This application has no distinct focused window.".into());
+        }
+        let field = app
+            .element("AXFocusedUIElement")
+            .filter(|e| e.pid() == Some(pid) && !e.same(&app))
+            .ok_or("Select a control in the front window.")?;
+        let role = field
+            .text("AXRole")
+            .ok_or("I couldn't verify the focused control.")?;
+        let sub = field.text("AXSubrole").unwrap_or_default();
+        let secure = protected(&role, &sub)
+            || field.boolean("AXContainsProtectedContent") == Some(true)
+            || window.boolean("AXContainsProtectedContent") == Some(true);
+        let selection = if !secure
+            && matches!(
+                role.as_str(),
+                "AXTextField" | "AXTextArea" | "AXComboBox" | "AXWebArea"
+            )
+            && field.boolean("AXEnabled") == Some(true)
+            && field.settable("AXSelectedText")
+        {
+            field.selection()
+        } else {
+            None
+        };
+        let editable = selection.is_some();
+        let focus = Some(field);
+        let title = if secure {
+            "Protected window".into()
+        } else {
+            window
+                .text("AXTitle")
+                .or_else(|| app.text("AXTitle"))
+                .unwrap_or_else(|| format!("App {pid}"))
+        };
+        if self.selection != selection
+            || !self
+                .window
+                .as_ref()
+                .is_some_and(|previous| previous.same(&window))
+            || match (&self.focus, &focus) {
+                (None, None) => false,
+                (Some(a), Some(b)) => !a.same(b),
+                _ => true,
+            }
+        {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.targets.clear();
+        }
+        self.selection = selection;
+        self.focus = focus;
+        self.window = Some(window);
+        let focus = format!("{} {}", role.trim_start_matches("AX"), self.epoch);
+        Ok(Target {
+            pid,
+            window: title,
+            focus,
+            secure,
+            editable,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn identical_titles_cannot_retarget_an_approved_press() {
+        let old = [
+            ("A".to_string(), 1),
+            ("B".to_string(), 2),
+            ("A".to_string(), 3),
+        ];
+        let mut new = old.clone();
+        assert_eq!(
+            checked_control(&old, &new, "a", Some(2), PartialEq::eq).unwrap(),
+            2
+        );
+        assert!(checked_control(&old, &new, "a", None, PartialEq::eq).is_err());
+        new.swap(0, 2);
+        assert!(checked_control(&old, &new, "a", Some(2), PartialEq::eq).is_err());
+        assert_eq!(
+            checked_control(&old, &new, "b", None, PartialEq::eq).unwrap(),
+            1
+        );
+        new[1].1 = 4;
+        assert!(checked_control(&old, &new, "b", None, PartialEq::eq).is_err());
+        assert!(checked_control(&old, &old[..1], "a", Some(0), PartialEq::eq).is_err());
     }
 }

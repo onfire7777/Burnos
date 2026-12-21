@@ -114,6 +114,45 @@ impl Painter {
                 }
                 Some(s)
             }
+            View::Controls(page) => {
+                let hi = (page.first + page.labels.len()).saturating_sub(1);
+                let aside = format!("{}–{} of {}", page.first, hi, page.total);
+                let tail = if page.more() {
+                    "More controls"
+                } else if page.first > 1 {
+                    "Previous controls"
+                } else {
+                    "Show controls"
+                };
+                let footer = format!("Say “Click control {}” or “{tail}”", page.first);
+                let mut s = self.sheet(
+                    scale,
+                    "Controls",
+                    &aside,
+                    ICE,
+                    36. + page.labels.len() as f32 * 37.,
+                    &footer,
+                );
+                let window = fit(self.face, &page.window, 14., W - EDGE * 2.);
+                draw(self.face, &mut s, &window, [EDGE, 67.], 14., DIM);
+                for (i, label) in page.labels.iter().enumerate() {
+                    let y = 103. + 37. * i as f32;
+                    s.rect([EDGE, y - 18., 31., 25.], 7., [34, 53, 78], 255);
+                    let number = (page.first + i).to_string();
+                    let size = if number.len() > 2 { 12. } else { 14. };
+                    draw(
+                        self.mono,
+                        &mut s,
+                        &number,
+                        [EDGE + 15.5 - width(self.mono, &number, size) / 2., y],
+                        size,
+                        ICE,
+                    );
+                    let value = fit(self.face, label, 16., W - EDGE * 2. - 45.);
+                    draw(self.face, &mut s, &value, [EDGE + 44., y], 16., WHITE);
+                }
+                Some(s)
+            }
             View::Process {
                 task,
                 terminal,
@@ -302,6 +341,12 @@ mod tests {
                     folder: "Project/".repeat(40),
                     lines: vec!["sample output".repeat(40); 5],
                 },
+                View::Controls(crate::desktop::Controls {
+                    window: "x".repeat(220),
+                    first: 125,
+                    total: 150,
+                    labels: vec!["preview ".repeat(30); 4],
+                }),
                 View::voice_preferences("W".repeat(35), "First local answer", "Detailed"),
                 View::context(713, 38, 40, "Mnemosyne for explicit saves"),
             ] {

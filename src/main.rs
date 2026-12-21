@@ -45,6 +45,8 @@ fn replay(dir: &str, model: &str, runtime: Option<&str>, lines: &[&str]) -> Resu
     Ok(())
 }
 fn main() -> Result<()> {
+    // SAFETY: First operation in main, before starting any workers.
+    unsafe { burnos::brain::initialize_cpu() };
     let a = std::env::args().skip(1).collect::<Vec<_>>();
     match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         #[cfg(any(target_os = "macos", windows))]

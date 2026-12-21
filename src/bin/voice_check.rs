@@ -119,6 +119,8 @@ fn replay(root: PathBuf, files: Vec<PathBuf>) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: First operation in main, before starting any workers.
+    unsafe { burnos::brain::initialize_cpu() };
     let root = PathBuf::from(
         std::env::args_os()
             .nth(1)

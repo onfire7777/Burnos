@@ -22,6 +22,8 @@ fn summary(label: &str, mut us: Vec<u128>) {
 mod overlap;
 
 fn main() -> Result<()> {
+    // SAFETY: First operation in main, before starting any workers.
+    unsafe { burnos::brain::initialize_cpu() };
     if std::env::args().nth(1).as_deref() == Some("--overlap") {
         return overlap::measure();
     }

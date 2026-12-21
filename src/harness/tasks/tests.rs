@@ -358,3 +358,146 @@ fn direct_tools_and_old_records_have_distinct_usage() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn spoken_pause_or_stop_during_review_never_selects_an_unrelated_worker() -> Result<()> {
+    for (phrase, state) in [
+        ("pause the task", Status::Paused),
+        ("stop the agent", Status::Cancelled),
+        ("cancel the task", Status::Cancelled),
+    ] {
+        test(|h| {
+            h.hear("Start two local agents one to draft Mercury and one to draft Venus");
+            h.apply_event(pending(2))?;
+            let challenge = h.pending.as_ref().unwrap().words.clone();
+            let answer = h.hear(phrase);
+            assert_eq!(
+                h.profile().jobs[0].status,
+                Status::Running,
+                "{phrase}: {answer:?}"
+            );
+            assert_eq!(h.profile().jobs[1].status, state);
+            assert!(answer.text.contains("Task 2"), "{answer:?}");
+            assert!(!h.has_pending());
+            assert_eq!(h.hear(&challenge).card, Card::Error);
+            assert!(!h.workspace.join("file-2.txt").exists());
+            h.hard_stop();
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn spoken_resume_never_replays_a_completed_effect_or_guesses_between_stopped_agents() -> Result<()>
+{
+    test(|h| {
+        h.hear("Start two local agents one to draft Mercury and one to draft Venus");
+        h.hear("Pause task one");
+        h.hear("Pause task two");
+        let response = h.hear("Resume task");
+        assert!(response.text.contains("Which task"), "{response:?}");
+        assert!(!h.busy());
+        assert_eq!(h.hear("Resume task two").card, Card::Task);
+        let mut proposal = pending(2);
+        if let Event::Propose { run, .. } = &mut proposal {
+            *run = 2
+        }
+        h.apply_event(proposal)?;
+        let words = h.pending.as_ref().unwrap().words.clone();
+        h.hear(&words);
+        let saved = h.profile().jobs[1].result.clone();
+        assert_eq!(
+            fs::read_to_string(h.workspace.join("file-2.txt"))?,
+            "new file"
+        );
+        for input in ["Resume task two", "Retry agent two", "Continue task 2"] {
+            let reply = h.hear(input);
+            assert_eq!(reply.card, Card::Error, "{input}: {reply:?}");
+            let job = &h.profile().jobs[1];
+            assert_eq!(job.status, Status::Finished);
+            assert_eq!(job.run, 2);
+            assert_eq!(job.result, saved);
+            assert!(!h.busy());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn spoken_resume_after_review_refreshes_evidence_and_consumes_approval_once() -> Result<()> {
+    test(|h| {
+        let target = h.workspace.join("file-1.txt");
+        h.hear("Start a local agent to draft Mercury");
+        let preview = h.apply_event(pending(1))?.unwrap();
+        let old = h.pending.as_ref().unwrap().words.clone();
+        assert!(
+            preview.text.contains("Create file-1.txt") && preview.text.contains("new file"),
+            "{preview:?}"
+        );
+        h.hear("Pause task one");
+        assert!(!target.try_exists()? && !h.has_pending());
+        fs::write(&target, "changed while paused")?;
+        assert_eq!(h.hear(&old).card, Card::Error);
+        assert_eq!(h.hear("Resume task one").card, Card::Task);
+        assert!(h.apply_event(pending(1))?.is_none());
+        let second = h
+            .apply_event(Event::Propose {
+                id: 1,
+                run: 2,
+                trace: vec!["read file-1.txt".into()],
+                tool: brain::Tool::Patch {
+                    path: "file-1.txt".into(),
+                    old: "changed while paused".into(),
+                    new: "new file".into(),
+                },
+            })?
+            .unwrap();
+        assert!(
+            second.text.contains("changed while paused")
+                && second.text.contains("file-1.txt")
+                && second.text.contains("new file"),
+            "{second:?}"
+        );
+        let words = h.pending.as_ref().unwrap().words.clone();
+        assert_ne!(old, words);
+        assert_eq!(fs::read_to_string(&target)?, "changed while paused");
+        h.hear(&words);
+        assert_eq!(fs::read_to_string(&target)?, "new file");
+        assert_eq!(h.hear(&words).card, Card::Error);
+        assert_eq!(h.profile().jobs[0].status, Status::Finished);
+        assert!(!h.busy());
+        Ok(())
+    })
+}
+
+#[test]
+fn spoken_control_by_goal_requires_one_whole_phrase_not_a_result_or_substring() -> Result<()> {
+    test(|h| {
+        h.hear("Start two local agents one to describe Mercury and one to describe Venus");
+        h.data().jobs[0].result = "Venus was mentioned in the report".into();
+        for bad in [
+            "Pause the agent working on Ven",
+            "Pause the agent working on describe",
+        ] {
+            let reply = h.hear(bad);
+            assert_eq!(reply.card, Card::Error, "{reply:?}");
+            assert!(h.profile().jobs.iter().all(|j| j.status == Status::Running));
+        }
+        assert!(
+            h.hear("Pause the agent working on Venus")
+                .text
+                .contains("Task 2")
+        );
+        assert_eq!(h.profile().jobs[0].status, Status::Running);
+        assert_eq!(h.profile().jobs[1].status, Status::Paused);
+        assert!(
+            h.hear("Resume the task about Venus")
+                .text
+                .contains("task 2")
+        );
+        assert_eq!(h.profile().jobs[1].run, 2);
+        h.hard_stop();
+        Ok(())
+    })
+}

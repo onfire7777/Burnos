@@ -41,8 +41,12 @@ Each project keeps up to 64 items. Switching folders also switches the checklist
 | “Save task twelve as a skill” | [Review a reusable step](MEMORY.md#save-a-task-as-a-skill) in Mnemosyne. Say “Call it inventory” to rename it before saving. |
 | “Redirect the first agent to find Canary” | Replace that worker’s active goal. A result already on its way from the previous attempt cannot answer for the new one. |
 | “Stop the other agent” | With exactly two agents on the page, select the one you didn't just address. Say the task number if the choice is unclear. |
+| “Pause the agent working on Venus” | Match a phrase in one task goal. If several goals match, BurnOS asks for a number. Results and chat text cannot select a worker. |
+| “Pause the task” during a review | Pause the task that asked for approval. Its confirmation words expire. Other workers continue. |
 | “Pause task twelve” then “Resume task twelve” | Start the agent again with a fresh attempt. This reruns its goal. Any proposed action still needs review. |
 | “Stop everything” | Cancel active jobs, abandon pending reviews and stop speech. Check any previously approved external work for changes. |
+
+When several tasks could resume, say the task number. A completed task keeps its result. Ask for a new task if you want to repeat it. If BurnOS cannot confirm whether an action happened, check the target before making a new request.
 
 A number always means the task ID. There may be gaps because local chat also uses numbered work internally. Chat replies are never selectable as agent jobs. An ordinal like “first agent” refers to the displayed agents in order. The selection expires after 90 seconds and is lost after switching chats, muting or quitting. Reopen the list for a fresh selection. Changes in progress don't reorder an open page.
 

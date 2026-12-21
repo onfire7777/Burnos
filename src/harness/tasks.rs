@@ -12,6 +12,7 @@ use goals::Launch;
 enum Target<'a> {
     Latest { agent: bool },
     Number { id: u64, agent: bool },
+    Goal { phrase: &'a str, agent: bool },
     Position { pos: &'a str, agent: bool },
 }
 
@@ -33,6 +34,15 @@ fn target(object: &str) -> Result<Option<Target<'_>>> {
     .unwrap_or(object);
     for name in ["task", "agent", "subagent", "sub agent"] {
         if let Some(n) = object.strip_prefix(name).and_then(|r| r.strip_prefix(' ')) {
+            if let Some(phrase) = suffix(n, &["working on ", "about ", "called "]) {
+                if phrase.len() > 140 || !phrase.chars().any(char::is_alphanumeric) {
+                    return Err("Say a short phrase from the goal or its task number.".into());
+                }
+                return Ok(Some(Target::Goal {
+                    phrase,
+                    agent: name != "task",
+                }));
+            }
             let id = number(n).ok_or("Say the task number, or say show agents.")?;
             return Ok(Some(Target::Number {
                 id,
@@ -178,9 +188,74 @@ impl Harness {
         Ok(r)
     }
 
+    // Resolve the audible task before dismissing its review. Once a review
+    // closes, filtering for running jobs could select an unrelated worker.
+    pub(super) fn stop_reviewed_task(&mut self, line: &str) -> Result<Option<Reply>> {
+        let Some(owner) = self.pending.as_ref().and_then(|p| p.owner) else {
+            return Ok(None);
+        };
+        let Some((verb @ ("pause" | "stop" | "cancel"), object)) = command(commands::polite(line))
+        else {
+            return Ok(None);
+        };
+        let Some(selection) = target(object)? else {
+            return Ok(None);
+        };
+        let id = match selection {
+            Target::Latest { .. } => owner.0,
+            other => self.resolve_task(other, verb)?.id,
+        };
+        if id != owner.0 {
+            return Ok(None);
+        }
+        let job = self.select(Some(id), false)?;
+        if job.run != owner.1 || job.role != Role::Agent || job.status != Status::Review {
+            self.dismiss_review()?;
+            return Err("The task changed. Say show tasks.".into());
+        }
+        let (status, reason) = if verb == "pause" {
+            (
+                Status::Paused,
+                "Paused before approval. Resume for a fresh review.",
+            )
+        } else {
+            (
+                Status::Cancelled,
+                "Cancelled before approval. Nothing was run.",
+            )
+        };
+        self.close_review(status, reason)?;
+        self.picked(id);
+        Ok(Some(Reply::new(Card::Task, format!("Task {id}. {reason}"))))
+    }
+
     fn resolve_task(&self, t: Target<'_>, action: &str) -> Result<&Job> {
         let (id, agent) = match t {
             Target::Number { id, agent } => (id, agent),
+            Target::Goal { phrase, agent } => {
+                // Search only user-visible goals. A matching result, transcript
+                // or substring of a different word cannot redirect a command.
+                let mut matches = self
+                    .profile()
+                    .jobs
+                    .iter()
+                    .filter(|j| j.role != Role::Talk && (!agent || j.role == Role::Agent))
+                    .filter(|j| {
+                        let goal = normal(&j.goal);
+                        goal.match_indices(phrase).any(|(at, _)| {
+                            (at == 0 || goal[..at].ends_with(' '))
+                                && (at + phrase.len() == goal.len()
+                                    || goal[at + phrase.len()..].starts_with(' '))
+                        })
+                    });
+                let item = matches
+                    .next()
+                    .ok_or("No matching task goal. Say the task number.")?;
+                if matches.next().is_some() {
+                    return Err("Which task? More than one goal matches. Say its number.".into());
+                }
+                (item.id, agent)
+            }
             Target::Position { pos, agent } => (self.locate_row(pos, agent)?, agent),
             Target::Latest { agent } => {
                 let changing = matches!(action, "stop" | "cancel" | "pause" | "steer");
@@ -207,6 +282,12 @@ impl Harness {
                 } else {
                     "There are no matching tasks yet."
                 })?;
+                if resuming && it.next().is_some() {
+                    if Self::needs_clear_goal(first) {
+                        return Err("Which task? Say its number or give me a clear goal.".into());
+                    }
+                    return Err("Which task? Say resume task and its number.".into());
+                }
                 if changing && it.next().is_some() {
                     return Err("Which task? Say list tasks, then use its number.".into());
                 }
@@ -268,6 +349,12 @@ impl Harness {
             _ => {
                 if board::active(&job.status) {
                     return Err("The task is still active. Say show tasks.".into());
+                }
+                if job.status == Status::Finished {
+                    return Err(format!(
+                        "Task {id} finished. Its approval ended. Start a new task to run it again."
+                    )
+                    .into());
                 }
                 if job.status == Status::Unconfirmed {
                     return Err(

@@ -2364,6 +2364,9 @@ impl Harness {
             return Ok(reply);
         }
         if self.has_pending() {
+            if let Some(r) = self.stop_reviewed_task(line)? {
+                return Ok(r);
+            }
             if let Some(r) = self.answer_question(line, raw)? {
                 return Ok(r);
             }

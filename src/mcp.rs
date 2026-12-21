@@ -18,6 +18,7 @@ pub(crate) struct Connection {
     write: Option<SyncSender<Vec<u8>>>,
     read: Receiver<Value>,
     serial: u64,
+    cancel: Option<crate::tools::Cancel>,
     pub name: String,
     pub version: String,
 }
@@ -37,6 +38,20 @@ fn frame(input: &mut impl BufRead) -> Option<Value> {
 
 impl Connection {
     pub fn launch(command: &mut Command) -> Result<Self> {
+        Self::start(command, PROTOCOL, None)
+    }
+
+    /// Keep the browser's older, explicitly pinned MCP dialect out of
+    /// Mnemosyne's version negotiation and structured tool responses.
+    pub fn browser(command: &mut Command, cancel: crate::tools::Cancel) -> Result<Self> {
+        Self::start(command, "2024-11-05", Some(cancel))
+    }
+
+    fn start(
+        command: &mut Command,
+        protocol: &'static str,
+        cancel: Option<crate::tools::Cancel>,
+    ) -> Result<Self> {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -75,6 +90,7 @@ impl Connection {
             write: Some(write),
             read,
             serial: 0,
+            cancel,
             name: String::new(),
             version: String::new(),
         };
@@ -82,11 +98,11 @@ impl Connection {
             "initialize",
             json!({
                 "clientInfo":{"name":"BurnOS","version":env!("CARGO_PKG_VERSION")},
-                "protocolVersion":PROTOCOL,"capabilities":{}
+                "protocolVersion":protocol,"capabilities":{}
             }),
             Duration::from_secs(18),
         )?;
-        if reply["protocolVersion"] != PROTOCOL || !reply["capabilities"]["tools"].is_object() {
+        if reply["protocolVersion"] != protocol || !reply["capabilities"]["tools"].is_object() {
             return Err("Incompatible MCP server".into());
         }
         connection.name = reply["serverInfo"]["name"]
@@ -101,7 +117,18 @@ impl Connection {
         Ok(connection)
     }
 
+    fn check(&self) -> Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err("MCP session closed".into());
+        }
+        Ok(())
+    }
     fn send(&self, value: Value) -> Result<()> {
+        self.check()?;
         let mut bytes = serde_json::to_vec(&value)?;
         if bytes.len() >= MAX_FRAME as usize {
             return Err("MCP request too large".into());
@@ -124,10 +151,17 @@ impl Connection {
             if remaining.is_zero() {
                 return Err("MCP time limit".into());
             }
-            let mut reply = self
-                .read
-                .recv_timeout(remaining)
-                .map_err(|_| "MCP stopped or timed out")?;
+            self.check()?;
+            let wait = if self.cancel.is_some() {
+                remaining.min(Duration::from_millis(50))
+            } else {
+                remaining
+            };
+            let mut reply = match self.read.recv_timeout(wait) {
+                Ok(reply) => reply,
+                Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
+                Err(_) => return Err("MCP stopped or timed out".into()),
+            };
             if let Some(method) = reply["method"].as_str() {
                 // A server can ping us. Never execute callbacks, open links or
                 // forward an unsolicited request to the user command router.
@@ -176,6 +210,9 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.write.take();
+        if self.check().is_err() {
+            return;
+        }
         let end = Instant::now() + Duration::from_millis(450);
         while Instant::now() < end {
             if self.process.try_exit().is_ok_and(|s| s.is_some()) {

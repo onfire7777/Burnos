@@ -1,7 +1,8 @@
-//! A bounded, read-only Argus document. DOM values are untrusted text.
-//! No scripts, forms, browser profile, frame or subresource requests.
+//! The default reader parses one read-only Argus document. Scripts and
+//! subresources require a separate, explicitly reviewed live session.
 mod controls;
 mod guard;
+pub(crate) mod live;
 mod passage;
 use crate::{
     Result,
@@ -158,6 +159,8 @@ pub(crate) struct Page {
     pub headings: Vec<(String, usize)>,
     pub links: Vec<Link>,
     pub controls: Vec<controls::Control>,
+    pub live: bool,
+    pub effect: Option<live::Effect>,
 }
 impl Page {
     pub fn load(address: PageUrl, cancel: &Cancel) -> Result<Self> {
@@ -181,6 +184,8 @@ impl Page {
             headings: vec![],
             links: vec![],
             controls: vec![],
+            live: false,
+            effect: None,
         };
         let mut reader = Reader {
             page,

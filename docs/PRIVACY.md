@@ -20,6 +20,10 @@ A packaged BurnOS 2.0 installation starts with local speech and a local language
 - A [controls request](v2/DESKTOP.md) can show or speak the active window title and button names. Those labels can contain personal details. Direct desktop commands use local accessibility APIs. The numbered list stays in process memory and does not become a chat or Mnemosyne record.
 - Treat a wake word and spoken confirmation as convenience controls. A recording, another person or audio from a nearby device may be heard. Check the target before granting accessibility access.
 
+## Website requests
+
+**“Read website”** requests a public page without running its scripts. **“Open this page live”** starts a separate [Obscura session](v2/BROWSERS.md#boundaries-of-the-helper) after approval. It uses a fresh directory without your usual browser sign-ins. The website can run scripts, make additional network requests and receive text as soon as a field is filled. A button may submit information. Use trusted sites and public text only. The browser process runs under your desktop account without an additional OS sandbox. Say “Close page” to stop it and discard the reader session. Opening the same page in your usual browser can use existing sign-ins.
+
 ## Optional cloud models
 
 - “Connect OpenAI” and “Connect OpenRouter” pause microphone capture for the private key field. Submitting a key contacts the named provider to verify access and load model names. The key stays in memory while connected. The app does not save it in the profile. A clipboard or clipboard manager may separately retain anything you paste.

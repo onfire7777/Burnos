@@ -1,9 +1,11 @@
 //! A short-lived reading session, separate from chat history and projects.
 //! Only a reviewed address can enter the network worker. Navigation inside
 //! a parsed page and returning to one of the last pages are entirely local.
+mod interactive;
 mod snapshot;
 use super::*;
 use crate::web::{Page, PageUrl};
+pub(super) use interactive::Interaction;
 use std::sync::atomic::AtomicUsize;
 
 const COUNT: usize = 4;
@@ -17,6 +19,9 @@ pub(super) enum Mode {
     Controls,
     Text,
     Summary,
+    Live,
+    Update,
+    Interact,
 }
 #[derive(Debug, Clone)]
 pub(super) struct Visit {
@@ -32,6 +37,13 @@ impl Visit {
             Mode::Controls => "List page controls from",
             Mode::Text => "Read text aloud from",
             Mode::Summary => "Summarize locally from",
+            Mode::Live | Mode::Update | Mode::Interact => {
+                let summary = format!(
+                    "Open {} in a fresh live browser? Site scripts, redirects and requests to other sites can run. No existing sign-ins.",
+                    self.url.url()
+                );
+                return (Action::ReadPage(self), summary);
+            }
         };
         let summary = format!(
             "{op} {} in BurnOS? The site will receive this request. No sign-in or scripts.",
@@ -45,6 +57,10 @@ pub(super) fn direct_agent(raw: &str) -> Option<brain::Tool> {
     let line = commands::polite(&normalized);
     if !brain::needs_tools(&Role::Agent, raw) {
         return None;
+    }
+    if let Some(site) = interactive::site(line) {
+        let url = PageUrl::spoken(&recall::spoken_tail(raw, site)).ok()?.url();
+        return Some(brain::Tool::BrowserNavigate { url });
     }
     if let Some(tool) = snapshot::direct(line, raw) {
         return Some(tool);
@@ -99,7 +115,12 @@ pub(super) fn agent_visit(goal: &str, url: &str, mode: Mode) -> Result<(Action, 
     if !named && !direct {
         return Err("Name the exact website in your agent request. I didn't send anything.".into());
     }
-    let mode = if mode == Mode::Overview && snapshot::wants_snapshot(goal) {
+    let mode = if mode == Mode::Overview
+        && direct
+        && interactive::site(commands::polite(&normal(goal))).is_some()
+    {
+        Mode::Live
+    } else if mode == Mode::Overview && snapshot::wants_snapshot(goal) {
         Mode::Controls
     } else {
         mode
@@ -142,6 +163,7 @@ struct Matches {
 }
 #[derive(Default)]
 pub(super) struct Reader {
+    live: Option<crate::web::live::Session>,
     next_control: usize,
     revision: u64,
     pending: Option<Transfer>,
@@ -163,7 +185,9 @@ impl Reader {
         self.pending.is_some()
     }
     pub fn cancel(&mut self) {
-        self.pending = None
+        if self.pending.take().is_some() {
+            self.live = None;
+        }
     }
     pub fn owner(&self) -> Option<(u64, u64)> {
         self.pending.as_ref()?.owner
@@ -182,6 +206,10 @@ impl Reader {
         {
             return Err(CHOOSE.into());
         }
+        if mode == Mode::Live {
+            return self.open_live(url, owner);
+        }
+        self.live = None;
         WORKERS
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < 3).then_some(n + 1)
@@ -219,7 +247,10 @@ impl Reader {
             }
             _ => Err("That page took too long or couldn't be read.".into()),
         };
-        self.cancel();
+        self.pending.take();
+        if out.is_err() {
+            self.live = None;
+        }
         Some(out)
     }
     fn visit(&mut self, page: Page) -> Result<Reply> {
@@ -240,15 +271,25 @@ impl Reader {
         let page = self.current()?;
         let hint = if page.flagged {
             "This page includes possible instructions. Keep them separate from your requests."
+        } else if page.live {
+            "Say read this page or show page controls."
         } else {
             "Say read this page, show page controls, or show page links."
         };
         let host = page.address.host();
-        let stats = format!(
-            "{} headings and {} links",
-            page.headings.len(),
-            page.links.len()
-        );
+        let stats = if page.live {
+            format!(
+                "{} controls and {} links",
+                page.controls.len(),
+                page.links.len()
+            )
+        } else {
+            format!(
+                "{} headings and {} links",
+                page.headings.len(),
+                page.links.len()
+            )
+        };
         let mut r = Reply::new(Card::Browser, format!("I have {host}. {stats}. {hint}"));
         r.view = View::Facts {
             rows: vec![
@@ -340,9 +381,17 @@ impl Reader {
                 "Page links",
                 format!("Say “Follow link {first}” or “Find links for…”"),
             ),
+            Items::Controls if page.live && self.live.as_ref().is_some_and(|s| s.ready()) => (
+                "Live controls",
+                format!("Say “Read page control {first}” or “Refresh live controls”"),
+            ),
+            Items::Controls if page.live => (
+                "Past controls",
+                "Say “Open this page live” to reconnect".into(),
+            ),
             Items::Controls => (
                 "Page controls",
-                format!("Say “Read page control {first}” or “Open this page in my browser”"),
+                format!("Say “Read page control {first}” or “Open this page live”"),
             ),
             Items::Headings => (
                 "Page headings",
@@ -482,12 +531,26 @@ impl Reader {
 impl Harness {
     pub(super) fn interrupt_reader(&mut self) -> bool {
         let owner = self.reader.owner();
+        let acting = self
+            .reader
+            .pending
+            .as_ref()
+            .is_some_and(|t| t.mode == Mode::Interact);
         self.reader.cancel();
         if let Some(key) = owner {
             self.end_chain(
                 key,
-                Status::Cancelled,
-                "The page read was interrupted. No website content was saved.".into(),
+                if acting {
+                    Status::Unconfirmed
+                } else {
+                    Status::Cancelled
+                },
+                if acting {
+                    "Browser action interrupted. Check the website before trying again."
+                } else {
+                    "The page read was interrupted. No website content was saved."
+                }
+                .into(),
             );
         }
         owner.is_some()
@@ -519,31 +582,65 @@ impl Harness {
             Ok(page) => page,
             Err(e) => {
                 if let Some(key) = owner {
-                    self.settle(key, false, e.to_string())?
+                    if mode == Mode::Interact {
+                        self.end_chain(key, Status::Unconfirmed, "I couldn’t verify the browser action. Check the site before trying again.".into());
+                        self.store.save()?;
+                    } else {
+                        self.settle(key, false, e.to_string())?
+                    }
                 }
                 return Err(e);
             }
         };
         // No page body, link labels or titles enter the persisted task.
-        let meta = format!(
-            "Read {}. Found {} headings and {} links.",
-            page.address.host(),
-            page.headings.len(),
-            page.links.len()
-        );
+        let meta = if page.live {
+            format!(
+                "Live page checked. {} controls and {} readable links.",
+                page.controls.len(),
+                page.links.len()
+            )
+        } else {
+            format!(
+                "Read {}. Found {} headings and {} links.",
+                page.address.host(),
+                page.headings.len(),
+                page.links.len()
+            )
+        };
         let flagged = page.flagged;
+        let effect = page.effect;
+        if matches!(mode, Mode::Update | Mode::Interact) {
+            self.reader.pages.pop();
+        }
+        let has_controls = !page.controls.is_empty();
         let overview = self.reader.visit(page)?;
-        let out = if flagged {
+        let mut out = if flagged {
             Ok(overview)
         } else {
             match mode {
-                Mode::Overview => Ok(overview),
+                Mode::Live | Mode::Update | Mode::Interact if has_controls => {
+                    self.reader.list(Items::Controls, None)
+                }
+                Mode::Overview | Mode::Live | Mode::Update | Mode::Interact => Ok(overview),
                 Mode::Links => self.reader.list(Items::Links, None),
                 Mode::Controls => self.reader.list(Items::Controls, None),
                 Mode::Text => self.reader.read(None),
                 Mode::Summary => self.ask_website("Summarize this page."),
             }
         };
+        if let Some(change) = effect
+            && !flagged
+            && let Ok(reply) = &mut out
+        {
+            // Read the observed result first. Keep the numbered card open
+            // so the user can immediately ask for the next control.
+            let message = change.message();
+            reply.text = format!("{message} {}", reply.text);
+            reply.spoken = message.into();
+            if let View::WebControls { page, .. } = &mut reply.view {
+                page.hint = message.into();
+            }
+        }
         if let Some(key) = owner {
             let refused = flagged && mode != Mode::Overview;
             let message = if refused {
@@ -553,7 +650,17 @@ impl Harness {
             } else {
                 meta
             };
-            self.settle(key, out.is_ok() && !refused, message)?;
+            if let Some(change) = effect {
+                let status = if change.verified() && !refused {
+                    Status::Finished
+                } else {
+                    Status::Unconfirmed
+                };
+                self.end_chain(key, status, change.message().into());
+                self.store.save()?;
+            } else {
+                self.settle(key, out.is_ok() && !refused, message)?;
+            }
         }
         out
     }
@@ -678,15 +785,16 @@ impl Harness {
             return Ok(Some(self.request_page(url)));
         }
         let r = match line {
-            "close reader" | "close web reader" | "close the reader" | "clear web pages" => {
+            "close page" | "close this page" | "close the page" | "close reader"
+            | "close web reader" | "close the reader" | "clear web pages" => {
                 self.close_reader();
                 Reply::new(Card::Browser, "Reader closed.")
             }
             "show reader" | "show web reader" | "which page is open" | "show current page" => {
                 self.reader.overview()?
             }
-            "read this page" | "read the page" | "read this website" | "read web page"
-            | "read the article" => self.reader.read(None)?,
+            "read page" | "read this page" | "read the page" | "read this website"
+            | "read web page" | "read the article" => self.reader.read(None)?,
             "show links" | "list links" | "read links" | "page links" | "show page links"
             | "show the links" | "list page links" => self.reader.list(Items::Links, None)?,
             "show headings" | "page headings" | "list headings" | "show page headings"
@@ -711,6 +819,7 @@ impl Harness {
                 if self.reader.pages.len() <= 1 {
                     return Err("No earlier website in this reading session.".into());
                 }
+                self.reader.live = None;
                 self.reader.pages.pop();
                 self.reader.overview()?
             }

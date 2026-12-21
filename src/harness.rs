@@ -137,6 +137,7 @@ enum Action {
     Plan(Box<plan::Review>),
     Visit(crate::web::Site),
     ReadPage(reader::Visit),
+    UsePage(reader::Interaction),
     PageSnapshot(u64),
     QuickSearch(crate::web::Engine),
     Delegate(String),
@@ -1223,6 +1224,7 @@ impl Harness {
         match action {
             Action::PageSnapshot(rev) => self.reader.approved_snapshot(rev),
             Action::ReadPage(page) => self.reader.start(page, owner),
+            Action::UsePage(action) => self.reader.act(action, owner),
             Action::Visit(site) => self.launch(crate::platform::applications::Request::Visit(site)),
             Action::Clarify(_) => Err("A question cannot approve an action.".into()),
             Action::Directory(name) => self.make_directory(&name),

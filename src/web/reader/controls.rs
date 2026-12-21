@@ -15,6 +15,7 @@ pub(crate) struct Control {
     pub kind: &'static str,
     pub state: &'static str,
     pub link: Option<usize>,
+    pub live: Option<super::live::Binding>,
 }
 impl Control {
     pub fn description(&self) -> String {
@@ -304,6 +305,7 @@ impl Index {
                 kind: role,
                 state,
                 link: link.filter(|_| state != "Disabled"),
+                live: None,
             });
         }
     }

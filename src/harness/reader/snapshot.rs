@@ -67,7 +67,7 @@ impl Reader {
         )?;
         Ok(target.target.clone())
     }
-    fn control_visit(&self, reference: usize) -> Result<Visit> {
+    pub(super) fn control_visit(&self, reference: usize) -> Result<Visit> {
         Ok(Visit {
             url: self.control_link(reference)?,
             mode: Mode::Overview,
@@ -90,7 +90,7 @@ impl Reader {
             if selector != format!("e{n}") && selector != format!("@e{n}") {
                 return Err(ASK.into());
             }
-            return Ok(self.control_visit(n)?.proposal());
+            return self.review_control(n, None);
         }
         if !list_request(line) || self.busy() {
             return Err(ASK.into());
@@ -113,6 +113,9 @@ impl Reader {
 impl Harness {
     pub(crate) fn page_control_command(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
         let line = commands::polite(line);
+        if let Some(reply) = self.live_command(line, raw)? {
+            return Ok(Some(reply));
+        }
         if let Some(site) = suffix(line, SNAPSHOTS) {
             let url = PageUrl::spoken(&recall::spoken_tail(raw, site))?;
             return Ok(Some(self.request_visit(Visit {
@@ -184,19 +187,29 @@ impl Harness {
                 .map_err(|_| ASK)?;
             let page = self.reader.current()?;
             let c = page.controls.get(idx).ok_or(ASK)?;
-            let detail = if let Some(target) = c.link.and_then(|i| page.links.get(i)) {
+            let detail = if let Some(binding) = &c.live {
+                if !self.reader.live.as_ref().is_some_and(|s| s.ready()) {
+                    "This snapshot has expired. Open the live website again.".to_string()
+                } else if binding.kind == crate::web::live::Kind::Fill {
+                    format!("Say fill page control {n} with, then the public text.")
+                } else {
+                    format!("Say click page control {n} to review it.")
+                }
+            } else if let Some(target) = c.link.and_then(|i| page.links.get(i)) {
                 format!(
                     "Leads to {}. Say follow page control {n}.",
                     target.target.url()
                 )
+            } else if page.live {
+                "This control is unavailable.".to_string()
             } else {
-                "For live controls, say open this page in my browser.".to_string()
+                "Say open this page live to try interactive controls.".to_string()
             };
             Reply::new(Card::Browser, format!("{}. {detail}", c.description()))
         } else if let Some(n) = control_request(line) {
             let reference = number(n).and_then(|n| usize::try_from(n).ok()).ok_or(ASK)?;
-            let visit = self.reader.control_visit(reference)?;
-            self.request_visit(visit)
+            let (action, summary) = self.reader.review_control(reference, None)?;
+            self.review(action, summary)
         } else if matches!(
             line,
             "open this page in my browser"

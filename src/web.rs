@@ -2,7 +2,7 @@
 //! shell command, model answer, page title or accessibility label.
 mod reader;
 use crate::Result;
-pub(crate) use reader::{Page, PageUrl, flagged};
+pub(crate) use reader::{Page, PageUrl, flagged, live};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 

@@ -1,7 +1,7 @@
 //! Assemble a new bundle or portable directory. This tool never modifies an install.
 #[path = "shared/memory_bundle.rs"]
 mod bundle;
-use burnos::{Result, hash_file};
+use burnos::{Result, browser_runtime, hash_file};
 use std::{env, fs, path::Path};
 const MODELS: [(&str, &str); 5] = [
     (burnos::vad::MODEL_FILE, burnos::vad::MODEL_SHA256),
@@ -51,6 +51,11 @@ fn main() -> Result<()> {
     }
     if !matches!(platform.as_str(), "mac" | "windows") {
         return Err("Expected mac or windows".into());
+    }
+    let browser = env::var_os("BURNOS_BROWSER_STAGE")
+        .map(|dir| Path::new(&dir).join(platform).join(browser_runtime::FOLDER));
+    if let Some(src) = &browser {
+        browser_runtime::verify(src, platform)?;
     }
     let runtime = Path::new(memory).join(platform).join("mnemosyne");
     let expected = fs::read(runtime.join(bundle::MANIFEST))?;
@@ -107,6 +112,15 @@ fn main() -> Result<()> {
         resources.join("Notices/OpenSkyDrive.txt"),
         include_str!("../../packaging/source-licenses/OpenSkyDrive.txt"),
     )?;
+    if let Some(src) = browser {
+        let dest = resources.join(browser_runtime::FOLDER);
+        copy_tree(&src, &dest)?;
+        browser_runtime::verify(&dest, platform)?;
+        fs::write(
+            resources.join("Notices/Obscura.txt"),
+            include_str!("../../packaging/source-licenses/Obscura.txt"),
+        )?;
+    }
     let service = resources.join("mnemosyne");
     copy_tree(&runtime, &service)?;
     if bundle::manifest(&service, platform)? != expected {

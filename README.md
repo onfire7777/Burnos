@@ -32,6 +32,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Add to my plan count the files” · “Work on item one” | [Organize a project by voice](docs/v2/TASKS.md#make-a-plan-by-voice), review the local agent launch, then ask for the result. |
 | “Open a new tab” · “Find on this page” | Use [browser shortcuts](docs/v2/DESKTOP.md#browser-shortcuts) in the foreground browser. |
 | “Show page controls on www dot iana dot org” · “Read page control one” | [Inspect the static page](docs/v2/DESKTOP.md#page-controls) and follow an enabled link after reviewing the address. |
+| “Open this page live” · “Find page controls for Search” | Use the [optional interactive browser](docs/v2/BROWSERS.md#live-browsing-by-voice). Review a click or public text entry and hear the observed result. |
 | “Browse Documents” · “Use folder one” | [Choose a project](docs/v2/PROJECTS.md) by voice. Switch back with “Use private workspace”. |
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |
 | “Watch the terminal” · “Read the last lines” · “Stop terminal one” | [Follow live output](docs/v2/TERMINAL.md) from an approved command or interrupt it. |

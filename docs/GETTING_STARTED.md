@@ -79,7 +79,7 @@ A rehearsal takes recorded input, disables playback and live desktop actions and
 
 ## Building a local package
 
-Use the [audit procedure](v2/DEPENDENCIES.md) to export notices. The [packager](../src/bin/package.rs) takes a platform, release executable, model directory, exported notices, [Mnemosyne staging directory](v2/MEMORY.md#build-the-private-service), new output and numeric build. macOS needs local signing after assembly. Keep generated binaries, keys and weights out of source control.
+Use the [audit procedure](v2/DEPENDENCIES.md) to export notices. The [packager](../src/bin/package.rs) takes a platform, release executable, model directory, exported notices, [Mnemosyne staging directory](v2/MEMORY.md#build-the-private-service), new output and numeric build. For interactive websites set `BURNOS_BROWSER_STAGE` to the [verified Obscura staging tree](v2/BROWSERS.md#package-the-live-browser). Without it the public text reader remains available. macOS needs local signing after assembly. Keep generated binaries, keys and weights out of source control.
 
 ```sh
 cargo run --release --locked --bin package -- mac target/release/burnos models dist-licenses ../memory-stage dist/BurnOS.app 20004

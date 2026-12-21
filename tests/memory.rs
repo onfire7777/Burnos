@@ -899,3 +899,275 @@ fn local_chat_supplies_a_source_and_forget_that_does_not_remove_unrelated_answer
     assert!(!hear(&mut h, "Recall telescope.").text.contains("Comet"));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires BURNOS_TEST_MEMORY"]
+fn saved_task_reuses_the_step_without_its_original_input_or_result() -> Result<()> {
+    let dir = ProfileDir::fresh("learn-file")?;
+    let open = || dir.open(dir.0.join("no-model"));
+    let mut h = open()?;
+    let first = "QA-MiXeD.txt";
+    std::fs::write(h.workspace.join(first), "First fictional label is Canary.")?;
+    assert!(
+        hear(&mut h, "Start a local agent to read file QA-MiXeD.txt")
+            .text
+            .contains("Canary")
+    );
+    let reply = hear(&mut h, "Save task one as a skill called reader");
+    assert!(!reply.text.contains("Canary") && !reply.text.contains(first));
+    let words = approval(&reply);
+    assert!(hear(&mut h, &words).text.contains("Saved"));
+    let read = hear(&mut h, "Read saved skill reader");
+    assert!(read.text.contains("named each time"));
+    assert!(!read.text.contains("Canary") && !read.text.contains(first));
+    std::fs::write(
+        h.workspace.join("Next-Label.txt"),
+        "A different marker, Comet.",
+    )?;
+    drop(h);
+    let mut h = open()?;
+    let prompt = hear(&mut h, "Use saved skill reader");
+    assert!(prompt.text.contains("Use file report"));
+    assert!(matches!(prompt.view, burnos::harness::View::Facts { .. }));
+    assert!(!h.has_pending());
+    hear(&mut h, "Cancel");
+    let expired = hear(&mut h, "Use file Next-Label.txt");
+    assert!(expired.text.contains("expired"));
+    assert!(!h.has_pending());
+    assert!(
+        hear(&mut h, "Run my reader skill")
+            .text
+            .contains("Which file")
+    );
+    let use_it = hear(&mut h, "Use file Next-Label.txt");
+    assert!(use_it.text.contains("Next-Label.txt"));
+    let result = hear(&mut h, &approval(&use_it));
+    assert!(result.text.contains("Comet"));
+    assert!(
+        hear(&mut h, "Review task two")
+            .text
+            .contains("Mnemosyne skill")
+    );
+    assert!(
+        hear(&mut h, "Start an agent to find Canary")
+            .text
+            .contains(first)
+    );
+    let review = hear(&mut h, "Save that as a skill called lookup");
+    assert!(!review.text.contains(first) && !review.text.contains("Canary"));
+    assert!(hear(&mut h, &approval(&review)).text.contains("Saved"));
+    assert!(
+        hear(&mut h, "Run my lookup skill")
+            .text
+            .contains("search words")
+    );
+    let preview = hear(&mut h, "Use search words road to recovery");
+    assert!(preview.text.contains("find road to recovery"));
+    hear(&mut h, "Cancel");
+    let review = hear(&mut h, "Use saved skill lookup for Comet");
+    let result = hear(&mut h, &approval(&review));
+    assert!(result.text.contains("Next-Label.txt"));
+    assert!(!result.text.contains(first));
+    let denied = hear(&mut h, "Use saved skill reader for ../profile.json");
+    assert!(denied.text.contains("workspace"));
+    assert!(!h.has_pending());
+    let review = hear(&mut h, "Use saved skill reader for missing.txt");
+    let failure = hear(&mut h, &approval(&review));
+    assert!(failure.text.contains("failed"));
+    assert_eq!(hear(&mut h, "Save task five as a skill").card, Card::Error);
+    assert!(h.profile().history.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_TEST_MEMORY and a local Rust toolchain"]
+fn saved_terminal_task_still_requires_an_exact_command_review() -> Result<()> {
+    let dir = ProfileDir::fresh("learn-program")?;
+    let open = || dir.open(dir.0.join("no-model"));
+    let mut h = open()?;
+    let initial = approval(&hear(&mut h, "Show Rust version"));
+    assert!(hear(&mut h, &initial).text.contains("rustc"));
+    let lesson = hear(&mut h, "Save that as a skill called checkup");
+    assert!(lesson.text.contains("rustc --version"));
+    assert!(hear(&mut h, &approval(&lesson)).text.contains("Saved"));
+    drop(h);
+    let mut h = open()?;
+    let skill = hear(&mut h, "Run my checkup skill");
+    assert!(skill.text.contains("rustc --version"));
+    let words = approval(&skill);
+    let program = hear(&mut h, &words);
+    assert!(program.text.contains("rustc --version") && program.text.contains("terminal 1"));
+    assert_ne!(approval(&program), words);
+    hear(&mut h, "Cancel");
+    assert_eq!(h.profile().jobs.len(), 1);
+    let skill = hear(&mut h, "Use saved skill checkup");
+    let program = hear(&mut h, &approval(&skill));
+    let result = hear(&mut h, &approval(&program));
+    assert!(result.text.contains("rustc"));
+    assert_eq!(h.profile().jobs.len(), 2);
+    assert_eq!(h.profile().jobs[1].skill.as_ref().unwrap().name, "checkup");
+    assert_eq!(h.profile().jobs[1].goal, "rustc --version");
+    assert!(hear(&mut h, "Review task two").text.contains("checkup"));
+    assert!(h.profile().history.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_MODELS and BURNOS_TEST_MEMORY"]
+fn voice_saves_a_task_renames_and_reuses_it_after_restart() -> Result<()> {
+    let dir = ProfileDir::fresh("learn-task-voice")?;
+    let open = || dir.open(dir.0.join("no-model"));
+    let mut h = open()?;
+    let mut say = voice_loop()?;
+    std::fs::write(h.workspace.join("before.txt"), "Do not save me.")?;
+    let counted = say(&mut h, "Start an agent to count the files.")?;
+    assert!(counted.text.contains("1 visible file"));
+    let first = say(&mut h, "Save that as a skill.")?;
+    let initial = approval(&first);
+    let named = say(&mut h, "Call it inventory.")?;
+    assert!(named.text.contains("inventory"));
+    let words = approval(&named);
+    assert_ne!(words, initial);
+    let saved = say(&mut h, &words)?;
+    assert!(saved.text.contains("Saved"));
+    std::fs::write(h.workspace.join("after.txt"), "Second file")?;
+    drop(h);
+    let mut h = open()?;
+    let review = say(&mut h, "Run my inventory skill.")?;
+    let done = say(&mut h, &approval(&review))?;
+    assert!(done.text.contains("2 visible files"));
+    let rating = say(&mut h, "That skill worked.")?;
+    assert!(say(&mut h, &approval(&rating))?.text.contains("1 rating"));
+    assert!(h.profile().history.is_empty());
+    assert_eq!(h.profile().jobs.len(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_MODELS and BURNOS_TEST_MEMORY"]
+fn voice_fills_a_saved_step_with_fresh_input() -> Result<()> {
+    let dir = ProfileDir::fresh("voice-skill-input")?;
+    let open = || dir.open(dir.0.join("absent"));
+    let mut h = open()?;
+    std::fs::write(h.workspace.join("original.txt"), "Secret fictional marker.")?;
+    let r = hear(&mut h, "Start an agent to read file original.txt");
+    assert!(r.text.contains("fictional marker"));
+    let save = hear(&mut h, "Save task one as a skill called reader");
+    assert!(hear(&mut h, &approval(&save)).text.contains("Saved"));
+    std::fs::write(h.workspace.join("report.txt"), "The new file says Mercury.")?;
+    drop(h);
+    let mut h = open()?;
+    let mut say = voice_loop()?;
+    let ask = say(&mut h, "Run my reader skill.")?;
+    assert!(matches!(ask.view, burnos::harness::View::Facts { .. }));
+    let review = say(&mut h, "Use file report dot text.")?;
+    assert_eq!(review.card, Card::Approval);
+    assert!(review.text.contains("report.txt"), "{review:?}");
+    assert_eq!(h.profile().jobs.len(), 1);
+    let reply = say(&mut h, &approval(&review))?;
+    assert!(reply.text.contains("Mercury"));
+    assert!(!reply.text.contains("fictional marker"));
+    assert!(h.profile().history.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_TEST_MEMORY"]
+fn local_agent_discovers_eligible_skills_without_starting_one() -> Result<()> {
+    let dir = ProfileDir::fresh("skill-discovery")?;
+    let open = || dir.open(dir.0.join("unused"));
+    let mut h = open()?;
+    std::fs::write(h.workspace.join("inbox.txt"), "Safe example")?;
+    let name = hear(&mut h, "Teach a skill called inventory to count files");
+    assert!(hear(&mut h, &approval(&name)).text.contains("Saved"));
+    let name = hear(
+        &mut h,
+        "Teach a skill called weather diary to summarize rainfall and snowfall",
+    );
+    assert!(hear(&mut h, &approval(&name)).text.contains("Saved"));
+    let goal = "Start a local agent to check inventory";
+    let prompt = hear(&mut h, goal);
+    assert!(
+        matches!(&prompt.view, burnos::harness::View::Facts { .. }),
+        "{prompt:?}"
+    );
+    assert!(prompt.text.contains("inventory") && !prompt.text.contains("weather"));
+    assert!(!h.has_pending() && h.profile().jobs.is_empty());
+    let review = hear(&mut h, "Review skill one");
+    assert!(review.text.contains("count files"));
+    assert!(h.profile().jobs.is_empty());
+    let result = hear(&mut h, &approval(&review));
+    assert!(result.text.contains("1 visible file"));
+    assert_eq!(h.profile().jobs.len(), 1);
+    let q = "Start an agent to summarize rainfall and snowfall in July";
+    let offer = hear(&mut h, q);
+    assert!(offer.text.contains("weather diary"), "{offer:?}");
+    let review = hear(&mut h, "Review skill one");
+    assert!(review.text.contains("July"));
+    hear(&mut h, "Cancel");
+    assert_eq!(h.profile().jobs.len(), 1);
+    assert!(hear(&mut h, goal).text.contains("inventory"));
+    let skip = hear(&mut h, "Skip skills");
+    assert!(!skip.text.contains("visible file"));
+    assert_eq!(h.profile().jobs[1].goal, "check inventory");
+    assert!(h.profile().jobs[1].skill.is_none());
+    assert!(hear(&mut h, goal).text.contains("inventory"));
+    hear(&mut h, "Memory status");
+    assert!(hear(&mut h, "Review skill one").text.contains("refresh"));
+    assert_eq!(h.profile().jobs.len(), 2);
+    let no = hear(&mut h, "Start a local agent to report on snowfall");
+    assert!(!no.text.contains("weather diary"));
+    assert_eq!(h.profile().jobs.len(), 3);
+    let read = hear(&mut h, "Start a local agent to count the files");
+    assert!(read.text.contains("1 visible file"));
+    assert_eq!(h.profile().jobs.len(), 4);
+    assert!(
+        hear(&mut h, "Turn off skill suggestions")
+            .text
+            .contains("off")
+    );
+    drop(h);
+    let mut h = open()?;
+    assert!(hear(&mut h, "Show skill suggestions").text.contains("off"));
+    assert_ne!(hear(&mut h, goal).card, Card::Skill);
+    assert_eq!(h.profile().jobs.len(), 5);
+    assert!(
+        hear(&mut h, "Turn on skill suggestions")
+            .text
+            .contains("on")
+    );
+    hear(&mut h, "Memory status");
+    assert!(hear(&mut h, goal).text.contains("inventory"));
+    hear(&mut h, "Pause memory");
+    assert!(hear(&mut h, "Review skill one").text.contains("refresh"));
+    assert_ne!(hear(&mut h, goal).card, Card::Skill);
+    assert!(h.profile().history.is_empty());
+    assert_eq!(h.profile().jobs.len(), 6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires BURNOS_MODELS and BURNOS_TEST_MEMORY"]
+fn voice_offers_an_agent_skill_before_running_any_step() -> Result<()> {
+    let dir = ProfileDir::fresh("voice-match-skill")?;
+    let mut h = dir.open(dir.0.join("absent"))?;
+    std::fs::write(h.workspace.join("sample.txt"), "Marker")?;
+    let r = hear(&mut h, "Teach a skill called inventory to count files");
+    assert!(hear(&mut h, &approval(&r)).text.contains("Saved"));
+    let mut say = voice_loop()?;
+    let r = say(&mut h, "Start a local agent to check inventory.")?;
+    assert!(
+        r.text.contains("inventory") && r.card == Card::Skill,
+        "{r:?}"
+    );
+    let r = say(&mut h, "Review skill one.")?;
+    assert_eq!(r.card, Card::Approval);
+    assert!(h.profile().jobs.is_empty());
+    let r = say(&mut h, &approval(&r))?;
+    assert!(r.text.contains("1 visible file"));
+    assert_eq!(
+        h.profile().jobs[0].skill.as_ref().unwrap().name,
+        "inventory"
+    );
+    Ok(())
+}

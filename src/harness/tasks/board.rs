@@ -220,6 +220,28 @@ impl Harness {
         true
     }
 
+    pub(in crate::harness) fn task_for_lesson(&self, object: &str) -> Result<&Job> {
+        if matches!(object, "that" | "it")
+            && let Some(board) = &self.task_board
+        {
+            let page = board.page(self.profile())?;
+            if let Some(id) = board.selected {
+                return page
+                    .into_iter()
+                    .find(|j| j.id == id)
+                    .ok_or_else(|| REOPEN.into());
+            }
+            if page.len() != 1 {
+                return Err("Which one? Say save task and its number as a skill.".into());
+            }
+            return Ok(page[0]);
+        }
+        self.resolve_task(
+            target(object)?.ok_or("Say save task one as a skill.")?,
+            "save",
+        )
+    }
+
     pub(super) fn locate_row(&self, pos: &str, agent: bool) -> Result<u64> {
         let board = self
             .task_board

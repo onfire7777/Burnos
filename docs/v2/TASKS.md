@@ -12,6 +12,7 @@ Say **“Start two local agents, one to count the files and one to list files.�
 | “Show tasks” | Include terminal commands. A delegated job appears under its parent. The list can show four tasks at a time. Say “More tasks” or “Previous tasks” to move between pages. |
 | “Read task twelve” | Read the status, original goal and result. “Read more” continues a long answer. |
 | “Review task twelve” | Read its evidence, such as the file it read or command it ran. |
+| “Save task twelve as a skill” | [Review a reusable step](MEMORY.md#save-a-task-as-a-skill) in Mnemosyne. Say “Call it inventory” to rename it before saving. |
 | “Redirect the first agent to find Canary” | Replace that worker’s active goal. A result already on its way from the previous attempt cannot answer for the new one. |
 | “Stop the other agent” | With exactly two agents on the page, select the one you didn't just address. Say the task number if the choice is unclear. |
 | “Pause task twelve” then “Resume task twelve” | Start the agent again with a fresh attempt. This reruns its goal. Any proposed action still needs review. |
@@ -26,6 +27,8 @@ After a task finishes, say “Explain task one” or “Ask the first agent to e
 The worker receives only your question and the selected outputs. Long results contribute their final 1,700 bytes for one task or 800 bytes each for two. It cannot run tools or send these excerpts to a provider. The task log keeps the new question, answer and source references. Nothing enters ordinary chat or Mnemosyne. A task that used a reviewed memory or a saved skill cannot supply that context again.
 
 ## What runs
+
+When a single agent request matches a saved skill, say **“Review skill one”** to inspect it or **“Skip skills”** to continue with your original request. [Skill discovery](MEMORY.md#find-a-skill-for-a-local-task) runs only for eligible local tasks.
 
 - **Two independent goals.** “Start two agents, one to … and one to …” follows the selected agent route. Include “local” to keep both on the device. Direct workspace reads always run locally. Each worker receives only its own goal. Independent file reads can run at the same time. A shared local language model processes one request at a time, giving foreground conversation [priority](LATENCY.md#voice-priority-during-agent-work).
 - **Delegation.** A model can propose a subagent. Review the goal and confirm it separately. The parent waits for the delegated result. Stopping either side closes the active chain. Two workers you launched together can be stopped independently.

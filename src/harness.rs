@@ -130,6 +130,11 @@ enum Action {
     Clear,
     Skill(String, String, String),
     SavedSkill(crate::memory::skills::Request),
+    LearnTask {
+        id: u64,
+        run: u64,
+        lesson: crate::memory::skills::Lesson,
+    },
     UseCloud(providers::Choice),
     MemoryBrief(crate::memory::Hit, String),
     Desktop(crate::desktop::Proposal),
@@ -914,11 +919,7 @@ impl Harness {
                     self.open_terminal()?
                 };
                 let cwd = self.cwd();
-                let message = format!(
-                    "Run {} in terminal {id}, workspace/{}? The project will have your account's access.",
-                    program.display(),
-                    cwd.display()
-                );
+                let message = program.review(id, &cwd);
                 Ok((Action::Execute(program, id, cwd), message))
             }
             Tool::Write { path, content } => {
@@ -1080,6 +1081,7 @@ impl Harness {
                 ))
             }
             Action::SavedSkill(call) => self.approved_skill(call),
+            Action::LearnTask { id, run, lesson } => self.save_task_lesson(id, run, lesson),
             Action::MemoryBrief(source, goal) => self.approved_brief(source, goal),
             Action::UseCloud(choice) => self.activate_route(choice),
             Action::Skill(name, digest, goal) => {
@@ -1244,15 +1246,7 @@ impl Harness {
             return self.new_job(&format!("find {q}"), Role::Agent, None, String::new());
         } else {
             let program = Program::parse(line.strip_prefix("run program ").unwrap_or(line))?;
-            let where_ = if cwd.as_os_str().is_empty() {
-                "the workspace".into()
-            } else {
-                cwd.display().to_string()
-            };
-            let summary = format!(
-                "Run {} in terminal {id}, {where_}? Project code will have your account's access.",
-                program.display()
-            );
+            let summary = program.review(id, &cwd);
             return Ok(self.review(Action::Execute(program, id, cwd), summary));
         };
         self.data().terminals.get_mut(&id).unwrap().last = text.clone();
@@ -1860,6 +1854,9 @@ impl Harness {
             return Ok(reply);
         }
         if self.has_pending() {
+            if let Some(r) = self.rename_lesson(line)? {
+                return Ok(r);
+            }
             if matches!(line, "cancel" | "never mind" | "nevermind" | "deny" | "no") {
                 self.close_review(
                     Status::Cancelled,
@@ -1877,6 +1874,7 @@ impl Harness {
                     | "stop all tasks"
                     | "cancel everything"
                     | "stop talking"
+                    | "stop speaking"
                     | "be quiet"
             ) {
                 self.dismiss_review()?;

@@ -104,6 +104,22 @@ impl View {
         }
     }
 
+    pub(crate) fn skill_input(
+        name: &str,
+        revision: u64,
+        input: &'static str,
+        hint: &'static str,
+    ) -> Self {
+        Self::Facts {
+            rows: vec![
+                ("Skill", format!("{name} · v{revision}")),
+                ("Folder", "Current workspace".into()),
+                ("Waiting for", input.into()),
+            ],
+            hint,
+        }
+    }
+
     pub(crate) fn voice_preferences(name: String, usage: &str, length: &str) -> Self {
         Self::Facts {
             rows: vec![

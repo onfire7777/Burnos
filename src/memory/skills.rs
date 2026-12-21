@@ -71,6 +71,7 @@ impl Lesson {
 #[derive(Clone, Debug)]
 pub enum Request {
     Find(String),
+    Suggest(String),
     Named(String, Purpose),
     Open(Skill, Purpose),
     Teach(Lesson),
@@ -86,7 +87,16 @@ pub enum Request {
 pub enum Purpose {
     Read,
     Review(String),
-    Start { goal: String, digest: String },
+    Suggest(String),
+    Start {
+        goal: String,
+        digest: String,
+    },
+    Execute {
+        terminal: u64,
+        cwd: PathBuf,
+        digest: String,
+    },
 }
 
 #[derive(Debug)]
@@ -180,6 +190,64 @@ impl Skill {
             self.name, self.revision
         )
     }
+}
+
+fn suggestions(query: &str, result: &Value) -> Result<Vec<Skill>> {
+    let words = |s: &str| {
+        context::terms(s)
+            .into_iter()
+            .filter(|w| {
+                w.len() >= 3
+                    && !matches!(
+                        w.as_str(),
+                        "use"
+                            | "run"
+                            | "skill"
+                            | "task"
+                            | "agent"
+                            | "saved"
+                            | "each"
+                            | "every"
+                            | "time"
+                            | "work"
+                            | "project"
+                            | "local"
+                            | "workspace"
+                            | "current"
+                            | "named"
+                            | "called"
+                            | "request"
+                            | "approval"
+                    )
+            })
+            .collect::<Vec<_>>()
+    };
+    let query_terms = words(query);
+    let mut named = Vec::new();
+    let mut related = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for v in result["skills"]
+        .as_array()
+        .ok_or("Missing matching skills")?
+        .iter()
+        .take(10)
+    {
+        let Ok(skill) = Skill::parse(v) else { continue };
+        if skill.scripts || !seen.insert(skill.id.clone()) || skill.name.len() > 48 {
+            continue;
+        }
+        if !words(&skill.name).is_empty() && context::contains_topic(&skill.name, query) {
+            named.push(skill);
+            continue;
+        }
+        let terms = words(v["applicability"].as_str().unwrap_or_default());
+        if terms.iter().filter(|w| query_terms.contains(w)).count() >= 2 {
+            related.push(skill);
+        }
+    }
+    let mut chosen = if named.is_empty() { related } else { named };
+    chosen.truncate(3);
+    Ok(chosen)
 }
 
 struct Draft(PathBuf);
@@ -313,6 +381,15 @@ impl Server {
     pub(super) fn skill_operation(&mut self, call: Request) -> Result<Response> {
         match call {
             Request::Find(query) => Ok(Response::Found(self.skill_catalog(&query)?)),
+            Request::Suggest(query) => {
+                // A ranked result on its own can reflect a single common word.
+                // Require a matching name or descriptive words in addition.
+                let v = self.invoke(
+                    "skill_search",
+                    json!({"query":query,"available":["memory"],"limit":10}),
+                )?;
+                Ok(Response::Found(suggestions(&query, &v)?))
+            }
             Request::Named(name, purpose) => {
                 let speech = |s: &str| normal(&s.replace(['-', '_'], " "));
                 let mut exact = self
@@ -333,7 +410,7 @@ impl Server {
                     return Ok(Response::Changed);
                 }
                 let (text, complete) = self.skill_text(&skill)?;
-                if let Purpose::Start { digest, .. } = &purpose
+                if let Purpose::Start { digest, .. } | Purpose::Execute { digest, .. } = &purpose
                     && (!complete || crate::hash_bytes(text.as_bytes()) != *digest)
                 {
                     return Ok(Response::Changed);
@@ -388,6 +465,23 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn matching_requires_specific_words_and_excludes_scripts() -> Result<()> {
+        let row = |name: &str, id: &str, scripts: bool| {
+            json!({"skill_id":id,"name":name,"revision":1,"scripts":scripts,
+          "kind":"skill","state":"active","effects":[],"applicability":"count current orders by supplier"})
+        };
+        let results = json!({"skills":[row("inventory","one",false),row("inventory","one",false),row("scripts","two",true),row("projects","three",false)]});
+        assert!(suggestions("how to count votes", &results)?.is_empty());
+        assert!(suggestions("check scripts", &results)?.is_empty());
+        assert!(suggestions("review reinventorying", &results)?.is_empty());
+        assert_eq!(
+            suggestions("check inventory and count orders", &results)?.len(),
+            1
+        );
+        assert_eq!(suggestions("list orders by supplier", &results)?.len(), 2);
+        Ok(())
+    }
     #[test]
     fn voice_lessons_allow_text_only() {
         for (name, words) in [

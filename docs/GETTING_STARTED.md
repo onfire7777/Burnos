@@ -10,6 +10,8 @@ This branch builds both desktop apps from the same Rust source. A previous Windo
 4. Say “Memory status”, then “Remember that my notebook is blue”. Try “New conversation”, “What color is my notebook?” and “Show sources”. Say “Correct that to my notebook is green” to review a replacement. See [memory controls](v2/MEMORY.md) for the pause, save and forget choices.
 5. While BurnOS speaks, try [“What is the capital of Japan?”](v2/LOCAL_VOICE.md#talk-over-a-reply) for a temporary local answer. Say “Stop talking” before asking about memory or giving a command. Say “Stop everything” to interrupt. Say “Turn off the microphone” to close input. Click the orb to reopen it.
 
+After counting files, try **“Save that as a skill called inventory.”** Review the step. Say the confirmation words, then **“Run my inventory skill.”** [Reuse a task](v2/MEMORY.md#save-a-task-as-a-skill) explains how BurnOS asks for fresh inputs and permission.
+
 For a safe first run, use fictional data and an empty workspace. See [privacy](PRIVACY.md) before granting additional permissions.
 
 For a different model, say **“Show models”** to see [installed choices](v2/MODELS.md). Say **“Show providers”** to see [optional cloud models](v2/CLOUD.md). An API key belongs in the private field. Never say it aloud. Say **“Use local”** to return both roles to this computer and drop provider connections.

@@ -437,7 +437,7 @@ For a request to run, edit or delegate, return a tool call. Actions require user
 // An explicit question or "without tools" asks for an isolated text answer.
 // Apply this before constructing the prompt and again before parsing output.
 // A model cannot restore its tool rights by emitting a JSON-shaped answer.
-fn needs_tools(role: &Role, goal: &str) -> bool {
+pub(crate) fn needs_tools(role: &Role, goal: &str) -> bool {
     if *role != Role::Agent {
         return false;
     }

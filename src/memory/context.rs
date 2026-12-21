@@ -26,7 +26,7 @@ fn term(word: &str) -> String {
     word.into()
 }
 
-fn terms(text: &str) -> Vec<String> {
+pub(super) fn terms(text: &str) -> Vec<String> {
     let text = normal(text);
     let mut words = Vec::new();
     for word in text.split(|c: char| !c.is_alphanumeric()) {

@@ -588,13 +588,14 @@ pub fn preview(dir: &Path) -> Result<()> {
         (
             "approval",
             Card::Approval,
-            "Task 2. Run cargo test --locked in terminal 1, workspace/? The project will have your account's access.\nSay confirm silver blue, or cancel.",
+            "Task 2. Run cargo test --locked in terminal 1 at the workspace root? Project code will have your account's access.\nSay confirm silver blue, or cancel.",
         ),
         ("volume", Card::Volume, "Volume 72 percent."),
         ("settings", Card::Settings, "Voice settings"),
         ("providers", Card::Credential, "Connect an account"),
         ("cloud", Card::Cloud, "Cloud models"),
         ("skills", Card::Skill, "Saved skills"),
+        ("skill-input", Card::Skill, "Which file should I read?"),
         ("voices", Card::Voice, "Voices"),
         (
             "models",
@@ -728,6 +729,12 @@ pub fn preview(dir: &Path) -> Result<()> {
                 ],
                 hint: "Connections last until quit. Say “Use local” to disconnect.",
             },
+            Card::Skill if name == "skill-input" => View::skill_input(
+                "reader",
+                1,
+                "File name",
+                "Say “Use file report dot text” or “Cancel”",
+            ),
             Card::Skill => View::Facts {
                 rows: vec![
                     ("One", "inventory · v2".into()),

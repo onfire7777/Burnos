@@ -285,8 +285,21 @@ impl Harness {
         if let Some(request) = goals::launch(line, raw)? {
             return match request {
                 Launch::One { goal, local } => {
-                    let r = self.launch_agent(&goal, local)?;
                     self.task_board = None;
+                    let line = normal(&goal);
+                    // A direct request for a private skill stays on-device, even
+                    // when the default agent would otherwise be hosted.
+                    if (line.starts_with("run my ") || line.starts_with("use my "))
+                        && line.ends_with(" skill")
+                        || line.starts_with("use saved skill ")
+                        || line.starts_with("run saved skill ")
+                    {
+                        return self.saved_skill_command(&line, &goal);
+                    }
+                    if let Some(r) = self.discover_skills(&goal, local) {
+                        return Ok(Some(r));
+                    }
+                    let r = self.launch_agent(&goal, local)?;
                     Ok(Some(r))
                 }
                 Launch::Pair { goals, local } => self.launch_pair(goals, local).map(Some),

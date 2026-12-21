@@ -114,7 +114,7 @@ fn under_thousand(s: &str) -> Option<u64> {
     let n = TENS.iter().position(|x| *x == tens)?;
     Some(base + (n as u64 + 2) * 10 + ones)
 }
-fn check_component(name: &std::ffi::OsStr) -> Result<()> {
+pub(crate) fn check_component(name: &std::ffi::OsStr) -> Result<()> {
     let name = name.to_str().ok_or("Use a Unicode file name")?;
     if name.starts_with('.')
         || name.contains([':', '\\', '\0'])
@@ -266,12 +266,37 @@ pub fn search(root: &Path, dir: &Path, needle: &str, stop: &AtomicBool) -> Resul
     })
 }
 pub fn file_name(spoken: &str) -> String {
-    spoken
-        .trim()
-        .replace(" dot ", ".")
-        .replace(" slash ", "/")
-        .replace(" underscore ", "_")
-        .replace(" dash ", "-")
+    // Parakeet can produce “report.txt” or spell out “report dot text”.
+    // Only translate spoken endings. A literal .text is a different file.
+    let spoken = spoken.trim();
+    let folded = spoken.to_ascii_lowercase();
+    let (base, extension) = [
+        (" dot text", ".txt"),
+        (" dot t x t", ".txt"),
+        (" dot txt", ".txt"),
+        (" dot m d", ".md"),
+        (" dot markdown", ".md"),
+    ]
+    .into_iter()
+    .find_map(|(suffix, ext)| {
+        folded
+            .strip_suffix(suffix)
+            .map(|name| (&spoken[..name.len()], ext))
+    })
+    .unwrap_or((spoken, ""));
+    let mut path = base.to_owned();
+    for (spoken, symbol) in [
+        (" dot ", "."),
+        (" slash ", "/"),
+        (" underscore ", "_"),
+        (" dash ", "-"),
+    ] {
+        for (start, _) in path.to_ascii_lowercase().rmatch_indices(spoken) {
+            path.replace_range(start..start + spoken.len(), symbol);
+        }
+    }
+    path.push_str(extension);
+    path
 }
 pub fn note_name(spoken: &str) -> Result<String> {
     let s = spoken.trim();
@@ -459,6 +484,18 @@ pub struct Program {
     args: Vec<String>,
 }
 impl Program {
+    pub(crate) fn review(&self, terminal: u64, cwd: &Path) -> String {
+        let folder = if cwd.as_os_str().is_empty() {
+            "the workspace root".into()
+        } else {
+            format!("workspace/{}", cwd.display())
+        };
+        format!(
+            "Run {} in terminal {terminal} at {folder}? Project code will have your account's access.",
+            self.display()
+        )
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let line = match text {
             "run tests" | "run the tests" | "test" => "cargo test --locked",
@@ -658,6 +695,26 @@ mod tests {
         assert_eq!(
             Program::parse("run the tests").unwrap().display(),
             "cargo test --locked"
+        );
+    }
+    #[test]
+    fn file_extensions_follow_spoken_words_but_keep_literal_paths() {
+        for input in [
+            "Report.txt",
+            "Report dot text",
+            "Report Dot T X T",
+            "Report dot TXT",
+        ] {
+            assert_eq!(file_name(input), "Report.txt");
+        }
+        assert_eq!(file_name("Report.text"), "Report.text");
+        assert_eq!(
+            file_name("Café Slash QA Dash Notes Dot M D"),
+            "Café/QA-Notes.md"
+        );
+        assert_eq!(
+            file_name("folder dot text slash report dot text"),
+            "folder.text/report.txt"
         );
     }
     #[test]

@@ -37,6 +37,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Show my preferences” · “Correct preference one to I prefer detailed answers” | Review the old and new wording and confirm or cancel by voice. |
 | “Show memories” · “Forget memory two” | [Review one statement](docs/v2/MEMORY.md#forget-one-statement) without clearing a whole topic. |
 | “Teach a skill called inventory to count files” · “Use saved skill one” | Save [reusable instructions](docs/v2/MEMORY.md#saved-skills) in Mnemosyne, review the skill and give it to a local agent. |
+| “Save that as a skill” · “Call it inventory” | [Learn one completed task](docs/v2/MEMORY.md#save-a-task-as-a-skill). Say “Run my inventory skill” to review and reuse it. |
 | “Read more” · “Previous page” · “Repeat that” | Navigate a long answer, terminal result or edit review. Confirmation appears on the last page of a review. |
 | “Stop everything” | Stop speech, invalidate pending actions and cancel active work. |
 | “Turn off the microphone” | Close audio input. Click the orb to resume. |

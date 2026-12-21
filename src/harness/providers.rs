@@ -788,6 +788,46 @@ mod tests {
 
     #[test]
     #[ignore = "requires BURNOS_TEST_MEMORY"]
+    fn skill_lookups_never_follow_a_cloud_agent_grant() -> Result<()> {
+        let (c, t) = fixture(Provider::OpenAI, |mut socket| catalog(&mut socket), 1);
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        h.attach_memory(std::env::var("BURNOS_TEST_MEMORY")?.into());
+        connect(&mut h, c);
+        t.join().unwrap();
+        h.hear("Use cloud agent model one");
+        approve(&mut h);
+        assert!(h.providers.agents.is_some());
+        h.hear("Teach a skill called inventory to count files");
+        approve(&mut h);
+        assert!(wait(&mut h).text.contains("Saved"));
+        assert!(h.discover_skills("check inventory", false).is_none());
+        assert!(h.discover_skills("count files", true).is_none());
+        assert!(
+            h.discover_skills("answer this question using inventory", true)
+                .is_none()
+        );
+        h.hear("Start a local agent to check inventory");
+        assert!(wait(&mut h).text.contains("inventory"));
+        h.hear("Review skill one");
+        assert!(wait(&mut h).text.contains("count files"));
+        h.hear("Cancel");
+        h.hear("Turn off skill suggestions");
+        h.hear("Start an agent to run my inventory skill");
+        assert!(wait(&mut h).text.contains("count files"));
+        approve(&mut h);
+        assert!(wait(&mut h).text.contains("visible file"));
+        assert_eq!(h.profile().jobs.len(), 1);
+        let job = &h.profile().jobs[0];
+        assert!(job.provider.is_none() && job.grant.is_none() && job.skill.is_some());
+        assert!(h.profile().history.is_empty());
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires BURNOS_TEST_MEMORY"]
     fn explicit_memory_tasks_cannot_inherit_a_cloud_route_or_survive_pause() -> Result<()> {
         let (c, t) = fixture(Provider::OpenAI, |mut socket| catalog(&mut socket), 1);
         let dir = store::fixture();

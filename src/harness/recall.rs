@@ -41,10 +41,11 @@ pub(super) struct Recall {
     pub turn: u64,
     delivery: delivery::Delivery,
     skills: skills::Selection,
+    discovery: skills::Discovery,
 }
 impl Recall {
     pub fn busy(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.discovery.busy()
     }
     pub(super) fn changing(&self) -> bool {
         self.pending.iter().any(|p| p.changing)
@@ -67,6 +68,7 @@ impl Recall {
         }
         self.sources.clear();
         self.skills = Default::default();
+        self.discovery = Default::default();
         self.clear_selection();
     }
 }
@@ -212,6 +214,9 @@ impl Harness {
     }
 
     pub(super) fn poll_memory(&mut self) -> Result<Option<Reply>> {
+        if let Some(reply) = self.poll_discovery()? {
+            return Ok(Some(reply));
+        }
         if self.memory.delivery.due() {
             self.deliver_dialogue();
         }

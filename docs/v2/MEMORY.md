@@ -84,9 +84,44 @@ A saved skill is a short, reusable set of instructions. [See the saved skills ca
 4. Say “That skill worked” or “That skill didn’t work” to review one rating for the last completed skill task. A model’s own response cannot mark the skill successful. The service gets your verdict and a task number. It receives no file contents from this rating.
 5. Say “Update saved skill one to list files.” Review and confirm. The next use reads back the new revision. “Forget saved skill one” reviews removal of all revisions of that skill and its ratings. Tasks keep their own goals and results. Use “Clear history” to remove that separate history.
 
-The [voice controls](../../src/harness/recall/skills.rs) and [skill adapter](../../src/memory/skills.rs) are Rust. The original BurnOS agent consulted Mnemosyne for a shortlist, read skill documents and reported outcomes. This build searches [the same local catalog](https://github.com/onfire7777/Mnemosyne/blob/89d3488b22d0da992f6bfe1bd6d0008e19b68592/src/mnemosyne/skills.py#L2450-L2520) on request. Selection is explicit. A spoken lesson becomes a single text file staged under a random private name. The service imports it as plain text and BurnOS verifies the saved document before reporting success. It never launches a converter or uploads the lesson. The app sends a separate reviewed [outcome](https://github.com/onfire7777/Mnemosyne/blob/89d3488b22d0da992f6bfe1bd6d0008e19b68592/src/mnemosyne/mcp_tools.py#L5039-L5063) only on direct feedback.
+The [voice controls](../../src/harness/recall/skills.rs) and [skill adapter](../../src/memory/skills.rs) are Rust. The original BurnOS agent consulted Mnemosyne for a shortlist, read skill documents and reported outcomes. This build searches [the same local catalog](https://github.com/onfire7777/Mnemosyne/blob/89d3488b22d0da992f6bfe1bd6d0008e19b68592/src/mnemosyne/skills.py#L2450-L2520) on request. The [optional shortlist](#find-a-skill-for-a-local-task) also checks single local agent goals. Selection is explicit. A spoken lesson becomes a single text file staged under a random private name. The service imports it as plain text and BurnOS verifies the saved document before reporting success. It never launches a converter or uploads the lesson. The app sends a separate reviewed [outcome](https://github.com/onfire7777/Mnemosyne/blob/89d3488b22d0da992f6bfe1bd6d0008e19b68592/src/mnemosyne/mcp_tools.py#L5039-L5063) only on direct feedback.
 
 The agent can use a complete text skill with up to 2,300 bytes of instructions. BurnOS rechecks its catalog identity, revision, effect flags and content digest after approval. The host only reads Markdown supporting files. A partial result, a missing dependency or an attached script prevents use. Skills do not grant extra permissions. Edits, commands and other actions keep their own reviews. The separate `skills/` folder in a developer profile still supports local file bundles through “List skills”. Removing a saved skill leaves independent files in that folder alone.
+
+## Save a task as a skill
+
+Say **“Start a local agent to count the files.”** When you hear the result, say **“Save that as a skill.”** You can say “Call it inventory” before confirming. The new name gets a fresh confirmation phrase. After you save it, say **“Run my inventory skill.”** BurnOS checks the current folder again. “That skill worked” records feedback after a separate review.
+
+When several tasks are on screen, say “Save task twelve as a skill” or “Save the first agent as a skill called reader”. A position refers to the recent task list. A changed attempt requires a fresh review.
+
+<p align="center"><img width="388" src="../assets/skill-input.png" alt="The orb asks for a file name for the first revision of the reader skill"></p>
+
+| Successful local task | What the skill keeps | Next time |
+|---|---|---|
+| Count or list files | The operation | BurnOS checks the current workspace. |
+| Read a workspace file | A request for a file name | Say “Use file report dot text” when prompted. You can also say “Use saved skill reader for report.txt”. |
+| Search workspace files | A request for search words | Say “Use search words comet” when prompted. |
+| Run a supported terminal command | The exact program and arguments | Review the skill, then confirm the command and current terminal folder separately. Cancel either review to stop. |
+
+Answer the input prompt on your next turn within 90 seconds. BurnOS reads back your choice before it acts. A late answer using either input phrase stays out of chat. “Read saved skill one” lets you inspect what was saved.
+
+The [old task handoff](https://github.com/onfire7777/Burnos/blob/fffce3370c91e6aef34798e32a56e3b0c794fd6d/agent.cpp#L3332-L3336) gave a new worker the full trace. The [Rust handler](../../src/harness/recall/skills/learning.rs) requires one matching tool receipt for the completed attempt. Only the reviewed name and instruction go into the lesson. File names, search words, tool output and project paths stay in task history. Your own chosen name can still reveal information. A chat reply, failed task, cloud task, reviewed memory, previous skill or explanation of other results cannot teach the app automatically.
+
+[Hermes](https://github.com/NousResearch/hermes-agent/blob/7911d1967194b2fa9bfb659c8576000d875231b2/apps/docs/content/en/guides/work-with-skills.md#L246) can save procedures from solved tasks. The [Rust reference](https://github.com/yungSNAT/reformed-agent/blob/11abc6cd6657f777b4a363720a387673d5726dc2/crates/hermes-skills/src/proposals_review.rs#L259-L291) checks a proposal’s exact revision at approval. BurnOS currently learns a single verified step. It checks the revision and full document again before use, including after the second terminal review. [Disposable profile tests](../../tests/memory.rs) cover restart, new input, cancellation, ratings and reuse through the local voice stack and packaged Mnemosyne service.
+
+## Find a skill for a local task
+
+When you have saved “inventory” as a file count, say **“Start a local agent to check inventory.”** If BurnOS finds a match, it shows up to three numbered skills. No job starts while you choose.
+
+- Say **“Review skill one.”** BurnOS reads the current revision and shows what you would be approving. A reusable file operation asks for new input. General text guidance includes your original goal.
+- Say **“Skip skills”** to start the original local agent without skill instructions. **“Cancel”** dismisses the choice. Respond on your next turn within 90 seconds.
+- Say **“Turn off skill suggestions”** or **“Turn on skill suggestions.”** The choice survives relaunch. Explicit requests such as “Run my inventory skill” still work while suggestions are off. “Pause memory” suspends both.
+
+The [previous agent](https://github.com/onfire7777/Burnos/blob/fffce3370c91e6aef34798e32a56e3b0c794fd6d/agent.cpp#L1540-L1564) waited up to 1.5 seconds for a shortlist. The [Rust voice handler](../../src/harness/recall/skills/suggest.rs) gives discovery a 100 ms budget and keeps the app responsive. It asks [the private service](https://github.com/onfire7777/Mnemosyne/blob/89d3488b22d0da992f6bfe1bd6d0008e19b68592/src/mnemosyne/skills.py#L2450-L2593) to rank an eligible task of up to 500 bytes. BurnOS requires a name match or at least two specific words in the skill description. Scripted results are excluded. The query alone creates no conversation entry. A late, failed or empty search lets the original task start. A new voice turn during the initial check dismisses the request.
+
+Ordinary chat, paired launches, direct file commands, question-only agents, cloud requests and existing jobs bypass discovery. A direct request like “Start an agent to run my inventory skill” stays local even with a cloud agent selected. If a cold service misses the deadline, ask for the skill by name.
+
+The [integration tests](../../tests/memory.rs) use fresh local profiles. With one file present, the synthetic speaker requested inventory, reviewed the match, confirmed it and heard a count of one. A [loopback provider test](../../src/harness/providers.rs) checks that a hosted agent selection cannot take over the saved skill. The tests require no hosted account.
 
 ## What fits in the conversation
 

@@ -1,20 +1,77 @@
 //! Voice controls for reviewed text skills in this profile's Mnemosyne.
+mod learning;
+mod suggest;
 use super::*;
 use crate::memory::skills::{Lesson, Purpose, Request as Call, Response, Skill};
+use learning::Step;
+pub(super) use suggest::Discovery;
 
 #[derive(Default)]
 pub(super) struct Selection {
     options: Vec<Skill>,
     at: Option<Instant>,
     offset: usize,
+    input: Option<Prompt>,
+}
+
+struct Prompt {
+    skill: Skill,
+    turn: u64,
+    at: Instant,
+    prefix: &'static str,
 }
 
 impl Selection {
     fn select(&mut self, options: Vec<Skill>) {
+        self.input = None;
         self.options = options;
         self.at = Some(Instant::now());
         self.offset = 0;
     }
+    fn ask(&mut self, skill: Skill, step: &Step, turn: u64) -> Option<Reply> {
+        let (prefix, input, question, hint) = match step {
+            Step::Read => (
+                "use file ",
+                "File name",
+                "Which file should I read?",
+                "Say “Use file report dot text” or “Cancel”",
+            ),
+            Step::Search => (
+                "use search words ",
+                "Search words",
+                "What should I search for?",
+                "Say “Use search words comet” or “Cancel”",
+            ),
+            Step::Terminal(_) => return None,
+        };
+        let mut reply = Reply::new(Card::Skill, format!("{question} {hint}."));
+        reply.view = View::skill_input(&skill.name, skill.revision, input, hint);
+        self.input = Some(Prompt {
+            skill,
+            turn,
+            at: Instant::now(),
+            prefix,
+        });
+        Some(reply)
+    }
+    fn answer(&mut self, line: &str, raw: &str, turn: u64) -> Result<Option<Call>> {
+        // Keep an orphaned answer out of general (possibly hosted) chat.
+        let pending = self.input.take();
+        if !line.starts_with("use file ") && !line.starts_with("use search words ") {
+            return Ok(None);
+        }
+        let p = pending.ok_or("That request expired. Ask to use the saved skill again.")?;
+        let value = suffix(line, &[p.prefix])
+            .ok_or("That input doesn't match. Ask to use the skill again.")?;
+        if p.turn.checked_add(1) != Some(turn) || p.at.elapsed() >= Duration::from_secs(90) {
+            return Err("That request expired. Ask to use the saved skill again.".into());
+        }
+        Ok(Some(Call::Open(
+            p.skill,
+            Purpose::Review(spoken_tail(raw, value)),
+        )))
+    }
+
     fn check(&self) -> Result<()> {
         if self
             .at
@@ -152,8 +209,9 @@ impl Harness {
             }
             Response::Saved(skill) => {
                 let message = format!(
-                    "Saved {}. Say “use saved skill one” or add “to” and your goal.",
-                    skill.source()
+                    "Saved {}. Say “run my {} skill” to review it.",
+                    skill.source(),
+                    skill.name
                 );
                 self.memory.skills.select(vec![skill]);
                 Ok(card(message))
@@ -205,8 +263,55 @@ impl Harness {
                 if !complete || instruction.len() > 2300 {
                     return Err("Use a shorter, complete text skill without scripts. You can still read it.".into());
                 }
+                let step = if text != instruction {
+                    Step::parse(instruction)?
+                } else {
+                    None
+                };
+                let purpose = match purpose {
+                    // Preserve goals for text guidance. A verified local operation
+                    // gets its own fresh input prompt and action review instead.
+                    Purpose::Suggest(goal)
+                        if step.is_none() && !providers::local_read(&normal(instruction)) =>
+                    {
+                        Purpose::Review(goal)
+                    }
+                    Purpose::Suggest(_) => Purpose::Review(String::new()),
+                    plain => plain,
+                };
                 match purpose {
                     Purpose::Review(mut goal) => {
+                        if let Some(step) = step {
+                            if goal.is_empty()
+                                && let Some(prompt) =
+                                    self.memory
+                                        .skills
+                                        .ask(skill.clone(), &step, self.memory.turn)
+                            {
+                                return Ok(prompt);
+                            }
+                            goal = step.bind(&goal)?;
+                            let message = match step {
+                                Step::Terminal(program) => format!(
+                                    "Use {} to prepare {}? I'll ask before running it.",
+                                    guide(&skill),
+                                    program.display()
+                                ),
+                                _ => format!(
+                                    "Use {} to {} in the local workspace?",
+                                    guide(&skill),
+                                    goal
+                                ),
+                            };
+                            let op = Call::Open(
+                                skill,
+                                Purpose::Start {
+                                    goal,
+                                    digest: crate::hash_bytes(text.as_bytes()),
+                                },
+                            );
+                            return Ok(self.review(Action::SavedSkill(op), message));
+                        }
                         if normal(&goal) == normal(instruction) {
                             goal.clear()
                         }
@@ -230,7 +335,34 @@ impl Harness {
                         );
                         Ok(self.review(Action::SavedSkill(op), message))
                     }
-                    Purpose::Start { goal, .. } => {
+                    Purpose::Execute { terminal, cwd, .. } => {
+                        let Some(Step::Terminal(program)) = step else {
+                            return Err("That command changed. Review the skill again.".into());
+                        };
+                        self.run_terminal_skill(skill, program, terminal, cwd)
+                    }
+                    Purpose::Start { goal, digest } => {
+                        if let Some(step) = step {
+                            return match step {
+                                Step::Terminal(program) => {
+                                    self.review_terminal_skill(skill, program, digest)
+                                }
+                                Step::Read | Step::Search => {
+                                    if step.bind(&goal)? != goal {
+                                        return Err(
+                                            "The input changed. Review the skill again.".into()
+                                        );
+                                    }
+                                    self.create_job(
+                                        &goal,
+                                        Role::Agent,
+                                        None,
+                                        String::new(),
+                                        JobInput::Skill(skill),
+                                    )
+                                }
+                            };
+                        }
                         let (task, context) = if goal.is_empty() {
                             (instruction, String::new())
                         } else {
@@ -243,7 +375,7 @@ impl Harness {
                         };
                         self.create_job(task, Role::Agent, None, context, JobInput::Skill(skill))
                     }
-                    Purpose::Read => unreachable!(),
+                    Purpose::Read | Purpose::Suggest(_) => unreachable!(),
                 }
             }
         }
@@ -254,6 +386,15 @@ impl Harness {
         line: &str,
         raw: &str,
     ) -> Result<Option<Reply>> {
+        if let Some(reply) = self.suggestion_command(line)? {
+            return Ok(Some(reply));
+        }
+        if let Some(call) = self.memory.skills.answer(line, raw, self.memory.turn)? {
+            return self.send_skill(call).map(Some);
+        }
+        if let Some(offer) = self.learn_task(line)? {
+            return Ok(Some(offer));
+        }
         let list = &mut self.memory.skills;
         let call = if matches!(
             line,
@@ -363,6 +504,10 @@ impl Harness {
                 skill,
             };
             return Ok(Some(self.review(Action::SavedSkill(op), summary)));
+        } else if let Some(name) =
+            suffix(line, &["use my ", "run my "]).and_then(|what| what.strip_suffix(" skill"))
+        {
+            Call::Named(name.to_owned(), Purpose::Review(String::new()))
         } else if let Some(text) = suffix(
             line,
             &[
@@ -376,14 +521,20 @@ impl Harness {
                 "run saved skill ",
             ],
         ) {
-            let (which, goal) = text.split_once(" to ").unwrap_or((text, ""));
-            let purpose = if line.starts_with("read ")
+            let (which, purpose) = if line.starts_with("read ")
                 || line.starts_with("show ")
                 || line.starts_with("rid ")
             {
-                Purpose::Read
+                (text, Purpose::Read)
             } else {
-                Purpose::Review(spoken_tail(raw, goal))
+                // Split at the first separator. A file or search phrase can
+                // itself contain either word. “Run my … skill” keeps the entire name.
+                let (which, goal) = [" to ", " for "]
+                    .iter()
+                    .filter_map(|sep| text.split_once(sep))
+                    .min_by_key(|(name, _)| name.len())
+                    .unwrap_or((text, ""));
+                (which, Purpose::Review(spoken_tail(raw, goal)))
             };
             if number(which).is_some() {
                 Call::Open(list.get(which)?, purpose)

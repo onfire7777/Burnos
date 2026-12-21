@@ -8,7 +8,7 @@
 
 One branch of the existing Burnos repository, one Cargo workspace, one lockfile, two packages from the same revision. Share command semantics, model inference, actions, state, storage and the orb renderer. Keep platform code at the edges. Write application logic, tests, diagnostics, package assembly and dependencies in Rust. No wrapper around Qt, Python Hermes, JavaScript, shell scripts, C++ speech engines, SQLite, Chromium, a second agent distribution or a non-Rust runtime. Use Rust declarations for system APIs. The OS, compiler/linker, vendor services selected by the user and data such as weights and icons are external boundaries. Audit the resolved dependency graph including build scripts and inspect linked binaries. A Rust crate name alone proves nothing about linked code.
 
-Keep 0.27 intact at the parent revision and the existing Mac port in its checkout. Stage under a different application identity with isolated preferences, memory, permissions and caches. Do not reuse secrets or mutate the old database. No automatic updates, device pairing, data uploads or background login items. No new hardware, cloud or iOS project.
+Keep 0.27 intact at the parent revision and the existing Mac port in its checkout. Stage a versioned bundle with an isolated profile. A local upgrade replaces the installed app at the same path with a reversible backup and preserves its application identifier. Do not reuse secrets or mutate the old database. No automatic updates, device pairing, data uploads or background login items. No new hardware, cloud or iOS project.
 
 ## Build sequence and exit criteria
 
@@ -21,7 +21,7 @@ Keep 0.27 intact at the parent revision and the existing Mac port in its checkou
 | 4 · Reasoning | B06–B07. Keep the foreground turn responsive while limited workers run. Require typed, bounded tool proposals and one central approval path. Return observations and separate pending, failed and verified results. | Stub a model locally to force invalid calls, late replies, timeout, repeated steps and malicious tool output. Verify a real configured provider separately with consent. Stop must suppress pending output even if a remote provider cannot be recalled. |
 | 5 · Continuity | B06, B10. Explicit facts, history, skill lookup, traceable tasks, cancel/steer/resume, read-only file context, action diffs and checkpoints. | Restart against an isolated profile. Test attribution, erasure, isolation, crash recovery, changed skill content, path escape and bounded context. Require user review before promoting a learned workflow. |
 | 6 · Reach | B08–B10. Add MCP discovery, tools, prompts, resources and auth. Add cited web/PDF research, service adapters and optional scheduling. Reuse the same scope and permission checks in every entry point. | Run fixture servers, hostile documents and redirects, refuse arbitrary endpoints and process launch, then check each approved account and paired machine. Confirm actual outcome before success. |
-| 7 · Ship | B01–B11. Build the same commit twice, inventory imports, attach notices, compare latency and validate migrations. | Install beside v1 on clean Apple silicon and Windows x64. Test sign-in, hotkeys, default audio routes, permissions, memory, offline mode, uninstall and rollback. Sign and distribute only after validation and authorization. |
+| 7 · Ship | B01–B11. Build the same commit twice, inventory imports, attach notices, compare latency and validate migrations. | Test both a clean installation and a reversible upgrade on Apple silicon and Windows x64. Test sign-in, hotkeys, default audio routes, permissions, memory, offline mode, uninstall and rollback. Sign and distribute only after validation and authorization. |
 
 ## Runtime design
 
@@ -52,7 +52,7 @@ These are proposed targets. Record raw distributions and failures, never report 
 
 ## Release decision
 
-Do not replace 0.27 until the important existing paths pass on both machines. Keep the new app separately removable. The lowest-risk rollback is to quit 2.0 and reopen the original app with its unchanged data. Leave terminal emulation, complete office editors, ambient clipboard sync and unlocked remote operations out of the initial product. Revisit only against repeatable user tasks.
+The owner requested an early development upgrade on the Mac. Retain a rollback path to 0.27 and require both platforms to pass the release checks before general distribution. The lowest-risk rollback is to quit 2.0 and reopen the original app with its unchanged data. Leave terminal emulation, complete office editors, ambient clipboard sync and unlocked remote operations out of the initial product. Revisit only against repeatable user tasks.
 
 ## Voice-first harness and competitive test
 

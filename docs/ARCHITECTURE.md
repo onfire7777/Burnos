@@ -1,33 +1,15 @@
-# How Burnos fits together
+# How a voice turn works
 
-Burnos is a native Windows desktop application. Its conversation model coordinates the user interaction; separate task models perform longer work while conversation continues.
+[Start](GETTING_STARTED.md) · [Evidence and limits](v2/LEGACY.md) · [Plan](v2/PLAN.md)
 
-| Responsibility | Source |
-| --- | --- |
-| Application startup and developer probes | [`main.cpp`](../main.cpp) |
-| Orb, listening state, shortcuts, and spoken controls | [`mainwindow.cpp`](../mainwindow.cpp), [`orbwidget.cpp`](../orbwidget.cpp) |
-| Conversation, background tasks, memory operations | [`agent.cpp`](../agent.cpp) |
-| Model requests | [`openrouter.cpp`](../openrouter.cpp) |
-| Speech recognition and voice activity detection | [`sttengine.cpp`](../sttengine.cpp) |
-| Speech synthesis | [`ttsengine.cpp`](../ttsengine.cpp) |
-| Wake word and optional speaker matching | [`keywordspotter.cpp`](../keywordspotter.cpp), [`voicecheck.cpp`](../voicecheck.cpp) |
-| Model downloads | [`installer.cpp`](../installer.cpp) |
-| MCP client and Mnemosyne lifecycle | [`mcp.cpp`](../mcp.cpp) |
-| Connected services | [`composio.cpp`](../composio.cpp) |
-| Windows automation | [`computeruse.cpp`](../computeruse.cpp) |
-| Research browser and PDF text | [`webbrowser.cpp`](../webbrowser.cpp), [`web.qrc`](../web.qrc) |
-| Configuration and encrypted API-key storage | [`settings.cpp`](../settings.cpp), [`settingsdialog.cpp`](../settingsdialog.cpp) |
+1. [The desktop loop](../src/app.rs) opens a transparent native window. [The orb](../src/orb.rs) uses the same time-based Rust renderer on both platforms. [Cards](../src/ui.rs) are fixed components, selected by typed responses. The model cannot supply arbitrary views or mark an action approved.
+2. [Audio workers](../src/voice.rs) capture mono input, bound the queue and separate phrase detection, transcription and playback. [Recognition](../src/speech.rs) runs locally. Source, mode and interruption changes invalidate old input. Overlapping speaker audio can only issue narrow stop controls.
+3. [Command parsing](../src/commands.rs) and the [harness](../src/harness.rs) handle settings, wake state, literal dictation, emergency stop, task state and review. These paths can work without a language model. Voice confirmation is a convenience control. Anyone in earshot may speak.
+4. [The local model](../src/brain.rs) runs on a worker. Agent tool requests are parsed as bounded data. [Workspace tools](../src/tools.rs) check paths and inputs. [Desktop proposals](../src/desktop.rs) retain a target for a second check before dispatch. Headless replays use a detached test backend.
+5. [The store](../src/store.rs) locks a private profile and replaces saved state through a temporary file. Jobs interrupted at exit become paused or unconfirmed. A restarted app must never silently repeat a command.
 
-## Memory
+## Platform boundary
 
-The native app directly integrates Mnemosyne through its MCP client. It can start a local server or connect to a configured endpoint. Conversation records, retrieved context, and user profile information are handled through that backend. If the backend is missing or unavailable, do not assume that closing the app preserves the conversation.
+[Platform adapters](../src/platform/) contain Rust declarations and calls for OS windows, audio and accessibility. Model data lives beside the executable on Windows and in the application resources on a Mac. [The packager](../src/bin/package.rs) verifies its model inputs. [The audit](../src/bin/audit.rs) checks the lockfile, both resolved release graphs, notices and native imports. Run [the documented checks](v2/DEPENDENCIES.md) after every dependency or feature change.
 
-The default local server listens on `127.0.0.1:8765/mcp` and uses a SQLite store under `%LOCALAPPDATA%\BurnOS\memory`. A local session secret supports authenticated memory operations. Memory retrieval can also use embeddings requested from OpenRouter. See [data handling](PRIVACY.md).
-
-## Browser
-
-Burnos starts an installed Chromium-based browser as a separate headless process with its own profile. It drives that process through the DevTools protocol, reads page content, and embeds PDF.js for PDF text extraction. It does not inherit your normal browser's signed-in sessions. Sites can block automation, require authentication, or expose content that cannot be extracted.
-
-## Protocol boundary
-
-Burnos is an MCP **client**, not the self-hosted memory server. In the reviewed v0.22.0 source, the native client requests protocol `2024-11-05`. The separate memory demonstration initialized Mnemosyne with `2025-11-25`. These are different executions; the latter does not prove that Burnos itself meets the hackathon's server-route protocol requirement. The [submission guide](hackathon/README.md) keeps that distinction explicit.
+Machine-local behavior, a model replay and a native platform run answer different questions. Follow the [release checks](v2/PLAN.md) before treating a platform as ready.

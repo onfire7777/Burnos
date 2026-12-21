@@ -1,16 +1,11 @@
-# Contributing to Burnos
+# Contributing to BurnOS
 
-Start with the [setup guide](docs/GETTING_STARTED.md). Keep changes focused and describe the user-visible problem they solve.
+Begin with the [setup guide](docs/GETTING_STARTED.md) and [migration cases](docs/v2/LEGACY.md). Use fictional data and a disposable workspace.
 
-For a bug report, include the Burnos commit/version, Windows version, Qt kit, configured model, steps to reproduce, and expected versus actual behavior. Remove keys, personal conversations, memory records, and account details from logs and screenshots.
+1. Describe the user-visible behavior and reproduce the issue before changing it.
+2. Keep the shared implementation, tests and build tools in Rust. Audit dependency features and transitive build scripts on both desktop targets.
+3. Run formatting, the relevant tests, a release build and the [dependency audit](docs/v2/DEPENDENCIES.md). Test the actual voice action or document the missing hardware check.
+4. For speed changes, measure the same workload on the same hardware before and after. Keep correctness checks and show regressions alongside improvements.
+5. Include the revision, platform, Rust version, model ID, test case and result in the review. Remove personal paths, accounts, keys, audio, transcripts and memory records.
 
-For a pull request:
-
-1. Explain the behavior before and after the change.
-2. Build with the documented Windows kit.
-3. Exercise the affected workflow with fictional data and report the result.
-4. Update relevant setup, privacy, or feature documentation.
-
-The repository has developer probe modes but does not currently contain a comprehensive automated application test suite. Do not label manual checks as automated coverage. Do not commit model weights, private configuration, runtime binaries, generated builds, or personal memory stores.
-
-By contributing, you agree to license your original contribution under this repository's MIT License. Preserve existing third-party notices.
+Keep weights, private configuration, binary builds and profiles out of Git. Contributions are licensed under this repository’s [MIT license](LICENSE). Preserve third-party notices.

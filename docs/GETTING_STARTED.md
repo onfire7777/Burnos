@@ -43,6 +43,8 @@ Say “Show my voice preferences” to see your [nickname and local answer lengt
 
 ## Review and stop work by voice
 
+Say “Start two local agents, one to count files and one to list files.” Try “Read the first agent”, “What did the other agent find?” and “Compare their results”. To see the active jobs and their delegated work, say [“Show tasks”](v2/TASKS.md). “More tasks” and “Previous tasks” move between pages.
+
 “Show tasks” lists recent requests and their status. Follow with “Read task two” for the result, “Review task two” for evidence or “Tell task two to count files” to change an active worker's goal. “Stop task two” cancels that worker and its active delegation. “Stop everything” also interrupts voice output. A process might have changed files before it stopped.
 
 - For a [live terminal](v2/TERMINAL.md), say “Open a terminal”, then “Show the Rust version”. Review the program and confirm. Say “Read the output”. For longer work use “Watch the terminal”, “Read the last lines” or “Stop terminal one”.

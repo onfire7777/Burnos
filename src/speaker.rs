@@ -110,9 +110,7 @@ impl Synth {
         if cancelled() {
             return Ok(());
         }
-        if !self.english.matches(index) {
-            self.english = English::new(index)?;
-        }
+        self.english.select(index)?;
         let earlier = self.opening.take();
         let mut parts = self.english.chunks(text)?;
         if let Delivery::Finish(job, run) = delivery

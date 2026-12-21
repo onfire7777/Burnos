@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="docs/assets/local-voice.png" alt="BurnOS welcome prompt and listening orb" width="42%">
-  <img src="docs/assets/voice-tasks.png" alt="Two tasks above the working orb" width="42%">
+  <img src="docs/assets/voice-tasks.png" alt="Two agents and a delegated terminal above the working orb" width="42%">
 </p>
 
 These examples use the Rust renderer with fictional data. Regenerate them with `cargo run --locked -- cards previews`.
@@ -28,7 +28,8 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Show controls” · “Click control two” | [Choose a button by voice](docs/v2/DESKTOP.md). Review the exact match in the current window. |
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |
 | “Watch the terminal” · “Read the last lines” · “Stop terminal one” | [Follow live output](docs/v2/TERMINAL.md) from an approved command or interrupt it. |
-| “Start an agent to count the files” · “Show tasks” | Give a local worker a goal and follow its progress. |
+| “Start two local agents, one to count files and one to list files” | [Track both workers](docs/v2/TASKS.md) by number. Try “Read the first agent” and “What did the other agent find?” |
+| “Show tasks” · “Explain task two” · “Review task three” | Ask a local agent about recorded output, then hear which task and attempt supplied it. |
 | “Start an agent to answer this question. Why is the sky blue?” | Ask a background question without granting access to tools. Ask another question while it works. [See the timing checks](docs/v2/LATENCY.md#voice-priority-during-agent-work). |
 | “Remember that the test color is blue” | Save an explicit fact in this profile. |
 | “Always call me Captain” · “Keep your answers short” | [Set local voice preferences](docs/v2/MEMORY.md#local-voice-preferences). Say “Show my voice preferences” to see them. |

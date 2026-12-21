@@ -15,6 +15,7 @@ const SPACE: u8 = 16;
 
 pub struct English {
     reader: G2p,
+    voice: usize,
 }
 
 fn id(c: char) -> Option<u8> {
@@ -40,7 +41,16 @@ fn encode(phonemes: &str, british: bool) -> Vec<u8> {
             'T' => "ɾ",
             'ʧ' => "tʃ",
             'ʤ' => "dʒ",
-            'i' if !british && out.last() == id('ˈ').as_ref() && phones.peek() == Some(&'T') => {
+            // The old American voice pack needs the longer FLEECE vowel
+            // before a voiced alveolar stop. Misaki marks the past tense of
+            // "read" with ɛ, which must remain unchanged.
+            'i' if !british
+                && (out.last() == id('ˈ').as_ref() && phones.peek() == Some(&'T')
+                    || out
+                        .last()
+                        .is_some_and(|v| Some(*v) == id('ˈ') || Some(*v) == id('ˌ'))
+                        && phones.peek() == Some(&'d')) =>
+            {
                 "iː"
             }
             'ᵊ' => "ə",
@@ -86,6 +96,7 @@ impl English {
         let dialect = Self::dialect(voice)?;
         Ok(Self {
             reader: G2p::new(dialect, OovFallback::Neural)?,
+            voice,
         })
     }
 
@@ -100,6 +111,15 @@ impl English {
         Self::dialect(voice).is_ok_and(|v| v == self.reader.dialect())
     }
 
+    pub(crate) fn select(&mut self, voice: usize) -> Result<()> {
+        if self.matches(voice) {
+            self.voice = voice;
+        } else {
+            *self = Self::new(voice)?;
+        }
+        Ok(())
+    }
+
     /// Tag the whole sentence before splitting for speech. Prefer short
     /// clauses for first audio and keep continuous narration in longer runs.
     pub fn chunks(&self, text: &str) -> Result<Vec<Vec<u8>>> {
@@ -109,7 +129,22 @@ impl English {
         let british = self.reader.dialect() == Dialect::British;
         let mut ids = Vec::new();
         for token in self.reader.tokens(&plain(text)) {
-            let word = encode(&token.phonemes, british);
+            // Use the American "re-dye-rect" reading for this verb. The
+            // reduced first syllables can merge in the older 0.19 pack.
+            let phones = if !british && token.text.eq_ignore_ascii_case("redirect") {
+                "ɹiːdaɪɹˈɛkt"
+            } else if VOICES[self.voice] == "am_michael"
+                && ids.is_empty()
+                && token.phonemes == "ɹˈid"
+                && token.text.eq_ignore_ascii_case("read")
+            {
+                // Primary stress in this voice can sound like "raid".
+                // Preserve the past tense and words within a sentence.
+                "ɹˌiːd"
+            } else {
+                &token.phonemes
+            };
+            let word = encode(phones, british);
             if !word.is_empty() {
                 ids.extend(word);
             }
@@ -206,6 +241,27 @@ mod tests {
         assert!(split(&[4, 16, 4, 16, 5]).is_empty());
         assert_eq!(split(&[60; 720]).concat(), [60; 720]);
         assert_eq!(plain("BurnOS [allow](/x/)"), "Burn O S allow (/x/)");
+    }
+    #[test]
+    fn american_voice_preserves_the_two_readings_of_read() -> Result<()> {
+        let mut en = English::new(0)?;
+        let now = en.chunks("Read the first agent.")?;
+        assert!(now[0].starts_with(&encode("ɹˈiːd ", false)));
+        let past = en.chunks("I read the letter yesterday.")?;
+        let sound = encode("ɹˈɛd", false);
+        assert!(past[0].windows(sound.len()).any(|s| s == sound));
+        let steer = en.chunks("Redirect the first agent.")?;
+        assert!(steer[0].starts_with(&encode("ɹiːdaɪɹˈɛkt ", false)));
+        en.select(6)?;
+        assert!(en.chunks("Read the first agent.")?[0].starts_with(&encode("ɹˌiːd ", false)));
+        assert_eq!(en.chunks("I read the letter yesterday.")?, past);
+        en.select(0)?;
+        assert_eq!(en.chunks("Read the first agent.")?, now);
+        let uk = English::new(7)?;
+        assert!(
+            uk.chunks("Redirect the first agent.")?[0].starts_with(&encode("ɹˌiːdɪɹˈɛkt ", true))
+        );
+        Ok(())
     }
     #[test]
     fn english_phrases() -> Result<()> {

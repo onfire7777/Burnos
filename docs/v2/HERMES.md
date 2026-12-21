@@ -34,6 +34,10 @@ On Apple silicon, isolated source archives of BurnOS passed **15 of 15** library
 | A simulated editor checked duplicate controls, lost focus, literal dictation, expired and reused confirmations. Voice settings and wake state changed locally. | Physical applications, screen permissions, human speech in noise, false activation and audible interruption. |
 | The renderer tests checked stop precedence and pixel format. Speech tests exercised silence, short clicks and bounded segmentation. | Visual comparison on real displays and voice-driven navigation of each view below. |
 
+### Later checks on concurrent work
+
+The [agent panel and voice commands](TASKS.md) cover paired goals, numbered and positional targeting, parent and child status, progress, steering, cancellation, separate action reviews, evidence and local follow-up questions. The [voice exercise](../../tests/agents.rs) runs independent file workers. The [review race](../../src/harness/tasks/tests.rs) injects two simultaneous proposals and checks that a stale confirmation cannot authorize another change. Task IDs and recorded results come from the local ledger. Broader independent review across different tools, worktrees and providers remains open.
+
 ## Agent tools
 
 Keep an authoritative Rust registry for dispatch, help and UI choices. Each entry needs an input schema, a scope, a risk decision, progress, a cancellation contract and a way to check the result. A model may choose among the tools allowed for that turn. Only the application may draw a permission request or turn fresh user consent into an effect. Preserve the difference between **proposed**, **running**, **verified**, **failed** and **outcome unknown**.

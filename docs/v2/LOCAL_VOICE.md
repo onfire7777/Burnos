@@ -53,3 +53,16 @@ The shared [voice check](../../src/bin/voice_check.rs) reproduced both totals, t
 Parakeet can render spoken “blue green” as “blue-green”. The [approval parser](../../src/harness/reading.rs) accepts a space or a hyphen between the same two exact color words. The challenge changes between consecutive reviews. All 64 ordered pairs passed a synthetic Kokoro, Silero and Parakeet replay in the default voice. Reversed colors, extra words and partial phrases are separate negative tests. Spoken challenges do not verify the speaker’s identity.
 
 The first-run greeting, preview and selected-voice confirmation each recovered the intended words across the eleven voices in separate development replays. Timing measurements in [the speech notes](../../rust/research/voice.md) exclude real speaker buffering. A physical Windows run and a blinded listening comparison remain open.
+
+## Agent commands and pronunciation
+
+Run `cargo run --release --locked --bin voice_check -- "$BURNOS_MODELS" --agents` for nine phrases with each of the eleven voices. This includes “Read the first agent”, “Redirect the first agent to find Canary”, “Read task twenty three”, “I read the letter yesterday” and ordinary speech. The [Rust pronunciation layer](../../src/phonemes.rs) keeps American long vowels before a voiced d, gives the first syllable of “redirect” its full length and reduces stress on Michael’s opening “read”. Past-tense “read” keeps the short vowel. No second decoder pass is needed.
+
+| Same synthetic clips on the M1 Pro | Raw | Trailing silence | Production speech detector |
+|---|---:|---:|---:|
+| 99 agent and control phrases before | 75 | 87 | 83 |
+| 99 after | 86 | 96 | 99 |
+| Original 209 phrases before | 182 | 203 | 206 |
+| Original 209 after | 182 | 203 | 206 |
+
+The score requires the complete normalized transcript. The production column also requires exactly one utterance. The same three original clips still missed. “Twenty three”, “twenty-three” and “23” count as the same number. These results measure synthetic intelligibility through local recognition. They do not establish accuracy with a room microphone or human listening preference. The [voice task exercise](../../tests/agents.rs) separately checks what those recognized words do.

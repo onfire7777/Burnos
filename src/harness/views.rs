@@ -19,6 +19,7 @@ pub enum View {
         total: usize,
     },
     Controls(crate::desktop::Controls),
+    Tasks(TaskPage),
     Process {
         task: u64,
         terminal: u64,
@@ -31,6 +32,24 @@ pub enum View {
         selected: usize,
         preview: Option<usize>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub id: u64,
+    pub role: &'static str,
+    pub parent: Option<u64>,
+    pub goal: String,
+    pub state: String,
+    pub status: crate::store::Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskPage {
+    pub title: &'static str,
+    pub first: usize,
+    pub total: usize,
+    pub rows: Vec<TaskRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

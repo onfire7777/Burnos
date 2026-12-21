@@ -7,6 +7,7 @@ mod model_picker;
 mod personal;
 mod processes;
 mod providers;
+mod tasks;
 pub(crate) use personal::declarative as is_statement;
 mod reading;
 mod recall;
@@ -78,7 +79,7 @@ impl Card {
     }
 }
 mod views;
-pub use views::{ModelRow, View};
+pub use views::{ModelRow, TaskPage, TaskRow, View};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub card: Card,
@@ -139,6 +140,7 @@ enum JobInput {
     Hosted(String, u64),
     Skill(crate::memory::skills::Skill),
     Memory(String),
+    Results(Vec<(u64, u64)>),
 }
 
 #[derive(Debug)]
@@ -175,6 +177,7 @@ pub struct Harness {
     running: BTreeMap<u64, Cancel>,
     monitors: BTreeMap<u64, tools::Monitor>,
     waiting: foreground::Waiting,
+    task_board: Option<tasks::Board>,
     pending: Option<Pending>,
     last_challenge: String,
     undo: Option<Edit>,
@@ -224,6 +227,7 @@ impl Harness {
             running: BTreeMap::new(),
             monitors: BTreeMap::new(),
             waiting: foreground::Waiting::default(),
+            task_board: None,
             workspace: root,
             pending: None,
             last_challenge: String::new(),
@@ -289,6 +293,7 @@ impl Harness {
         Ok(())
     }
     pub fn hard_stop(&mut self) -> Reply {
+        self.task_board = None;
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.session.clear();
@@ -309,6 +314,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.session.clear();
+        self.task_board = None;
         self.input_off = true;
         self.muted = true;
         self.dictating = false;
@@ -343,6 +349,7 @@ impl Harness {
     }
 
     pub fn toggle(&mut self) -> Reply {
+        self.task_board = None;
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.bump_speech();
@@ -369,15 +376,18 @@ impl Harness {
         }
     }
 
-    fn describe_job(job: &Job) -> String {
-        let state = match job.status {
+    fn job_state(job: &Job) -> &str {
+        match job.status {
             Status::Running | Status::Review | Status::Waiting | Status::Applying => &job.progress,
             Status::Paused => "Paused",
             Status::Cancelled => "Stopped",
             Status::Finished => "Finished",
             Status::Failed => "Failed",
             Status::Unconfirmed => "Outcome unconfirmed",
-        };
+        }
+    }
+    fn describe_job(job: &Job) -> String {
+        let state = Self::job_state(job);
         format!("Task {}. {state}. {}", job.id, clip(&job.goal, 95))
     }
     fn select(&self, id: Option<u64>, active: bool) -> Result<&Job> {
@@ -447,12 +457,7 @@ impl Harness {
         if goal.len() > 4096 || goal.trim().is_empty() {
             return Err("Give me a shorter, nonempty task".into());
         }
-        let (provider, grant, skill, memory_source) = match input {
-            JobInput::Local => (None, None, None, None),
-            JobInput::Hosted(label, id) => (Some(label), Some(id), None, None),
-            JobInput::Skill(s) => (None, None, Some(s), None),
-            JobInput::Memory(id) => (None, None, None, Some(id)),
-        };
+
         let p = self.data();
         if p.jobs.len() >= 100 {
             let n = p
@@ -468,7 +473,7 @@ impl Harness {
             p.jobs.remove(n);
         }
         let id = p.next_id;
-        p.next_id += 1;
+        p.next_id = id.checked_add(1).ok_or("Task numbers exhausted.")?;
         let terminal = if role == Role::Terminal {
             p.current
         } else {
@@ -478,7 +483,7 @@ impl Harness {
             .and_then(|id| p.terminals.get(&id))
             .map(|t| t.cwd.clone())
             .unwrap_or_default();
-        let job = Job {
+        let mut job = Job {
             id,
             role,
             goal: goal.to_owned(),
@@ -489,14 +494,26 @@ impl Harness {
             created: now(),
             terminal,
             parent: None,
+            batch: None,
             cwd,
             evidence: vec![],
-            skill,
+            skill: None,
             skill_rated: false,
-            provider,
-            grant,
-            memory_source,
+            provider: None,
+            grant: None,
+            memory_source: None,
+            result_inputs: vec![],
         };
+        match input {
+            JobInput::Local => {}
+            JobInput::Skill(skill) => job.skill = Some(skill),
+            JobInput::Memory(source) => job.memory_source = Some(source),
+            JobInput::Results(sources) => job.result_inputs = sources,
+            JobInput::Hosted(label, grant) => {
+                job.provider = Some(label);
+                job.grant = Some(grant);
+            }
+        }
         self.start(job, program, context)
     }
     fn start(&mut self, mut job: Job, program: Option<Program>, context: String) -> Result<Reply> {
@@ -509,6 +526,16 @@ impl Harness {
         }
         if job.role == Role::Terminal && program.is_none() {
             return Err("Terminal commands must be reviewed again".into());
+        }
+        if !job.result_inputs.is_empty()
+            && (job.run > 0
+                || job.role != Role::Agent
+                || job.provider.is_some()
+                || job.memory_source.is_some()
+                || job.skill.is_some()
+                || context.is_empty())
+        {
+            return Err("Ask about the original task again to use its current result.".into());
         }
         if job.memory_source.is_some()
             && (job.run > 0
@@ -601,6 +628,7 @@ impl Harness {
             brain::remote(req, route);
         } else if job.role == Role::Agent
             && job.memory_source.is_none()
+            && job.result_inputs.is_empty()
             && (job.skill.is_none() || req.context.is_empty())
             && providers::local_read(&task)
         {
@@ -609,8 +637,14 @@ impl Harness {
                 let result = if let Some(s) = task.strip_prefix("find ") {
                     tools::search(&req.root, &req.job.cwd, s, &req.cancel)
                 } else if let Some(s) = task.strip_prefix("read file ") {
-                    tools::read(&req.root, &req.job.cwd.join(tools::file_name(s)))
-                } else if task == "count files" {
+                    tools::read(
+                        &req.root,
+                        &req.job.cwd.join(tools::file_name(
+                            recall::spoken_tail(&req.job.goal, s)
+                                .trim_end_matches(['.', '!', '?', ',', ':']),
+                        )),
+                    )
+                } else if matches!(task.as_str(), "count files" | "count the files") {
                     std::fs::read_dir(&req.root)
                         .map(|dir| {
                             let count = dir
@@ -626,7 +660,8 @@ impl Harness {
                 } else {
                     tools::list(&req.root, &req.job.cwd)
                 };
-                req.finish(result, vec![format!("Workspace read: {task}")])
+                let entry = format!("Workspace read: {}", req.job.goal);
+                req.finish(result, vec![entry])
             });
         } else {
             self.model.submit(req);
@@ -658,6 +693,9 @@ impl Harness {
                     source.chars().take(12).collect::<String>()
                 ),
             );
+        }
+        for (id, run) in job.result_inputs.iter().rev() {
+            trace.insert(0, format!("Local result from task {id}, attempt {run}"));
         }
         job.evidence = trace;
     }
@@ -698,6 +736,14 @@ impl Harness {
                     return Err("Only agent tasks can propose tools".into());
                 }
                 self.running.remove(&id);
+                if !job.result_inputs.is_empty() {
+                    job.status = Status::Failed;
+                    job.progress.clear();
+                    job.result = "A result explanation cannot take actions.".into();
+                    Self::record_evidence(job, trace);
+                    self.store.save()?;
+                    return Err("No action taken. This task can only explain results.".into());
+                }
                 job.status = Status::Review;
                 Self::record_evidence(job, trace);
                 job.progress = "Awaiting review".into();
@@ -1221,197 +1267,6 @@ impl Harness {
         self.data().terminals.get_mut(&id).unwrap().last = text.clone();
         self.store.save()?;
         Ok(card(text))
-    }
-    fn tasks(&mut self, line: &str) -> Result<Option<Reply>> {
-        let card = |s: String| Some(Reply::new(Card::Task, s));
-        if matches!(
-            line,
-            "what are you working on"
-                | "list tasks"
-                | "show tasks"
-                | "task status"
-                | "what are you doing"
-                | "show agents"
-                | "list agents"
-                | "list subagents"
-                | "status"
-        ) {
-            let list = self
-                .profile()
-                .jobs
-                .iter()
-                .rev()
-                .filter(|j| {
-                    j.role != Role::Talk && (!line.contains("agents") || j.role == Role::Agent)
-                })
-                .filter(|j| {
-                    matches!(
-                        j.status,
-                        Status::Running | Status::Review | Status::Waiting | Status::Applying
-                    ) || matches!(
-                        line,
-                        "list tasks"
-                            | "show tasks"
-                            | "list agents"
-                            | "show agents"
-                            | "list subagents"
-                    )
-                })
-                .take(8)
-                .map(Self::describe_job)
-                .collect::<Vec<_>>();
-            return Ok(card(if list.is_empty() {
-                "Nothing is running.".into()
-            } else {
-                list.join(" ")
-            }));
-        }
-        if let Some(goal) = suffix(
-            line,
-            &[
-                "start a subagent to ",
-                "start a sub agent to ",
-                "start an agent to ",
-                "ask an agent to ",
-                "delegate ",
-                "create a task to ",
-                "start a task to ",
-                "work on ",
-                "in the background ",
-                "start an agent for ",
-            ],
-        ) {
-            return self.voice_job(goal, Role::Agent).map(Some);
-        }
-        if let Some(goal) = suffix(line, &["do this instead ", "do that instead ", "instead "]) {
-            return self.steer(None, goal).map(Some);
-        }
-        if let Some(rest) = suffix(
-            line,
-            &["tell task ", "steer task ", "tell agent ", "redirect task "],
-        ) {
-            let (id, goal) = rest
-                .split_once(" to ")
-                .ok_or("Say tell task one to, then give the new goal.")?;
-            return self
-                .steer(Some(number(id).ok_or("Unknown task number")?), goal)
-                .map(Some);
-        }
-        for action in [
-            "stop", "cancel", "pause", "resume", "read", "show", "retry", "continue", "review",
-        ] {
-            let Some(object) = line.strip_prefix(action).and_then(|s| s.strip_prefix(' ')) else {
-                continue;
-            };
-            let id = if matches!(
-                object,
-                "it" | "that"
-                    | "task"
-                    | "the task"
-                    | "the result"
-                    | "last task"
-                    | "last result"
-                    | "the last task"
-                    | "the agent"
-                    | "agent"
-                    | "work"
-            ) {
-                None
-            } else if let Some(n) = suffix(
-                object,
-                &[
-                    "task ",
-                    "agent ",
-                    "subagent ",
-                    "result for task ",
-                    "the result of task ",
-                ],
-            ) {
-                Some(number(n).ok_or("Say the task number")?)
-            } else {
-                continue;
-            };
-            match action {
-                "stop" | "pause" | "cancel" => {
-                    let id = self.select(id, true)?.id;
-                    self.cancel(id, action == "pause")?;
-                    self.bump_speech();
-                    return Ok(card(format!("Task {id}. Stop requested.")));
-                }
-                "read" | "review" | "show" => {
-                    let job = self.select(id, false)?;
-                    if job.role == Role::Terminal
-                        && job.status == Status::Running
-                        && action != "review"
-                    {
-                        return if action == "read" {
-                            self.running_output(job, true).map(Some)
-                        } else {
-                            self.watched(job).map(Some)
-                        };
-                    }
-                    let data = if action == "review" {
-                        job.evidence.join(". ")
-                    } else {
-                        job.result.clone()
-                    };
-                    return Ok(card(format!("{} {data}", Self::describe_job(job))));
-                }
-                _ => {
-                    let job = if id.is_none() {
-                        self.profile()
-                            .jobs
-                            .iter()
-                            .rev()
-                            .find(|j| {
-                                j.role == Role::Agent
-                                    && matches!(
-                                        j.status,
-                                        Status::Paused | Status::Cancelled | Status::Failed
-                                    )
-                            })
-                            .ok_or("No interrupted task to retry")?
-                    } else {
-                        self.select(id, false)?
-                    };
-                    match job.status {
-                        Status::Running|Status::Applying|Status::Waiting|Status::Review=>return Err("The task is still active. Say show tasks.".into()),
-                        Status::Unconfirmed=>return Err("The previous outcome is uncertain. Check it before starting a new task.".into()),
-                        _=>{}
-                    }
-                    if let Some(skill) = job.skill.clone() {
-                        return self.review_saved_skill(skill, &job.goal.clone()).map(Some);
-                    }
-                    let mut job = job.clone();
-                    // A fresh attempt cannot settle a prior parent.
-                    job.parent = None;
-                    return self.start(job, None, self.context()).map(Some);
-                }
-            }
-        }
-        Ok(None)
-    }
-    fn steer(&mut self, id: Option<u64>, goal: &str) -> Result<Reply> {
-        let mut job = self.select(id, true)?.clone();
-        if job.role == Role::Terminal {
-            return Err("Stop this process before asking for a different command".into());
-        }
-        if job.memory_source.is_some() {
-            return Err("Stop the task and choose the memory again to change its goal.".into());
-        }
-        if job.skill.is_some() {
-            return Err("Stop this task, then say use saved skill and give the new goal.".into());
-        }
-        self.halt(job.id, true, true)?;
-        job.goal = goal.into();
-        let parent = job.parent;
-        let result = self.start(job, None, self.context());
-        if let Err(e) = &result
-            && let Some(owner) = parent
-        {
-            self.settle(owner, false, e.to_string())?;
-        }
-        result
     }
     fn context(&self) -> String {
         if !self.profile().memory_on {
@@ -2226,7 +2081,7 @@ impl Harness {
             "read the result back" => "read the result",
             other => other,
         };
-        if let Some(r) = self.tasks(task_line)? {
+        if let Some(r) = self.tasks(task_line, raw)? {
             return Ok(r);
         }
         if line.starts_with("terminal ")

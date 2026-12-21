@@ -40,6 +40,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
         || !req.context.is_empty()
         || req.job.skill.is_some()
         || req.job.memory_source.is_some()
+        || !req.job.result_inputs.is_empty()
         || req.job.grant != Some(route.grant)
         || req.history.iter().any(|turn| turn.hosted != req.job.grant)
         || req.job.provider.as_deref() != Some(route.label().as_str())

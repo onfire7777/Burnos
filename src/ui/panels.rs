@@ -114,6 +114,67 @@ impl Painter {
                 }
                 Some(s)
             }
+            View::Tasks(page) => {
+                use crate::store::Status;
+                let hi = (page.first + page.rows.len()).saturating_sub(1);
+                let aside = format!("{}–{hi} of {}", page.first, page.total);
+                let id = page.rows.first()?.id;
+                let tail = if hi < page.total {
+                    "More tasks".to_owned()
+                } else if page.first > 1 {
+                    "Previous tasks".to_owned()
+                } else {
+                    format!("Review task {id}")
+                };
+                let hint = format!("Say “Read task {id}” or “{tail}”");
+                let mut s = self.sheet(
+                    scale,
+                    page.title,
+                    &aside,
+                    ICE,
+                    52. * page.rows.len() as f32,
+                    &hint,
+                );
+                for (i, item) in page.rows.iter().enumerate() {
+                    let y = 66. + i as f32 * 52.;
+                    let color = match item.status {
+                        Status::Finished => MINT,
+                        Status::Failed | Status::Review | Status::Unconfirmed => AMBER,
+                        Status::Paused | Status::Cancelled => DIM,
+                        _ => ICE,
+                    };
+                    let branch = item.parent.is_some();
+                    let x = EDGE + if branch { 18. } else { 0. };
+                    if branch {
+                        s.rect([EDGE + 2., y - 15., 1.5, 18.], 0., RULE, 190);
+                        s.rect([EDGE + 2., y + 2., 10., 1.5], 0., RULE, 190);
+                    }
+                    s.rect([x, y - 9., 7., 7.], 3.5, color, 255);
+                    let mut label = format!("Task {} · {}", item.id, item.role);
+                    if let Some(p) = item.parent
+                        && !page.rows[..i].iter().any(|r| r.id == p)
+                    {
+                        label = format!("Task {} · for {p}", item.id);
+                    }
+                    let label = fit(self.face, &label, 13.5, 158.);
+                    draw(self.face, &mut s, &label, [x + 14., y], 13.5, DIM);
+                    let state = fit(
+                        self.face,
+                        &item.state,
+                        13.5,
+                        W - EDGE - x - 28. - width(self.face, &label, 13.5),
+                    );
+                    right(self.face, &mut s, &state, W - EDGE, y, 13.5, color);
+                    let goal = fit(
+                        self.face,
+                        &item.goal.replace(['\n', '\r', '\t'], " "),
+                        16.,
+                        W - EDGE - x - 14.,
+                    );
+                    draw(self.face, &mut s, &goal, [x + 14., y + 22.], 16., WHITE);
+                }
+                Some(s)
+            }
             View::Controls(page) => {
                 let hi = (page.first + page.labels.len()).saturating_sub(1);
                 let aside = format!("{}–{} of {}", page.first, hi, page.total);
@@ -333,6 +394,22 @@ mod tests {
                 View::settings(&p),
                 View::voices(&p, Some(10)),
                 choices.clone(),
+                View::Tasks(crate::harness::TaskPage {
+                    first: 97,
+                    total: 100,
+                    title: "Active agents",
+                    rows: vec![
+                        crate::harness::TaskRow {
+                            id: u64::MAX,
+                            role: "Subagent",
+                            parent: Some(u64::MAX),
+                            goal: "W".repeat(200),
+                            state: "X".repeat(150),
+                            status: crate::store::Status::Waiting
+                        };
+                        4
+                    ],
+                }),
                 View::Process {
                     task: 938,
                     terminal: 12,

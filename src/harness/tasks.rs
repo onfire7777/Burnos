@@ -1,0 +1,366 @@
+//! Voice operations bind to the application task ledger. A transcript from
+//! chat is never an agent handle, even when the displayed numbers overlap.
+use super::*;
+
+mod board;
+mod goals;
+mod results;
+pub(super) use board::Board;
+use goals::Launch;
+
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Latest { agent: bool },
+    Number { id: u64, agent: bool },
+    Position { pos: &'a str, agent: bool },
+}
+
+fn target(object: &str) -> Result<Option<Target<'_>>> {
+    let object = object.strip_prefix("the ").unwrap_or(object);
+    if matches!(
+        object,
+        "it" | "that" | "task" | "result" | "last task" | "last result" | "work"
+    ) {
+        return Ok(Some(Target::Latest { agent: false }));
+    }
+    if matches!(object, "agent" | "subagent" | "sub agent" | "last agent") {
+        return Ok(Some(Target::Latest { agent: true }));
+    }
+    let object = suffix(
+        object,
+        &["result of ", "result for ", "evidence for ", "output for "],
+    )
+    .unwrap_or(object);
+    for name in ["task", "agent", "subagent", "sub agent"] {
+        if let Some(n) = object.strip_prefix(name).and_then(|r| r.strip_prefix(' ')) {
+            let id = number(n).ok_or("Say the task number, or say show agents.")?;
+            return Ok(Some(Target::Number {
+                id,
+                agent: name != "task",
+            }));
+        }
+    }
+    let (pos, noun) = object.split_once(' ').unwrap_or((object, ""));
+    if matches!(
+        noun,
+        "task" | "agent" | "subagent" | "sub agent" | "one" | ""
+    ) && matches!(
+        pos,
+        "first" | "second" | "third" | "fourth" | "1st" | "2nd" | "3rd" | "4th" | "other"
+    ) {
+        return Ok(Some(Target::Position {
+            pos,
+            agent: !matches!(noun, "task"),
+        }));
+    }
+    Ok(None)
+}
+
+fn command(line: &str) -> Option<(&str, &str)> {
+    if let Some(obj) = line.strip_prefix("what did ").and_then(|s| {
+        s.strip_suffix(" find")
+            .or_else(|| s.strip_suffix(" say"))
+            .or_else(|| s.strip_suffix(" return"))
+    }) {
+        return Some(("read", obj));
+    }
+    if let Some(obj) = suffix(
+        line,
+        &[
+            "show the evidence for ",
+            "read the evidence for ",
+            "show evidence for ",
+        ],
+    ) {
+        return Some(("review", obj));
+    }
+    let (action, object) = line.split_once(' ')?;
+    match action {
+        // This recognizer variant can only read. Never infer stop from it.
+        "rid" => Some(("read", object)),
+        "stop" | "cancel" | "pause" | "resume" | "read" | "show" | "retry" | "continue"
+        | "review" => Some((action, object)),
+        _ => None,
+    }
+}
+
+impl Harness {
+    fn launch_agent(&mut self, goal: &str, local: bool) -> Result<Reply> {
+        if local {
+            self.new_job(goal, Role::Agent, None, String::new())
+        } else {
+            self.voice_job(goal, Role::Agent)
+        }
+    }
+
+    fn launch_pair(&mut self, goals: [String; 2], local: bool) -> Result<Reply> {
+        if self
+            .running
+            .len()
+            .saturating_sub(usize::from(self.talking()))
+            > 2
+        {
+            return Err("I need room for two agents. Say show running agents.".into());
+        }
+        let p = self.profile();
+        let first = p.next_id;
+        let needed = p.jobs.len().saturating_add(2).saturating_sub(100);
+        let removable = p
+            .jobs
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    Status::Failed | Status::Finished | Status::Cancelled
+                )
+            })
+            .count();
+        if first.checked_add(2).is_none() || removable < needed {
+            return Err("I don't have space for two tasks. No agents started.".into());
+        }
+        if goals.iter().any(|g| {
+            g.trim().is_empty()
+                || g.len() > 4096
+                || sensitive(&normal(g))
+                || self.providers.contains_key(g)
+        }) {
+            return Err("Give each agent a short goal without credentials.".into());
+        }
+        self.launch_agent(&goals[0], local)?;
+        if let Err(e) = self.launch_agent(&goals[1], local) {
+            self.task_board = None;
+            return Err(
+                format!("Task {first} started. I couldn't start the second agent. {e}").into(),
+            );
+        }
+        let mut cloud = false;
+        for j in self
+            .data()
+            .jobs
+            .iter_mut()
+            .filter(|j| j.id == first || j.id == first + 1)
+        {
+            j.batch = Some(first);
+            cloud |= j.provider.is_some();
+        }
+        self.store.save()?;
+        let mut r = self.open_tasks(true, false, Some(first))?;
+        let label = if cloud {
+            " with cloud access"
+        } else {
+            " locally"
+        };
+        r.spoken = format!("Started tasks {first} and {}{label}.", first + 1);
+        r.text = format!("{}\n{}", r.spoken, r.text);
+        Ok(r)
+    }
+
+    fn resolve_task(&self, t: Target<'_>, action: &str) -> Result<&Job> {
+        let (id, agent) = match t {
+            Target::Number { id, agent } => (id, agent),
+            Target::Position { pos, agent } => (self.locate_row(pos, agent)?, agent),
+            Target::Latest { agent } => {
+                let changing = matches!(action, "stop" | "cancel" | "pause" | "steer");
+                let resuming = matches!(action, "resume" | "retry" | "continue");
+                let mut it = self
+                    .profile()
+                    .jobs
+                    .iter()
+                    .rev()
+                    .filter(|j| j.role != Role::Talk && (!agent || j.role == Role::Agent))
+                    .filter(|j| !changing || j.status == Status::Running)
+                    .filter(|j| {
+                        !resuming
+                            || (j.role == Role::Agent
+                                && matches!(
+                                    j.status,
+                                    Status::Paused | Status::Cancelled | Status::Failed
+                                ))
+                    });
+                let first = it.next().ok_or(if resuming {
+                    "No interrupted task to retry."
+                } else if changing {
+                    "Nothing is running."
+                } else {
+                    "There are no matching tasks yet."
+                })?;
+                if changing && it.next().is_some() {
+                    return Err("Which task? Say list tasks, then use its number.".into());
+                }
+                (first.id, agent)
+            }
+        };
+        let job = self.select(Some(id), false)?;
+        if job.role == Role::Talk || agent && job.role != Role::Agent {
+            return Err("That number doesn't identify a matching task. Say show agents.".into());
+        }
+        Ok(job)
+    }
+
+    fn task_action(&mut self, id: u64, action: &str) -> Result<Reply> {
+        let job = self.select(Some(id), false)?;
+        match action {
+            "stop" | "pause" | "cancel" => {
+                let pause = action == "pause";
+                let terminal = job.role == Role::Terminal;
+                if !(pause && job.status == Status::Paused) {
+                    self.cancel(id, pause)?;
+                }
+                let state = if pause && !terminal {
+                    "Paused."
+                } else {
+                    "Stop requested."
+                };
+                Ok(Reply::new(Card::Task, format!("Task {id}. {state}")))
+            }
+            "read" | "show" | "review" => {
+                if job.role == Role::Terminal && job.status == Status::Running && action != "review"
+                {
+                    return if action == "read" {
+                        self.running_output(job, true)
+                    } else {
+                        self.watched(job)
+                    };
+                }
+                let data = if action == "review" {
+                    if job.evidence.is_empty() {
+                        "No evidence recorded yet.".to_owned()
+                    } else {
+                        job.evidence.join(". ")
+                    }
+                } else {
+                    job.result.clone()
+                };
+                Ok(Reply::new(
+                    Card::Task,
+                    format!("{} {data}", Self::describe_job(job)),
+                ))
+            }
+            _ => {
+                if board::active(&job.status) {
+                    return Err("The task is still active. Say show tasks.".into());
+                }
+                if job.status == Status::Unconfirmed {
+                    return Err(
+                        "The previous outcome is uncertain. Check it before starting a new task."
+                            .into(),
+                    );
+                }
+                if let Some(skill) = job.skill.clone() {
+                    return self.review_saved_skill(skill, &job.goal.clone());
+                }
+                let mut next = job.clone();
+                next.parent = None;
+                self.start(next, None, String::new())
+            }
+        }
+    }
+
+    pub(super) fn tasks(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
+        let polite = commands::polite(line);
+        let agents = ["agents", "subagents", "sub agents"];
+        if let Some(list) = suffix(polite, &["show ", "list ", "show me "]) {
+            let list = suffix(list, &["my ", "the ", "all "]).unwrap_or(list);
+            let rest = suffix(list, &["running ", "active "]);
+            let what = rest.unwrap_or(list);
+            if what == "tasks" || agents.contains(&what) {
+                return self
+                    .open_tasks(what != "tasks", rest.is_some(), None)
+                    .map(Some);
+            }
+        }
+        match polite {
+            "what are you working on" | "task status" | "what are you doing" | "status" => {
+                return self.open_tasks(false, true, None).map(Some);
+            }
+            "more tasks" | "show more tasks" | "more agents" | "show more agents"
+            | "next tasks" | "next agents" => return self.page_tasks(Some(true)).map(Some),
+            "previous tasks" | "previous agents" => return self.page_tasks(Some(false)).map(Some),
+            "compare their results"
+            | "compare the two results"
+            | "read both results"
+            | "read both agents" => return self.compare_agents().map(Some),
+            _ => {}
+        }
+        if let Some(request) = goals::launch(line, raw)? {
+            return match request {
+                Launch::One { goal, local } => {
+                    let r = self.launch_agent(&goal, local)?;
+                    self.task_board = None;
+                    Ok(Some(r))
+                }
+                Launch::Pair { goals, local } => self.launch_pair(goals, local).map(Some),
+            };
+        }
+        if let Some(r) = self.result_command(polite)? {
+            return Ok(Some(r));
+        }
+        let steering = if let Some(goal) =
+            suffix(line, &["do this instead ", "do that instead ", "instead "])
+        {
+            Some((Target::Latest { agent: true }, goal))
+        } else if let Some(s) = suffix(line, &["tell ", "steer ", "redirect ", "ask "])
+            && let Some((who, goal)) = s.split_once(" to ")
+            && let Some(t) = target(who)?
+        {
+            Some((t, goal))
+        } else {
+            None
+        };
+        if let Some((selection, goal)) = steering {
+            let job = self.resolve_task(selection, "steer")?;
+            let id = job.id;
+            let goal = recall::spoken_tail(raw, goal);
+            let result = if line.starts_with("ask ")
+                && matches!(job.status, Status::Finished | Status::Failed)
+            {
+                self.explain_results(&[id], &goal)?
+            } else {
+                self.steer(id, &goal)?
+            };
+            self.picked(id);
+            return Ok(Some(result));
+        }
+        if let Some((action, object)) = command(polite)
+            && let Some(t) = target(object)?
+        {
+            let id = self.resolve_task(t, action)?.id;
+            let result = self.task_action(id, action)?;
+            self.picked(id);
+            return Ok(Some(result));
+        }
+        Ok(None)
+    }
+    fn steer(&mut self, id: u64, goal: &str) -> Result<Reply> {
+        let mut job = self.select(Some(id), true)?.clone();
+        if job.role == Role::Terminal {
+            return Err("Stop this process before asking for a different command".into());
+        }
+        if !job.result_inputs.is_empty() {
+            return Err("Choose the original task for a new question.".into());
+        }
+        if job.memory_source.is_some() {
+            return Err("Stop the task and choose the memory again to change its goal.".into());
+        }
+        if job.skill.is_some() {
+            return Err("Stop this task, then say use saved skill and give the new goal.".into());
+        }
+        if job.status == Status::Paused {
+            job.parent = None;
+        } else {
+            self.halt(job.id, true, true)?;
+        }
+        job.goal = goal.into();
+        let parent = job.parent;
+        let result = self.start(job, None, String::new());
+        if let Err(e) = &result
+            && let Some(owner) = parent
+        {
+            self.settle(owner, false, e.to_string())?;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -203,6 +203,14 @@ impl Harness {
         let Some(pages) = self.readback.as_mut() else {
             return Ok(Some(Reply::new(Card::Caption, "Nothing to repeat yet.")));
         };
+        if matches!(pages.source.view, View::Tasks(_)) {
+            let next = match dir {
+                Move::Next => Some(true),
+                Move::Previous => Some(false),
+                Move::Repeat => None,
+            };
+            return self.page_tasks(next).map(Some);
+        }
         if matches!(pages.source.view, View::Controls(_)) {
             let page = match dir {
                 Move::Repeat => self.desktop.repeat_controls(),

@@ -35,9 +35,23 @@ const PHRASES: [&str; 19] = [
     "Just a moment.",
 ];
 
+const TASKS: &[&str] = &[
+    "Read the first agent.",
+    "Read task twenty three.",
+    "Redirect the first agent to find Canary.",
+    "Read that back.",
+    "I read the letter yesterday.",
+    "We need to feed the cat.",
+    "Did you read my message?",
+    "Show my agents.",
+    "Stop the second agent.",
+];
+
 fn normal(text: &str) -> String {
     text.to_ascii_lowercase()
         .replace("fifty", "50")
+        .replace("twenty three", "23")
+        .replace("twenty-three", "23")
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect()
@@ -119,6 +133,12 @@ fn main() -> Result<()> {
             std::env::args_os().skip(3).map(PathBuf::from).collect(),
         );
     }
+    let phrases = if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--agents"))
+    {
+        TASKS
+    } else {
+        &PHRASES[..]
+    };
     let mut synth = Synth::new(&root.join("kokoro"), 0)?;
     let recognizer = speech::load(&root.join("parakeet.pack"))?;
     let mut vad = VoiceDetector::load(&root.join(vad::MODEL_FILE))?;
@@ -131,7 +151,7 @@ fn main() -> Result<()> {
     );
     for (index, voice) in VOICES.iter().enumerate() {
         let mut counts = [0; 3];
-        for phrase in PHRASES {
+        for &phrase in phrases {
             let t = Instant::now();
             let audio = synth.render(phrase, index, 100)?;
             let render = t.elapsed().as_micros();
@@ -187,10 +207,10 @@ fn main() -> Result<()> {
         }
         eprintln!(
             "{voice} exact raw, padded, segmented {counts:?} of {}",
-            PHRASES.len()
+            phrases.len()
         );
     }
-    eprintln!("All voices {totals:?} of {}", PHRASES.len() * VOICES.len());
+    eprintln!("All voices {totals:?} of {}", phrases.len() * VOICES.len());
     eprintln!("Identical preview waveforms {matched}");
     if timings.is_empty() {
         return Err("No single utterances detected".into());

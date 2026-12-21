@@ -1,0 +1,117 @@
+//! A follow-up on completed work is a new local, text-only agent. Output
+//! stays out of chat history, memory, cloud requests and tool selection.
+use super::*;
+
+impl Harness {
+    pub(super) fn result_command(&mut self, line: &str) -> Result<Option<Reply>> {
+        if matches!(
+            line,
+            "summarize both results"
+                | "summarise both results"
+                | "summarize their results"
+                | "explain both results"
+        ) {
+            let ids = self.agent_pair()?.map(|j| j.id);
+            return self
+                .explain_results(&ids, "What do the two task results show?")
+                .map(Some);
+        }
+        let target_phrase =
+            if let Some(task) = suffix(line, &["explain ", "summarize ", "summarise "]) {
+                task
+            } else if let Some(task) = line
+                .strip_prefix("why did ")
+                .and_then(|s| s.strip_suffix(" fail"))
+            {
+                task
+            } else {
+                return Ok(None);
+            };
+        // Leave ordinary "explain it" follow-ups to conversation.
+        if !target_phrase
+            .split_whitespace()
+            .any(|w| matches!(w, "task" | "agent" | "subagent"))
+        {
+            return Ok(None);
+        }
+        let Some(which) = target(target_phrase)? else {
+            return Ok(None);
+        };
+        let job = self.resolve_task(which, "read")?;
+        let question = if line.starts_with("why did ") {
+            "Why did this task fail? Give the reason in its output."
+        } else {
+            "What does the task result mean?"
+        };
+        let id = job.id;
+        let r = self.explain_results(&[id], question)?;
+        self.picked(id);
+        Ok(Some(r))
+    }
+
+    pub(super) fn explain_results(&mut self, ids: &[u64], question: &str) -> Result<Reply> {
+        if !(1..=2).contains(&ids.len()) || question.len() > 512 || sensitive(&normal(question)) {
+            return Err("Choose one or two tasks and ask a short question.".into());
+        }
+        let mut inputs = Vec::new();
+        let mut lines = Vec::new();
+        for &id in ids {
+            let job = self.select(Some(id), false)?;
+            if job.role == Role::Talk
+                || !matches!(job.status, Status::Finished | Status::Failed)
+                || job.result.trim().is_empty()
+            {
+                return Err(format!("Task {id} has no final result to explain yet.").into());
+            }
+            if job.memory_source.is_some() || job.skill.is_some() {
+                return Err("Ask about the original memory or saved skill directly.".into());
+            }
+            if sensitive(&normal(&job.result))
+                || self.providers.contains_key(&job.result)
+                || sensitive(&normal(&job.goal))
+                || self.providers.contains_key(&job.goal)
+            {
+                return Err("This task may contain credentials. Check it privately.".into());
+            }
+            let result = job.result.trim();
+            let limit = if ids.len() == 2 { 800 } else { 1700 };
+            let text = if result.len() <= limit {
+                result.to_owned()
+            } else {
+                let start = result.ceil_char_boundary(result.len() - limit);
+                format!("Last part only: …{}", &result[start..])
+            };
+            let state = if job.status == Status::Finished {
+                "finished"
+            } else {
+                "failed"
+            };
+            // A file path in the original request describes the container.
+            // It is not evidence about the object described by the result.
+            // Give the reader just the output. Keep the source ID and
+            // attempt available separately on the evidence card.
+            lines.push(format!("Task {id} ({state}) returned {text:?}."));
+            inputs.push((id, job.run));
+        }
+        let context = lines.join("\n");
+        if context.len() > 2600 {
+            return Err("That output is too long. Say read task and its number.".into());
+        }
+        let target = ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let id = self.profile().next_id;
+        let mut r = self.create_job(
+            question,
+            Role::Agent,
+            None,
+            context,
+            JobInput::Results(inputs),
+        )?;
+        r.text = format!("Task {id}. Reviewing {target} locally.");
+        r.spoken = r.text.clone();
+        Ok(r)
+    }
+}

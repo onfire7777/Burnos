@@ -376,10 +376,18 @@ impl App {
         }
         if Instant::now() >= self.refresh_output
             && let Some(reply) = self.reply.as_mut()
-            && matches!(reply.view, crate::harness::View::Process { .. })
+            && matches!(
+                reply.view,
+                crate::harness::View::Process { .. } | crate::harness::View::Tasks(_)
+            )
         {
             self.refresh_output = Instant::now() + Duration::from_millis(250);
-            if !self.h.refresh_process(reply) {
+            let visible = if matches!(reply.view, crate::harness::View::Tasks(_)) {
+                self.h.refresh_tasks(reply)
+            } else {
+                self.h.refresh_process(reply)
+            };
+            if !visible {
                 self.reply = None;
             }
         }

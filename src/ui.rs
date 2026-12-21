@@ -628,6 +628,43 @@ pub fn preview(dir: &Path) -> Result<()> {
         let mut r = Reply::new(card, text);
         use crate::{harness::ModelRow, models::Selection};
         r.view = match card {
+            Card::Task => {
+                use crate::{
+                    harness::{TaskPage, TaskRow},
+                    store::Status,
+                };
+                View::Tasks(TaskPage {
+                    title: "Tasks",
+                    first: 1,
+                    total: 3,
+                    rows: vec![
+                        TaskRow {
+                            id: 12,
+                            role: "Agent",
+                            parent: None,
+                            goal: "Check the release build".into(),
+                            state: "Waiting for task 14".into(),
+                            status: Status::Waiting,
+                        },
+                        TaskRow {
+                            id: 14,
+                            role: "Terminal",
+                            parent: Some(12),
+                            goal: "cargo test --locked".into(),
+                            state: "Running".into(),
+                            status: Status::Running,
+                        },
+                        TaskRow {
+                            id: 13,
+                            role: "Agent",
+                            parent: None,
+                            goal: "Find the release notes".into(),
+                            state: "Finished".into(),
+                            status: Status::Finished,
+                        },
+                    ],
+                })
+            }
             Card::Desktop => View::Controls(crate::desktop::Controls {
                 window: "Calendar — December".into(),
                 first: 1,

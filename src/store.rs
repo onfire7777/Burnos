@@ -57,6 +57,13 @@ pub struct Job {
     pub terminal: Option<u64>,
     #[serde(default)]
     pub parent: Option<(u64, u64)>,
+    /// First task number in a pair spoken together. Neither task owns the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u64>,
+    /// Source IDs and attempts for an answer about a finished task. These
+    /// are citations only. The original output stays with its owning job.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result_inputs: Vec<(u64, u64)>,
     pub cwd: PathBuf,
     pub evidence: Vec<String>,
     /// Reference only. The reviewed skill body stays in the memory service.

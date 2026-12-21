@@ -25,7 +25,9 @@ impl Harness {
     pub(super) fn on_task_event(&mut self, event: Event, occupied: bool) -> Result<Option<Reply>> {
         let mut notice = None;
         match &event {
-            Event::Propose { id, run, .. } if occupied && self.available_for_review() => {
+            Event::Propose { id, run, .. }
+                if (occupied || self.has_pending()) && self.available_for_review() =>
+            {
                 if let Some(job) = self.data().jobs.iter_mut().find(|j| {
                     j.id == *id
                         && j.run == *run
@@ -39,7 +41,7 @@ impl Harness {
                 }
                 return Ok(None);
             }
-            Event::Done { id, run, .. } if occupied => {
+            Event::Done { id, run, .. } if occupied || self.has_pending() => {
                 notice = Some((*id, *run));
             }
             _ => {}

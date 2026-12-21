@@ -34,8 +34,10 @@ pub(super) struct Providers {
 }
 
 pub(super) fn local_read(task: &str) -> bool {
-    matches!(task, "list files" | "count files")
-        || task.starts_with("find ")
+    matches!(
+        task,
+        "list files" | "list the files" | "count files" | "count the files"
+    ) || task.starts_with("find ")
         || task.starts_with("read file ")
 }
 
@@ -832,6 +834,40 @@ mod tests {
         assert_eq!(h.profile().jobs[0].status, Status::Cancelled);
         assert_eq!(h.hear("Retry task one").card, Card::Error);
         assert!(!h.busy());
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn active_cloud_agents_cannot_inherit_results_or_override_an_explicit_local_pair() -> Result<()>
+    {
+        let (c, t) = fixture(Provider::OpenAI, |mut socket| catalog(&mut socket), 1);
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        h.model = brain::Dispatcher::dormant();
+        connect(&mut h, c);
+        t.join().unwrap();
+        h.hear("Use cloud agent model one");
+        approve(&mut h);
+        assert!(h.providers.agents.is_some());
+        h.hear("Start two local agents, one to describe the sky and one to list files.");
+        assert_eq!(h.profile().jobs.len(), 2);
+        let start = Instant::now();
+        while h.profile().jobs[1].status == Status::Running {
+            h.poll();
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(h.hear("Explain task two.").card, Card::Task);
+        assert_eq!(h.profile().jobs[2].result_inputs, [(2, 1)]);
+        assert!(
+            h.profile()
+                .jobs
+                .iter()
+                .all(|j| j.provider.is_none() && j.grant.is_none())
+        );
+        h.hard_stop();
         drop(h);
         fs::remove_dir_all(dir)?;
         Ok(())

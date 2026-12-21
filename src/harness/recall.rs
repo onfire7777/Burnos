@@ -765,7 +765,7 @@ pub(super) fn sources_command(line: &str) -> bool {
     )
 }
 
-fn spoken_tail(raw: &str, fact: &str) -> String {
+pub(super) fn spoken_tail(raw: &str, fact: &str) -> String {
     // Keep original names and punctuation, including after a wake phrase.
     // Compare just the suffix from the first word. Case folding can change
     // UTF-8 byte lengths. Keep offsets in the original string.

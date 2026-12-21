@@ -119,6 +119,12 @@ impl Harness {
             }
             return Ok(None);
         }
+        // This check stays after an explicit refusal and before every
+        // inferred operation, including the terminal expert. Addressed
+        // controls and exact session commands remain available.
+        if p.conversational() {
+            return Ok(None);
+        }
         // Preserve the ordinary model's decision unless the interactive
         // expert has grounded evidence in this request or an open prompt.
         let plain = commands::polite(line);
@@ -286,6 +292,7 @@ impl Harness {
     ) -> Result<Reply> {
         // Never drop a qualifier from a job by sending only a guessed substring.
         if let Some(p) = decision
+            && !p.conversational()
             && !discussion(&normal(raw))
         {
             match p.intent {

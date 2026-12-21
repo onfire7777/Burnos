@@ -8,11 +8,11 @@ use std::{ops::Range, path::Path};
 pub const MODEL: &str = "intent.gguf";
 pub const MODEL_SHA256: &str = "263215c3cadd6e16740741a7624ab4cbb6c8e777688bd5331ecfbf5681c2f8ed";
 pub const HEAD: &str = "intent.pack";
-pub const HEAD_SHA256: &str = "d79eacf499fd59cfd265ebb9f9a8076d79494a76b495763aca36584466b3bd49";
+pub const HEAD_SHA256: &str = "f3d84ed510abdc38ba6ab5f48c71aaac2e3fac5d6f5736630b2dd1ab787cac1e";
 const D: usize = 384;
 const WIDTH: usize = D + 1;
 const MAX_PIECES: usize = 96;
-const MAGIC: &[u8] = b"BurnOS spoken intent\x01";
+const MAGIC: &[u8] = b"BurnOS spoken intent\x02";
 const BIAS: f32 = 0.15;
 const TAGS: usize = 3;
 const BANKS: usize = 7;
@@ -63,6 +63,8 @@ const GENERAL: usize = Intent::RunConsole as usize;
 pub struct Prediction {
     pub intent: Intent,
     pub score: f32,
+    /// Separate speech-act classifier. A high score favors conversation over a tool.
+    pub conversation: f32,
     pub runner_up: Intent,
     pub margin: f32,
     pub target: Option<String>,
@@ -71,6 +73,15 @@ pub struct Prediction {
     // A second pass over each original span runs on the speech worker.
     // Subgoals are never recursively expanded.
     pub(crate) workers: Vec<Prediction>,
+}
+
+impl Prediction {
+    /// Both the precise intent path and the broad task fallback must
+    /// agree that this turn is a request for an operation. These are
+    /// fitted scores, not probabilities or permission to act.
+    pub(crate) fn conversational(&self) -> bool {
+        self.conversation >= 0.55
+    }
 }
 
 fn normalize(v: &mut [f32]) {
@@ -153,7 +164,7 @@ fn encoder(path: &Path) -> Result<EmbeddingModel> {
 }
 
 fn weight_count() -> usize {
-    WIDTH * (INTENTS.len() + BANKS * TAGS)
+    WIDTH * (INTENTS.len() + BANKS * TAGS + 1)
 }
 
 fn unpack(bytes: &[u8]) -> Result<Vec<f32>> {
@@ -237,7 +248,8 @@ impl Router {
             return None;
         }
         let mut p = self.predict(bare.unwrap_or(raw.trim()))?;
-        if matches!(p.intent, Intent::Delegate | Intent::Pair)
+        if !p.conversational()
+            && matches!(p.intent, Intent::Delegate | Intent::Pair)
             && p.score >= 0.32
             && p.margin >= 0.07
         {
@@ -259,8 +271,10 @@ impl Router {
     }
     fn infer(&self, line: &str) -> Result<Prediction> {
         let Features { sentence, words } = features(&self.encoder, line)?;
-        let (heads, tags) = self.weights.split_at(INTENTS.len() * WIDTH);
+        let (heads, rest) = self.weights.split_at(INTENTS.len() * WIDTH);
+        let (tags, dialogue) = rest.split_at(BANKS * TAGS * WIDTH);
         let dot = |v: &[f32], w: &[f32]| v.iter().zip(w).map(|(x, y)| x * y).sum::<f32>();
+        let conversation = dot(&sentence, dialogue);
         let mut scores = INTENTS
             .iter()
             .copied()
@@ -296,6 +310,7 @@ impl Router {
                 intent,
                 score,
                 runner_up,
+                conversation,
                 margin: score - next,
                 target: field(1),
                 value: field(2),

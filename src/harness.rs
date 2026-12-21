@@ -2371,6 +2371,9 @@ impl Harness {
         if let Some(reply) = self.voice_preference(line, raw)? {
             return Ok(reply);
         }
+        if let Some(answer) = self.name_follow_up(line)? {
+            return Ok(answer);
+        }
         if let Some(q) = personal::Question::parse(line) {
             return self.ask_personal(q);
         }

@@ -1228,3 +1228,39 @@ fn earlier_answer_uses_a_source_without_asking_the_model_or_learning_from_it() -
     assert!(h.profile().jobs.is_empty() && h.profile().history.is_empty());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires BURNOS_MODELS, BURNOS_QWEN and BURNOS_TEST_MEMORY"]
+fn spoken_conversation_switches_to_a_worker_without_turning_advice_into_a_task() -> Result<()> {
+    let dir = ProfileDir::fresh("mixed-voice")?;
+    let mut h = dir.open(std::env::var("BURNOS_QWEN")?.into())?;
+    let mut say = voice_loop()?;
+    let response = say(&mut h, "My telescope is named Comet.")?;
+    assert_eq!(response.card, Card::Caption, "{response:?}");
+    assert!(!response.spoken.is_empty() && !h.has_pending());
+    say(&mut h, "New conversation.")?;
+    let answer = say(&mut h, "Suggest a case for the telescope.")?;
+    assert_eq!(answer.card, Card::Caption, "{answer:?}");
+    assert!(!answer.spoken.is_empty() && !h.has_pending());
+    let turns = &h.profile().jobs;
+    assert_eq!(turns.len(), 2);
+    assert!(turns.iter().all(
+        |j| j.role == burnos::store::Role::Talk && j.status == burnos::store::Status::Finished
+    ));
+    let follow_up = say(&mut h, "What is it called?")?;
+    assert!(
+        follow_up.text.to_lowercase().contains("comet"),
+        "{follow_up:?}"
+    );
+    let citations = say(&mut h, "Show sources.")?;
+    assert!(citations.text.contains("Source "), "{citations:?}");
+    let worker = say(&mut h, "Can you get another agent to list the files?")?;
+    assert!(worker.text.contains("This folder is empty."), "{worker:?}");
+    let action = say(&mut h, "Open Discord.")?;
+    assert!(action.text.contains("Preview only"), "{action:?}");
+    let jobs = &h.profile().jobs;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].role, burnos::store::Role::Agent);
+    assert_eq!(jobs[2].status, burnos::store::Status::Finished);
+    Ok(())
+}

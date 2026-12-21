@@ -327,6 +327,41 @@ mod tests {
     }
     #[test]
     #[ignore = "requires packaged intent encoder and head"]
+    fn discussion_does_not_invite_a_tool_just_because_its_topic_matches() -> Result<()> {
+        let dir = crate::store::fixture();
+        let models = PathBuf::from(std::env::var_os("BURNOS_MODELS").ok_or("BURNOS_MODELS")?);
+        let mut h = Harness::open(
+            &dir,
+            models.join("missing"),
+            None,
+            Desktop::new(Detached, false).with_launcher(fake),
+        )?;
+        // The intent head alone selects work, click, launch, test, delegate
+        // and file search for these questions and statements.
+        for line in [
+            "My telescope is named Comet.",
+            "Suggest a case for the telescope.",
+            "My favorite camera is a Nikon.",
+            "I could use some help coming up with a name for a song.",
+            "My name is Test.",
+            "What's the best way to get through this essay?",
+            "I need a recommendation for a laptop.",
+            "Why does orange juice taste bad after brushing your teeth?",
+        ] {
+            let r = h.hear(line);
+            assert_eq!(r.card, Card::Caption, "{line} {r:?}");
+            assert!(h.talking() && !h.has_pending(), "{line} {r:?}");
+            h.hard_stop();
+        }
+        assert!(h.profile().jobs.iter().all(|j| j.role == Role::Talk));
+        assert!(h.replay_router.get().is_some_and(Option::is_some));
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires packaged intent encoder and head"]
     fn learned_goals_reach_the_launcher_workspace_and_two_workers() -> Result<()> {
         let dir = crate::store::fixture();
         let models = PathBuf::from(std::env::var_os("BURNOS_MODELS").ok_or("BURNOS_MODELS")?);

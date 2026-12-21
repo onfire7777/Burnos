@@ -1,4 +1,4 @@
-//! Offline fit of two linear probes on MiniLM. Training uses only the
+//! Offline fit of linear probes on MiniLM. Training uses only the
 //! published synthetic corpus. The application never retrains on speech.
 use super::*;
 use std::{collections::HashSet, fs};
@@ -100,6 +100,8 @@ pub fn fit(path: &Path, corpus: &str) -> Result<(Router, usize)> {
     let mut classes = Ridge::new(GENERAL);
     let mut specialist = Ridge::new(INTENTS.len() - GENERAL + 1);
     let mut extra = false;
+    let mut dialogue_only = false;
+    let mut dialogue = Ridge::new(2);
     let mut slots = (0..BANKS).map(|_| Ridge::new(TAGS)).collect::<Vec<_>>();
     let mut used = HashSet::new();
     let mut counts = vec![0; INTENTS.len()];
@@ -110,6 +112,10 @@ pub fn fit(path: &Path, corpus: &str) -> Result<(Router, usize)> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
         let (name, samples) = row.split_once(':').ok_or("Missing intent label")?;
+        if name == "@dialogue" {
+            dialogue_only = true;
+            continue;
+        }
         if name == "@console" {
             extra = true;
             continue;
@@ -138,6 +144,15 @@ pub fn fit(path: &Path, corpus: &str) -> Result<(Router, usize)> {
                 return Err(format!("Duplicate training sentence {line}").into());
             }
             let f = features(&m, &line).map_err(|e| format!("{e} in {line}"))?;
+            // Only the general classifier and actual console requests carry
+            // speech-act labels. Extra console negatives may be other actions.
+            if !extra || label >= GENERAL || dialogue_only {
+                let chat = matches!(INTENTS[label], Intent::Talk | Intent::Discuss);
+                dialogue.add(&f.sentence, usize::from(!chat), 1.);
+            }
+            if dialogue_only {
+                continue;
+            }
             // All general examples are negatives for the terminal expert.
             // Its extra negatives affect only its own fit.
             specialist.add(
@@ -175,6 +190,7 @@ pub fn fit(path: &Path, corpus: &str) -> Result<(Router, usize)> {
     for head in slots {
         weights.extend(head.solve(0.21));
     }
+    weights.extend_from_slice(&dialogue.solve(0.35)[..WIDTH]);
     Ok((
         Router {
             encoder: m,

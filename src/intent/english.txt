@@ -159,3 +159,65 @@ RunConsole: could you run [@shellbin] so I can respond to it | start [@shellbin]
 ConsoleAsk: walk me through the menu being shown | tell me about the choices that terminal is presenting | go through those options in the console with me | which selections are offered by this terminal menu | explain my options at the prompt | help me understand this console output | explain the output in terminal [two] | please explain that terminal output in simple terms
 ConsoleClose: send the end of file to that program | send an EOF to this terminal please | send an end of file to the prompt | finish writing to this program | end the terminal input stream | tell the console to finish reading | I'm ready to close the input now | send the console its end of file signal
 Talk: describe the options available to me | I'm done with work today | help me with my assignment | take a look at my screen | what does that option mean | go to the next page | what's highlighted right now | what is in my selection | open project blue | I'll respond to that later | respond to my email
+
+# Conversation vs action. Additional examples after this marker are only
+# used to learn whether a turn is addressed to a tool. Vary the topic, the
+# speaker and the goal independently. No user's voice or history is used.
+@dialogue:
+@hobby: camera | guitar | computer | bicycle | phone | dog | painting | robot | collection | garden | car | new account
+@nickname: Pebble | Saturn | Hazel | Jellybean | Zephyr | Evergreen | Paper Kite | Galaxy | Green Tea
+@product: headphones | a camera bag | a menu | a keyboard | something for my desk | a name | a project | a new tool | an app
+@interest: writing | photography | science fiction | software development | stargazing | baking | playing music | shell scripts | the piano | AI | medicine
+@companion: cat | dog | friend | coworker | partner | roommate | son | niece | sister | uncle
+Talk: my @hobby is called Storm | my @hobby is named Max | I recently bought a @hobby | I have a really nice @hobby | my @hobby is broken | what should I do with my @hobby | any ideas for my @hobby
+Talk: my name is @nickname | we decided to call it @nickname | I chose the name @nickname for my last project | his nickname is @nickname | my favorite color is @nickname | the name of my bird is @nickname | I live close to @nickname
+Talk: my @companion is called Tony | my @companion really likes green | my @companion is a bit under the weather today | what is the name of my @companion | guess what my @companion did
+Talk: recommend @product for me | I'm looking for advice on @product | suggest @product for a friend | what do you think of @product | I'm trying to choose @product | can you recommend @product for traveling
+Talk: I love @interest | I'm into @interest | how can I learn about @interest | give me some ideas for @interest | I need help figuring out @interest | my favorite hobby is @interest
+Talk: my middle name is Violet | my favorite project was a video game | I bought a telescope | my favorite code editor is Helix | I prefer to use Linux | my computer is a Mac | I've been working on my homework | I wrote that on my phone | I didn't bring my glasses | it's a pretty good day today | I normally use a darker theme | I worked on code all evening
+Talk: suggest a durable cover for my tablet | give me a few suggestions for a carry bag | suggest a route for the ride | help me pick a present | I want some advice on my resume | what makes a good project name | suggest a book for the plane | do you have any suggestions | help me decide on a title | give an example test case | can you think of a nice gift for my brother
+Talk: what year was that | I was thinking about my next job | respond to my question | tell me more about it | what's it called again | what do you think I should do next | what were you just saying | why is that | how does that compare to the first idea | I like that way better | that's not what I asked for | did you hear what I said | you're repeating what I say | do you understand my question
+Discuss: my favorite app is @app | I like the design of @app | yesterday I was having trouble with @app | I just learned how to use @app | tell me about using @app
+Discuss: give me a sample command | can you describe the settings | how do I use agents safely | why do you keep asking me to choose files | tell me the difference between a process and a task | if I open it will I lose anything | I asked my friend to open their email | what would you do with a new workspace | is a terminal necessary | what does the program do in general
+Work: create a document for my @hobby | find details of my @hobby in this project | look in the repo for my @hobby | write the details of my @hobby to a new file
+Work: use the workspace to look up @nickname | change the text in the file to @nickname | edit the project name to @nickname | create a note containing @nickname | check whether a file called @nickname exists
+Work: read the last report and suggest a better title | what does this program do according to our docs | suggest a better name for this script based on the code | I need my files organized | the app crashes please fix it | my code is broken can you debug it | tell me which files in this directory I can use | give me a summary of the repository | the program is broken check the logs | look through the test suite to see what is missing | can you create a project plan and save it in a file
+SearchWeb: look up a review of @product online | use the browser to find @product | search the web for a tutorial on @interest
+Launch: get me into @app | bring @app to the front | start up @app so I can use it
+Save: save the fact my @hobby is blue | remember I love @interest
+Recall: what have I told you about my @hobby | look in your memory for @nickname
+@utility: Mail | Calculator | Spotify | Firefox | Microsoft Teams | Zoom | Discord | Music | Messages | Maps | Epic Games | Finder | System Preferences | Xcode
+Launch: please open @utility | let's go back into @utility | I was hoping you could launch @utility | can you switch me over to @utility | open up @utility | bring me back to @utility
+Discuss: @utility is my usual choice | I have @utility on my computer | how do you start @utility | they asked to open @utility
+@creative: a story | an essay | a brand | a song | a game | a business | a school project | a podcast | my app idea
+Talk: can you think of a name for @creative | I could use help coming up with ideas for @creative | I need a title for @creative | what is a good name for @creative
+@object: telescope | toolbox | camera | tripod | phone | amplifier | keyboard | laptop | tablet | violin | guitar | passport
+Talk: help me choose a bag for the @object | can you suggest accessories for a @object | I want some buying advice about a @object | what case should I get for my @object
+Work: suggest a change to improve the code in this folder | please fix the application I just showed you | I need my computer files sorted | the build is broken figure out what happened | check the test output for problems | my repository needs a new readme | look at the program and suggest changes | find the implementation of my camera handling | fix my script before pushing it | can you change the text in my file | check the name of this codebase | can you read my code and tell me what it's doing
+Result: has the other worker got an answer yet | what did my subagent return | read the latest progress of the assistant
+Recall: is there anything you remember about my @companion | check what you saved about my @companion
+Test: I want the tests checked | start all the project tests | run unit tests to see which ones fail | check if my tests broke
+@riddle: avoid delays | get to work faster | stop worrying | improve my speech | grow vegetables | pick a college | make coffee | drive on ice | keep my desk clean | finish a paper | get this project done
+@event: found a better job | broke my glasses | did really well on my test | went to the market | started work | passed my exam | met someone new | got home | attended a wedding | thought of you | moved to a different city | missed the bus
+@wonder: a hot air balloon float | coffee make people sleepy | a guitar go out of tune | a cat purr | metal feel colder than wood | the moon glow | our food taste so good | time move forward | my dog chase his tail | the sun look so small | a plane stay up | an apple turn brown
+@feeling: tired | bored | excited | frustrated | happy | nervous | exhausted | hungry | lost | sleepy | embarrassed
+@learn: gardening | making music | running | fixing a computer | nutrition | art | building software | a business | politics | using a browser | cooking | writing a paper
+Talk: why does @wonder | tell me why @wonder | how does @wonder
+Talk: what's the best way to @riddle | how should I @riddle | I would like some advice on how to @riddle | do you know a good way to @riddle
+Talk: I @event earlier today | guess what I @event | the last time I @event was yesterday | it's great because I @event
+Talk: I'm too @feeling to work | well now I'm @feeling | I feel @feeling today | I'm so @feeling
+Talk: I want to learn more about @learn | what do you know about @learn | can we talk about @learn for a minute | I'd like to improve at @learn
+Talk: what's the weather like in the spring | why is everyone always in a rush | I just started a new job | I have some big news for you | I'm thinking about going to the store | I got my first job at a restaurant | I never thought I would have to do that | I bought a tiny red car | does that remind you of anything | what does this word mean | I want to go outside | that's not working out for me | can you help me think through something | what should I do if my laptop won't charge | I just remembered what we talked about | can you give me some feedback
+@computerissue: builds are failing | startup is slow | the app won't open | the screen is black | my computer is frozen | the tests are down | the page won't load
+Work: @computerissue please investigate the logs | please check why @computerissue | @computerissue find the issue in the project | @computerissue look at my screen and tell me what to do
+@filekind: report | checklist | reference sheet | text document | file | note | markdown file | folder | config | script
+@place: workspace | development directory | project | source tree | documents folder | downloads | test folder | pictures folder
+Work: I need a @filekind called Red | make me a @filekind named keys | could you write a @filekind to disk | I want to create a @filekind in my project | create a new @filekind with the title Winter
+Work: my @place needs cleanup | can you organize the @place | I need the @place sorted by name | review my @place and tell me what it contains | what is in my @place right now
+Read: can you show me the content of @file | I need to know what @file says | tell me what's written in @file
+Work: inspect the code and put the findings in a file | make a new directory for the app | write my name to the file I asked for | my tasks need to be checked | save the report as a document | tell me where we keep the configuration in this repo | can you set up a folder for the app | my tests are failing please investigate | let's fix the problem in this code
+@document: forest.md | data.csv | receipts.txt | diagram.svg | file.rs | New Project.docx | blue.json | lessons.txt | summer.html | Plans
+Work: make a blank file named @document | can we create @document | add a file called @document in this project | I need you to create @document | make a new document called @document | can you write some text into @document | please create a text file named @document
+Help: tell me what kinds of things you can help me do | what kinds of things are you capable of | what else are you able to help with | how could you help me today
+Talk: my house is white | I drive a minivan | my coffee mug is yellow | I wear a purple scarf | I have a pair of blue boots | the shoes I ordered are red | my eyes are brown | my pen is navy blue | our truck is green | my backpack is red | we own a white SUV | the van is silver | my wallet is brown
+Talk: I'd like to know how to @riddle | I want to learn how to @riddle | how do I get better at @learn

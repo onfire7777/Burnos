@@ -82,7 +82,7 @@ fn read_goal(goal: &str, p: &Prediction) -> Option<LocalRead> {
     if let Some(r) = literal_read(&line, goal) {
         return Some(r);
     }
-    if p.score < 0.30 || p.margin < 0.055 {
+    if p.conversational() || p.score < 0.30 || p.margin < 0.055 {
         return None;
     }
     Some(match p.intent {
@@ -105,7 +105,9 @@ impl Harness {
         }
         // Generative work (e.g. brainstorming) can be completed without
         // forcing a call. Operational work must first produce evidence.
-        if matches!(p.intent, I::Talk | I::Discuss) && p.score >= 0.32 || discussion(&normal(goal))
+        if p.conversational()
+            || matches!(p.intent, I::Talk | I::Discuss) && p.score >= 0.32
+            || discussion(&normal(goal))
         {
             return if local {
                 self.new_job(goal, Role::Agent, None, String::new())

@@ -167,19 +167,24 @@ impl Question {
             return None;
         }
         let root = format!("my {topic}");
-        let mut starts = vec![
-            format!("{root} is "),
-            format!("{root} was "),
-            format!("{root} are "),
-        ];
-        if has_name {
-            starts.extend([
+        let starts = if has_name {
+            vec![
+                format!("{root} is named "),
+                format!("{root} is called "),
+                format!("{root} was named "),
+                format!("{root} was called "),
                 format!("{root}s name is "),
                 format!("{root} name is "),
                 format!("i named {root} "),
                 format!("i call {root} "),
-            ]);
-        }
+            ]
+        } else {
+            vec![
+                format!("{root} is "),
+                format!("{root} was "),
+                format!("{root} are "),
+            ]
+        };
         Some(Self {
             topic: root,
             preference: false,
@@ -290,6 +295,11 @@ mod tests {
                 "What's my dog's name?",
                 "My dog's name is Saffron.",
                 "My dog is not Luna.",
+            ),
+            (
+                "What is my dog called?",
+                "My dog is named Amber.",
+                "My dog is brown.",
             ),
             (
                 "What colour is my notebook?",

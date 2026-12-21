@@ -41,10 +41,14 @@ pub struct Usage {
 struct State {
     usage: Option<Usage>,
     watch: RefillWatch,
+    /// The exact quoted statements from the last completed local prompt.
+    excerpts: Vec<String>,
+    conversation: u64,
 }
 pub(crate) struct Lease {
     cached: Weak<Mutex<Option<Saved>>>,
     state: Weak<Mutex<State>>,
+    conversation: u64,
     pub(super) earlier: Vec<Dialogue>,
     pub(super) focus: String,
     pub(super) goal: String,
@@ -56,6 +60,7 @@ impl Window {
         Lease {
             cached: Arc::downgrade(&self.cached),
             state: Arc::downgrade(&self.state),
+            conversation: 0,
             earlier: vec![],
             focus: self.focus.clone(),
             goal: String::new(),
@@ -64,6 +69,7 @@ impl Window {
     }
     pub fn for_chat(&self, p: &Profile, goal: &str) -> Lease {
         let mut lease = self.lease();
+        lease.conversation = p.conversation;
         lease.target = match p.context_turns {
             0..=3 => 1024,
             4..=16 => 2048,
@@ -87,6 +93,12 @@ impl Window {
         earlier
     }
     pub fn recap(&self, p: &Profile) -> Vec<String> {
+        if let Ok(state) = self.state.lock()
+            && state.conversation == p.conversation
+            && !state.excerpts.is_empty()
+        {
+            return state.excerpts.iter().rev().cloned().collect();
+        }
         let earlier = self.earlier(p);
         let mut lines = super::pressure::recap(earlier.iter(), "", &self.focus);
         lines.reverse();
@@ -166,7 +178,7 @@ impl Lease {
             matches!(state.watch.gate(used, threshold, hard), RefillGate::Compact)
         }
     }
-    pub(super) fn report(&self, usage: Usage) {
+    pub(super) fn report(&self, usage: Usage, excerpts: Vec<String>) {
         if let Some(state) = self.state.upgrade()
             && let Ok(mut state) = state.lock()
         {
@@ -177,6 +189,8 @@ impl Lease {
                     state.watch.note_reading(usage.tokens, threshold)
                 }
             }
+            state.excerpts = excerpts;
+            state.conversation = self.conversation;
             state.usage = Some(usage)
         }
     }
@@ -218,15 +232,26 @@ impl Lease {
         let Some(slot) = self.cached.upgrade() else {
             return;
         };
-        let keep = ids.len() / BLOCK * BLOCK;
+        // A long prompt can still share its beginning with the next turn.
+        // Truncating only the length retains allocations for the entire
+        // decode, so bound *capacity* too before leasing the rows again.
         let bytes_per_row =
             kv.iter().map(|c| c.k_width() + c.v_width()).sum::<usize>() * size_of::<f32>();
-        if keep <= BLOCK
-            || keep > MAX_TOKENS
-            || bytes_per_row.saturating_mul(keep) > MAX_ROWS_BYTES
-            || !truncate(&mut kv, keep)
-        {
+        let row_limit = MAX_ROWS_BYTES.checked_div(bytes_per_row).unwrap_or(0);
+        let keep = ids.len().min(MAX_TOKENS).min(row_limit) / BLOCK * BLOCK;
+        if keep <= BLOCK || !truncate(&mut kv, keep) {
             return;
+        }
+        let allocated =
+            |layers: &[KvCache]| layers.iter().map(KvCache::allocated_bytes).sum::<usize>();
+        if allocated(&kv) > MAX_ROWS_BYTES {
+            for layer in &mut kv {
+                layer.k.shrink_to(0);
+                layer.v.shrink_to(0);
+            }
+            if allocated(&kv) > MAX_ROWS_BYTES {
+                return;
+            }
         }
         ids.truncate(keep);
         if let Ok(mut value) = slot.lock() {
@@ -241,6 +266,73 @@ impl Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlong_prompt_keeps_a_whole_bounded_prefix_and_reports_only_actual_excerpts() {
+        let mut window = Window::default();
+        let p = Profile::default();
+        let lease = window.for_chat(&p, "Which date?");
+        let model = Arc::new(());
+        let mut layer = KvCache::new(1, 2);
+        for i in 0..1464 {
+            layer.push(&[i as f32, 1.], &[2., 3.]).unwrap();
+        }
+        lease.save(&model, vec![7; 1340], vec![layer]);
+        let (rows, kv) = lease.take(&model, &[7; 1450], 32).unwrap();
+        assert_eq!(rows, MAX_TOKENS);
+        assert_eq!(kv[0].positions(), rows);
+        assert!(kv[0].allocated_bytes() <= MAX_ROWS_BYTES);
+        let excerpts = vec!["We meet in June.".to_string()];
+        lease.report(
+            Usage {
+                excerpts: 1,
+                ..Usage::default()
+            },
+            excerpts.clone(),
+        );
+        assert_eq!(window.recap(&p), excerpts);
+        let mut other = p.clone();
+        other.new_conversation().unwrap();
+        assert!(window.recap(&other).is_empty());
+        window.clear();
+        lease.report(Usage::default(), excerpts);
+        assert!(window.recap(&p).is_empty());
+    }
+    #[test]
+    #[ignore = "requires BURNOS_QWEN"]
+    fn long_prompt_reuses_a_bounded_prefix_with_identical_logits() -> crate::Result<()> {
+        use crate::brain::{Brain, Prompt, TALK};
+        use std::time::Instant;
+        let model = Brain::load(std::path::Path::new(
+            &std::env::var_os("BURNOS_QWEN").unwrap(),
+        ))?;
+        let session = Window::default();
+        let mut lease = session.lease();
+        lease.target = 4096;
+        let text = "A red book rests on a wooden shelf in the room. ".repeat(95);
+        let prompt = Prompt::single(TALK, &text);
+        let seed = model.prefill(&prompt, 112, &|| Ok(()), Some(&lease))?;
+        assert!(seed.ids.len() > MAX_TOKENS);
+        lease.save(&model.identity, seed.ids, seed.cache);
+        let next = format!("{text} What color is the book?");
+        let prompt = Prompt::single(TALK, &next);
+        let start = Instant::now();
+        let warm = model.prefill(&prompt, 112, &|| Ok(()), Some(&lease))?;
+        let resumed = start.elapsed();
+        let used = session.usage().unwrap();
+        let start = Instant::now();
+        let cold = model.prefill(&prompt, 112, &|| Ok(()), None)?;
+        eprintln!(
+            "Long prompt {} tokens, reused {}, warm {resumed:.2?}, cold {:.2?}",
+            used.tokens,
+            used.reused,
+            start.elapsed()
+        );
+        assert!(used.reused >= BLOCK * 10);
+        assert_eq!(warm.ids, cold.ids);
+        assert!(warm.logits == cold.logits);
+        Ok(())
+    }
 
     fn small(slot: &Lease, model: &Arc<()>) {
         let mut layer = KvCache::new(1, 2);

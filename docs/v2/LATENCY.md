@@ -186,3 +186,9 @@ The [previous build](https://github.com/onfire7777/Burnos/commit/a9542ce0171672a
 | 4 | Device RGB and default | 2.76 | 15.33 | 109.10 |
 
 Mean process CPU time fell from 2.50 to 2.10 seconds, 16%. Instructions dropped about 31%. The second pair differed by less than a millisecond at startup. The 16 exported PNG cards matched byte for byte. In a separate native window check both treatments displayed the same Settings values and orb design. That visual check applies to one screen. Check different display profiles and moving between monitors separately. Windows rendering is unchanged.
+
+### Long local prompts
+
+A prompt above the previous cache cutoff discarded the conversation prefix for the next turn. The [window](../../src/brain/window.rs) now keeps the largest matching group of complete 32-token blocks up to 1,024 tokens and 192 MiB, including allocated space in the key and value buffers. It shrinks oversized buffers before putting them in the cache. “Read context summary” can report the actual quoted statements used under token pressure. A decoding retry stays within the same window.
+
+The release test `long_prompt_reuses_a_bounded_prefix_with_identical_logits` used the bundled Qwen3 0.6B decoder on Apple silicon. A second 1,220-token input reused 864 rows and had bit-identical final logits across the vocabulary. During simultaneous speech tests, prompt processing took 8.23 s with those rows and 33.11 s with only shared instructions. This single timing under contention excludes speech and decoding. The test asserts reuse and prediction equality. To compare on your machine set `BURNOS_QWEN` to the local GGUF and run `cargo test --locked --release --lib long_prompt_reuses -- --ignored --nocapture`.

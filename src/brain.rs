@@ -236,8 +236,8 @@ impl Brain {
             _ => return Err("Unknown local instruction".into()),
         };
         let (header, ids, stats) = if let Some(window) = session {
-            let (header, ids, stats) = self.fit_conversation(prompt, limit, window)?;
-            (header, ids, Some(stats))
+            let fit = self.fit_conversation(prompt, limit, window)?;
+            (fit.header, fit.ids, Some((fit.usage, fit.excerpts)))
         } else {
             let (header, ids) = self.fitted(prompt, limit)?;
             (header, ids, None)
@@ -300,9 +300,9 @@ impl Brain {
                 });
             }
         }
-        if let (Some(window), Some(mut stats)) = (session, stats) {
+        if let (Some(window), Some((mut stats, excerpts))) = (session, stats) {
             stats.reused = offset;
-            window.report(stats);
+            window.report(stats, excerpts);
         }
         Ok(Prepared { ids, cache, logits })
     }
@@ -354,7 +354,7 @@ impl Brain {
             presence_penalty: 0.4,
             ..Default::default()
         };
-        self.decode(prompt, limit, &check, None, None, Some(&sampling))?
+        self.decode(prompt, limit, &check, session, None, Some(&sampling))?
             .ok_or_else(|| "I couldn't get a reliable reply. Could you rephrase that?".into())
     }
 

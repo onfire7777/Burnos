@@ -62,13 +62,20 @@ pub(super) fn recap<'a>(
     lines.into_iter().map(|(_, _, line)| line).collect()
 }
 
+pub(super) struct Fit {
+    pub header: String,
+    pub ids: Vec<usize>,
+    pub usage: Usage,
+    pub excerpts: Vec<String>,
+}
+
 impl Brain {
     pub(super) fn fit_conversation(
         &self,
         prompt: &Prompt<'_>,
         limit: usize,
         lease: &Lease,
-    ) -> Result<(String, Vec<usize>, Usage)> {
+    ) -> Result<Fit> {
         let n = prompt.history.len();
         let render = |offset: usize, notes: &[String]| {
             let input;
@@ -163,7 +170,12 @@ impl Brain {
             reduced: original.saturating_sub(ids.len()),
             reused: 0,
         };
-        Ok((header, ids, usage))
+        Ok(Fit {
+            header,
+            ids,
+            usage,
+            excerpts: notes,
+        })
     }
 }
 
@@ -269,7 +281,13 @@ mod tests {
             question: goal,
             background: false,
         };
-        let (_, tokens, stats) = model.fit_conversation(&prompt, 112, &lease)?;
+        let Fit {
+            ids: tokens,
+            usage: stats,
+            excerpts,
+            ..
+        } = model.fit_conversation(&prompt, 112, &lease)?;
+        assert_eq!(stats.excerpts, excerpts.len());
         assert!(stats.reduced > 0 && stats.recent >= 2 && stats.recent < history.len());
         assert_eq!(stats.excerpts, 2);
         assert_eq!(tokens.len(), stats.tokens);

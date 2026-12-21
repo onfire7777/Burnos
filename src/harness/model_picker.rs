@@ -166,6 +166,9 @@ fn parse_choice(line: &str) -> Option<(UseFor, &str)> {
 
 impl Harness {
     fn model_status(&self) -> Reply {
+        if self.providers.active() {
+            return self.provider_status();
+        }
         let chat = &self.profile().chat_model;
         let agents = &self.profile().agent_model;
         let describe = |model: &Selection| match model {
@@ -222,6 +225,7 @@ impl Harness {
             (self.data().chat_model, self.data().agent_model) = old;
             return Err(err);
         }
+        self.deactivate_roles(target != UseFor::Agents, target != UseFor::Chat)?;
         let mut status = self.model_status();
         let name = if choice == Selection::BuiltIn {
             "the built-in model".to_string()

@@ -57,6 +57,13 @@ fn main() -> Result<()> {
             limit: Some(std::time::Duration::from_secs(seconds.parse()?)),
             wav: files.first().map(std::path::PathBuf::from),
         })?,
+        #[cfg(debug_assertions)]
+        ["test-key-field"] => {
+            println!(
+                "Private test field accepted synthetic input: {}",
+                burnos::app::check_key_prompt()?
+            );
+        }
         ["replay", dir, model, lines @ ..] => replay(dir, model, None, lines)?,
         ["replay-memory", dir, model, runtime, lines @ ..] => {
             replay(dir, model, Some(runtime), lines)?

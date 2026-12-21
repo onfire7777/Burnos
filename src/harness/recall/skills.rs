@@ -241,7 +241,7 @@ impl Harness {
                                 ),
                             )
                         };
-                        self.create_job(task, Role::Agent, None, context, Some(skill))
+                        self.create_job(task, Role::Agent, None, context, Some(skill), None)
                     }
                     Purpose::Read => unreachable!(),
                 }

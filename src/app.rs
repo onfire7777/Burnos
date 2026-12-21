@@ -31,6 +31,15 @@ pub fn resources() -> Result<PathBuf> {
     }
     Ok(dir.join("models"))
 }
+/// Exercise the protected OS field with synthetic input, without a profile,
+/// microphone, model, key store or network request.
+#[cfg(debug_assertions)]
+pub fn check_key_prompt() -> Result<bool> {
+    let window = Window::open(None)?;
+    let key = window.provider_key(crate::cloud::Provider::OpenAI, true)?;
+    Ok(key.is_some())
+}
+
 pub struct Launch {
     pub limit: Option<Duration>,
     pub wav: Option<PathBuf>,
@@ -70,6 +79,7 @@ impl App {
             Card::Welcome
             | Card::Settings
             | Card::Models
+            | Card::Cloud
             | Card::Error
             | Card::Microphone
             | Card::Credential => 30,
@@ -197,6 +207,29 @@ impl App {
             self.voice.discard()
         }
         self.voice.configure(self.h.profile(), self.h.dictating);
+    }
+    fn provider_prompt(&mut self, window: &Window) {
+        let Some(provider) = self.h.take_provider_prompt() else {
+            return;
+        };
+        if self.testing || self.h.input_off || self.h.muted || !self.stream {
+            return;
+        }
+        self.after_click = None;
+        self.stream = false;
+        let reply = if self.voice.suspend_for_key() {
+            match window.provider_key(provider, false) {
+                Ok(Some(key)) => self.h.connect_provider(provider, key),
+                Ok(None) => Reply::new(Card::Credential, "Cancelled. No key was sent."),
+                Err(e) => Reply::error(e),
+            }
+        } else {
+            Reply::error("I couldn't pause the microphone. No key requested.")
+        };
+        self.active = Instant::now();
+        self.voice.discard();
+        self.open_device();
+        self.show(reply)
     }
     fn gesture(&mut self, g: Gesture) {
         match g {
@@ -375,6 +408,7 @@ impl App {
             dictating: self.h.dictating,
             stopped: Instant::now() < self.recently_stopped,
             working: self.h.busy(),
+            hosted: self.h.hosted_roles(),
             thinking: self.voice.decoding() || current,
             preparing: !self.loaded || !self.stream && !muted,
             error: self.reply.as_ref().is_some_and(|r| r.card == Card::Error),
@@ -445,11 +479,12 @@ pub fn run(options: Launch) -> Result<()> {
     let mut next = boot;
     let mut heard = false;
     loop {
-        let now = Instant::now();
         if options.limit.is_some_and(|t| boot.elapsed() >= t) || app.h.quit {
             break;
         }
         app.update();
+        app.provider_prompt(&window);
+        let now = Instant::now();
         if app.testing && app.h.has_readback() {
             heard = true
         }

@@ -110,29 +110,47 @@ impl Pending {
         }
     }
 
-    fn fresh_words(&self) -> String {
+    // A recognizer may join two spoken colors (e.g. "blue-green").
+    // Only allow punctuation between the exact two challenge words.
+    pub(super) fn matches_confirmation(&self, heard: &str) -> bool {
+        let Some((first, last)) = self
+            .words
+            .strip_prefix("confirm ")
+            .and_then(|s| s.split_once(' '))
+        else {
+            return false;
+        };
+        heard
+            .strip_prefix("confirm ")
+            .and_then(|s| s.split_once([' ', '-', '‐', '‑']))
+            == Some((first, last))
+    }
+
+    const COLORS: [&str; 8] = [
+        "amber", "blue", "green", "silver", "yellow", "red", "orange", "purple",
+    ];
+    fn fresh_words(last: &str) -> String {
         use std::hash::{BuildHasher, RandomState};
-        let words = [
-            "amber", "blue", "green", "silver", "yellow", "red", "orange", "purple",
-        ];
+        let words = Self::COLORS;
         let n = RandomState::new().hash_one(now()) as usize;
         let phrase = |i: usize| format!("confirm {} {}", words[i % 8], words[(i / 8) % 8]);
         let next = phrase(n);
-        if next == self.words {
+        if next == last {
             phrase(n.wrapping_add(1))
         } else {
             next
         }
     }
 
-    pub(super) fn present(&mut self) -> Reply {
+    pub(super) fn present(&mut self, last: &mut String) -> Reply {
         let mut reply = self.pages.render();
         let prompt = if matches!(reply.view, View::Page { more: true, .. }) {
             self.words.clear();
             "Say read more, or cancel.".to_string()
         } else {
             if self.words.is_empty() {
-                self.words = self.fresh_words();
+                self.words = Self::fresh_words(last);
+                last.clone_from(&self.words);
             }
             format!("Say {}, or cancel.", self.words)
         };
@@ -180,7 +198,7 @@ impl Harness {
                 // No authority exists while another page remains unread.
                 review.expires = Instant::now() + Duration::from_secs(30);
             }
-            return Ok(Some(review.present()));
+            return Ok(Some(review.present(&mut self.last_challenge)));
         }
         let Some(pages) = self.readback.as_mut() else {
             return Ok(Some(Reply::new(Card::Caption, "Nothing to repeat yet.")));
@@ -244,6 +262,88 @@ mod tests {
                 assert!(!book.move_to(Move::Previous));
             }
         }
+    }
+
+    #[test]
+    fn exact_color_confirmation_survives_stt_hyphenation_and_no_other_words() {
+        let mut p = Pending::new(Action::Clear, "Example".into());
+        assert!(!p.matches_confirmation(""));
+        p.words = "confirm blue green".into();
+        for text in [
+            "Confirm blue-green.",
+            "CONFIRM BLUE GREEN!",
+            "Confirm blue‑green",
+        ] {
+            assert!(p.matches_confirmation(&normal(text)), "{text}");
+        }
+        for text in [
+            "yes",
+            "confirm",
+            "confirm blue",
+            "confirm green blue",
+            "confirm one green",
+            "confirm blueberry green",
+            "confirm blue grease",
+            "confirm blue--green",
+            "confirm-blue-green",
+            "confirm blue-green please",
+            "confirm blue green and clear",
+        ] {
+            assert!(!p.matches_confirmation(text), "{text}");
+        }
+        let mut last = String::new();
+        for _ in 0..256 {
+            let previous = last.clone();
+            let mut next = Pending::new(Action::Clear, "Example".into());
+            next.present(&mut last);
+            assert_ne!(previous, last);
+            assert_eq!(next.words, last);
+            assert!(!next.matches_confirmation(&previous));
+            assert!(next.matches_confirmation(&last));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires BURNOS_MODELS"]
+    fn all_confirmation_pairs_survive_silero_and_parakeet() -> Result<()> {
+        use crate::{
+            speaker::Synth,
+            speech,
+            vad::{self, VoiceDetector},
+        };
+        let root = PathBuf::from(std::env::var("BURNOS_MODELS")?);
+        let mut synth = Synth::new(&root.join("kokoro"), 0)?;
+        let mut gate = VoiceDetector::load(&root.join(vad::MODEL_FILE))?;
+        let model = speech::load(&root.join("parakeet.pack"))?;
+        let profile = Profile::default();
+        let mut errors = vec![];
+        let mut review = Pending::new(Action::Clear, "Example".into());
+        for a in Pending::COLORS {
+            for b in Pending::COLORS {
+                review.words = format!("confirm {a} {b}");
+                let sample = synth.render(&format!("Confirm {a} {b}."), 0, 100)?;
+                let pcm = sample
+                    .samples
+                    .iter()
+                    .map(|s| *s as f32 / 32768.)
+                    .collect::<Vec<_>>();
+                let mut room = vec![0.; 8000];
+                room.extend(telmo::resample::resample(&pcm, sample.sample_rate, 16000));
+                room.resize(room.len() + 24000, 0.);
+                gate.reset();
+                let mut phrases = vec![];
+                for chunk in room.chunks(320) {
+                    if let Some(clip) = gate.push(chunk, profile.threshold, profile.pause_ms) {
+                        phrases.push(speech::recognize(&model, &clip, None, false)?);
+                    }
+                }
+                if phrases.len() != 1 || !review.matches_confirmation(&normal(&phrases[0])) {
+                    errors.push((review.words.clone(), phrases));
+                }
+            }
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+        Ok(())
     }
 
     #[test]

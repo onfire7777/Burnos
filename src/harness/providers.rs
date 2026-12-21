@@ -1,0 +1,836 @@
+//! A connection loads a catalog. Only a separate, explicit role approval
+//! can route a real turn. Keys and grants live only for this app session.
+use super::*;
+use crate::cloud::{Connection, Provider, Route, Secret};
+
+#[derive(Debug, Clone)]
+pub(super) struct Choice {
+    provider: Provider,
+    model: String,
+    role: Role,
+}
+
+struct Catalog {
+    connection: Connection,
+    models: Vec<String>,
+}
+struct Check {
+    result: Receiver<Result<Catalog>>,
+    cancel: Cancel,
+}
+
+#[derive(Default)]
+pub(super) struct Providers {
+    prompt: Option<Provider>,
+    check: Option<Check>,
+    catalogs: Vec<Catalog>,
+    selected: Option<Provider>,
+    choices: Vec<String>,
+    offset: usize,
+    shown: Option<Instant>,
+    pub(super) chat: Option<Route>,
+    agents: Option<Route>,
+    generation: u64,
+}
+
+pub(super) fn local_read(task: &str) -> bool {
+    matches!(task, "list files" | "count files")
+        || task.starts_with("find ")
+        || task.starts_with("read file ")
+}
+
+const SIZE: usize = 4;
+fn provider(s: &str) -> Option<Provider> {
+    match s {
+        "openai" | "open ai" | "open a i" => Some(Provider::OpenAI),
+        "openrouter" | "open router" => Some(Provider::OpenRouter),
+        _ => None,
+    }
+}
+
+fn spoken_model(s: &str) -> String {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|w| {
+            number(w)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| w.to_lowercase())
+        })
+        .collect::<String>()
+}
+fn names(p: &Providers) -> String {
+    let list = p
+        .catalogs
+        .iter()
+        .map(|c| c.connection.provider.name())
+        .collect::<Vec<_>>();
+    if list.is_empty() {
+        "None".into()
+    } else {
+        list.join(", ")
+    }
+}
+
+impl Providers {
+    pub(super) fn busy(&self) -> bool {
+        self.check.is_some()
+    }
+    pub(super) fn connecting(&self) -> bool {
+        self.busy() || self.prompt.is_some()
+    }
+    pub(super) fn contains_key(&self, text: &str) -> bool {
+        self.catalogs
+            .iter()
+            .any(|c| c.connection.contains_key(text))
+    }
+    pub(super) fn cancel_prompt(&mut self) {
+        self.prompt = None;
+        if let Some(check) = self.check.take() {
+            check.cancel.store(true, Ordering::Release);
+        }
+    }
+    pub(super) fn route(&self, role: &Role) -> Option<&Route> {
+        match role {
+            Role::Agent => self.agents.as_ref(),
+            Role::Talk => self.chat.as_ref(),
+            _ => None,
+        }
+    }
+    pub(super) fn active(&self) -> bool {
+        self.chat.is_some() || self.agents.is_some()
+    }
+    fn catalog(&self, provider: Provider) -> Option<&Catalog> {
+        self.catalogs
+            .iter()
+            .find(|c| c.connection.provider == provider)
+    }
+    fn connect(&mut self, connection: Connection) -> Result<Reply> {
+        let provider = connection.provider;
+        if self.catalog(provider).is_some() {
+            return self.list(provider, "");
+        }
+        let (tx, result) = mpsc::channel();
+        self.cancel_prompt();
+        let cancel = Cancel::default();
+        let check = cancel.clone();
+        std::thread::Builder::new()
+            .name("burnos-check-provider".into())
+            .spawn(move || {
+                let data = connection
+                    .catalog(&check)
+                    .map(|models| Catalog { connection, models });
+                let _ = tx.send(data);
+            })?;
+        self.check = Some(Check { result, cancel });
+        Ok(Reply::new(
+            Card::Credential,
+            format!(
+                "Checking {}. Your current models stay active.",
+                provider.name()
+            ),
+        ))
+    }
+    fn list(&mut self, p: Provider, query: &str) -> Result<Reply> {
+        let catalog = self.catalog(p).ok_or("Connect that provider first.")?;
+        let query = spoken_model(query);
+        self.choices = catalog
+            .models
+            .iter()
+            .filter(|m| spoken_model(m).contains(&query))
+            .cloned()
+            .collect();
+        self.offset = 0;
+        self.selected = Some(p);
+        self.page(0)
+    }
+    fn page(&mut self, direction: i8) -> Result<Reply> {
+        let name = self
+            .selected
+            .ok_or("Connect OpenAI or OpenRouter first.")?
+            .name();
+        let count = self.choices.len();
+        if count == 0 {
+            self.shown = None;
+            return Ok(Reply::new(
+                Card::Cloud,
+                "No matches. Say show cloud models or search cloud models for a name.",
+            ));
+        }
+        if direction > 0 && self.offset + SIZE < count {
+            self.offset += SIZE
+        }
+        if direction < 0 {
+            self.offset = self.offset.saturating_sub(SIZE)
+        }
+        let end = (self.offset + SIZE).min(count);
+        let labels = ["One", "Two", "Three", "Four"];
+        let rows = self.choices[self.offset..end]
+            .iter()
+            .enumerate()
+            .map(|(i, m)| format!("{}. {m}", self.offset + i + 1))
+            .collect::<Vec<_>>();
+        let hint = if end < count {
+            "Say “Next cloud models” or “Use cloud chat model” with a number."
+        } else {
+            "Say “Use cloud chat model” or “Use cloud agent model” with a number."
+        };
+        let mut r = Reply::new(
+            Card::Cloud,
+            format!("{name} · {count} choices\n{}\n{hint}", rows.join("\n")),
+        );
+        if self.offset == 0 && rows.iter().all(|r| r.len() <= 32) {
+            let mut fields = vec![("Provider", format!("{name} · {count} choices"))];
+            fields.extend(
+                self.choices[..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (labels[i], m.clone())),
+            );
+            r.view = View::Facts { rows: fields, hint };
+        }
+        self.shown = Some(Instant::now());
+        Ok(r)
+    }
+    fn select(&self, role: Role, which: &str) -> Result<Choice> {
+        let p = self.selected.ok_or("Connect a provider first.")?;
+        if self
+            .shown
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(180))
+        {
+            return Err("Say show cloud models and choose again.".into());
+        }
+        let n = amount(match which.trim_start_matches("number ") {
+            "too" => "two",
+            s => s,
+        })
+        .and_then(|n| n.checked_sub(1))
+        .ok_or("Say the cloud model number.")? as usize;
+        let model = self
+            .choices
+            .get(n)
+            .filter(|_| (self.offset..self.offset + SIZE).contains(&n))
+            .ok_or("Use a number on the current page of cloud models.")?
+            .clone();
+        Ok(Choice {
+            model,
+            provider: p,
+            role,
+        })
+    }
+}
+
+impl Harness {
+    pub(crate) fn hosted_roles(&self) -> Option<&'static str> {
+        match (
+            self.providers.chat.is_some(),
+            self.providers.agents.is_some(),
+        ) {
+            (true, true) => Some("Cloud · both"),
+            (true, false) => Some("Cloud chat"),
+            (false, true) => Some("Cloud agents"),
+            _ => None,
+        }
+    }
+    pub(crate) fn take_provider_prompt(&mut self) -> Option<Provider> {
+        self.providers.prompt.take()
+    }
+
+    pub(crate) fn connect_provider(&mut self, p: Provider, key: Secret) -> Reply {
+        self.providers
+            .connect(Connection::new(p, key))
+            .unwrap_or_else(Reply::error)
+    }
+
+    pub(super) fn poll_provider(&mut self) -> Option<Reply> {
+        let check = self.providers.check.as_ref()?;
+        let data = match check.result.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(_) => Err("The provider connection stopped.".into()),
+        };
+        self.providers.check = None;
+        if self.muted || self.input_off || self.dictating || !self.awake || self.has_pending() {
+            return None;
+        }
+        Some(match data {
+            Err(e) => Reply::error(e),
+            Ok(catalog) => {
+                let p = catalog.connection.provider;
+                self.providers.catalogs.push(catalog);
+                self.providers.list(p, "").unwrap_or_else(Reply::error)
+            }
+        })
+    }
+    pub(super) fn provider_status(&self) -> Reply {
+        let show = |role: &Role, local: &crate::models::Selection| {
+            self.providers
+                .route(role)
+                .map(Route::label)
+                .unwrap_or_else(|| format!("Local · {}", local.label()))
+        };
+        let chat = show(&Role::Talk, &self.profile().chat_model);
+        let agents = show(&Role::Agent, &self.profile().agent_model);
+        let names = names(&self.providers);
+        let hint = if self.providers.catalogs.is_empty() {
+            "Voice stays on this device. Say “Show providers” for optional cloud models."
+        } else {
+            "Connections last until quit. Say “Use local” to disconnect."
+        };
+        let mut r = Reply::new(
+            Card::Cloud,
+            format!("Connected · {names}\nChat · {chat}\nAgents · {agents}\n{hint}"),
+        );
+        if chat.len() <= 32 && agents.len() <= 32 {
+            r.view = View::Facts {
+                rows: vec![("Connected", names), ("Chat", chat), ("Agents", agents)],
+                hint,
+            };
+        }
+        r
+    }
+    pub(super) fn deactivate_roles(&mut self, chat: bool, agents: bool) -> Result<()> {
+        let reset = chat && self.providers.chat.take().is_some();
+        if agents {
+            self.providers.agents = None
+        }
+        let running = self
+            .profile()
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.status == Status::Running
+                    && j.provider.is_some()
+                    && (chat && j.role == Role::Talk || agents && j.role == Role::Agent)
+            })
+            .map(|j| j.id)
+            .collect::<Vec<_>>();
+        // Revoke authority and signal every worker even if saving one of
+        // the cancellations fails (e.g. a full disk).
+        let mut result = Ok(());
+        for id in running {
+            result = result.and(self.cancel(id, false));
+        }
+        if reset {
+            self.session.clear();
+            self.memory.sources.clear();
+            self.data().new_conversation()?;
+            self.store.save()?;
+        }
+        result
+    }
+    fn disconnect_provider(&mut self, provider: Option<Provider>) -> Result<Reply> {
+        self.providers.cancel_prompt();
+        let affected = |r: &Route| provider.is_none_or(|p| p == r.connection.provider);
+        let chat = self.providers.chat.as_ref().is_some_and(affected);
+        let agents = self.providers.agents.as_ref().is_some_and(affected);
+        self.providers
+            .catalogs
+            .retain(|c| provider.is_some_and(|p| p != c.connection.provider));
+        if provider.is_none() || provider == self.providers.selected {
+            self.providers.shown = None;
+            self.providers.choices.clear();
+            self.providers.selected = self
+                .providers
+                .catalogs
+                .first()
+                .map(|c| c.connection.provider);
+        }
+        self.deactivate_roles(chat, agents)?;
+        if self.providers.catalogs.is_empty() {
+            Ok(Reply::new(
+                Card::Privacy,
+                "Cloud models disconnected. Chat, agents and voice run on this device.",
+            ))
+        } else {
+            Ok(self.provider_status())
+        }
+    }
+    pub(super) fn activate_route(&mut self, choice: Choice) -> Result<Reply> {
+        let c = self
+            .providers
+            .catalog(choice.provider)
+            .filter(|c| c.models.contains(&choice.model))
+            .ok_or("The provider or model changed. Choose again.")?;
+        let grant = self
+            .providers
+            .generation
+            .checked_add(1)
+            .ok_or("Restart BurnOS to start another cloud session.")?;
+        let route = Route {
+            grant,
+            model: choice.model,
+            connection: c.connection.clone(),
+        };
+        self.providers.generation = grant;
+        let name = route.label();
+        let (role, scope) = match choice.role {
+            Role::Talk => {
+                self.stop_chat()?;
+                self.session.clear();
+                self.data().new_conversation()?;
+                self.store.save()?;
+                self.memory.sources.clear();
+                self.providers.chat = Some(route);
+                ("new chats", "I started a fresh conversation.")
+            }
+            Role::Agent => {
+                self.deactivate_roles(false, true)?;
+                self.providers.agents = Some(route);
+                (
+                    "new agent requests",
+                    "Workspace tools and saved skills stay local.",
+                )
+            }
+            _ => return Err("Only chats or agents can use a cloud model.".into()),
+        };
+        Ok(Reply::new(
+            Card::Cloud,
+            format!("{name} is on for {role}. {scope} Say use local to disconnect."),
+        ))
+    }
+
+    fn connections(&self) -> Reply {
+        let mut r = Reply::new(
+            Card::Credential,
+            "Say connect OpenAI or connect OpenRouter. Enter a provider API key only in the private field. Local chat works without an account.",
+        );
+        r.view = View::Facts {
+            rows: vec![
+                ("Available", "OpenAI · OpenRouter".into()),
+                ("Connected", names(&self.providers)),
+                ("Key storage", "This session".into()),
+            ],
+            hint: "Say “Connect OpenAI” or “Connect OpenRouter”. Never say a key aloud.",
+        };
+        r
+    }
+
+    pub(super) fn provider_command(&mut self, line: &str) -> Result<Option<Reply>> {
+        let line = commands::polite(line);
+        if let Some(p) =
+            suffix(line, &["disconnect ", "remove ", "sign out of "]).and_then(provider)
+        {
+            return self.disconnect_provider(Some(p)).map(Some);
+        }
+        if let Some(p) = suffix(line, &["connect ", "set up ", "add "]).and_then(provider) {
+            if self.providers.catalog(p).is_some() {
+                return self.providers.list(p, "").map(Some);
+            }
+            self.providers.prompt = Some(p);
+            return Ok(Some(Reply::silent(
+                Card::Credential,
+                format!(
+                    "{} · Enter the API key in the private field. Keep it out of voice and chat.",
+                    p.name()
+                ),
+            )));
+        }
+        if let Some(p) = suffix(line, &["show ", "list "])
+            .and_then(|x| x.strip_suffix(" models"))
+            .and_then(provider)
+        {
+            return self.providers.list(p, "").map(Some);
+        }
+        match line {
+            "sign in" | "show providers" | "show connections" | "connect an account"
+            | "add an api key" | "show api key" | "connect" => return Ok(Some(self.connections())),
+            "sign in with chatgpt"
+            | "connect chatgpt"
+            | "sign in with chat gpt"
+            | "connect chat gpt" => {
+                return Ok(Some(Reply::new(
+                    Card::Credential,
+                    "ChatGPT sign-in is separate from API access. Use local chat, or say connect OpenAI if you have an API key.",
+                )));
+            }
+            "use local mode"
+            | "stay offline"
+            | "use this offline"
+            | "use local"
+            | "go offline"
+            | "disconnect cloud"
+            | "disconnect providers"
+            | "disconnect all providers"
+            | "disconnect"
+            | "turn off cloud"
+            | "disable cloud"
+            | "switch to local"
+            | "local only" => {
+                return self.disconnect_provider(None).map(Some);
+            }
+            "use local chat" | "use local agents" => {
+                self.deactivate_roles(line == "use local chat", line == "use local agents")?;
+                return Ok(Some(self.provider_status()));
+            }
+            "privacy" | "cloud status" | "provider status" => {
+                return Ok(Some(self.provider_status()));
+            }
+            "next cloud models" | "more cloud models" | "previous cloud models" => {
+                return self
+                    .providers
+                    .page(if line.starts_with("previous") { -1 } else { 1 })
+                    .map(Some);
+            }
+            _ => {}
+        }
+        let query = if matches!(
+            line,
+            "show cloud models" | "list cloud models" | "choose cloud model" | "cloud models"
+        ) {
+            Some("")
+        } else {
+            suffix(
+                line,
+                &[
+                    "search cloud models for ",
+                    "find cloud models for ",
+                    "show cloud models for ",
+                ],
+            )
+        };
+        if let Some(query) = query {
+            return match self.providers.selected {
+                Some(p) => self.providers.list(p, query).map(Some),
+                None => Ok(Some(self.connections())),
+            };
+        }
+        for (prefix, role, scope) in [
+            (
+                "use cloud chat model ",
+                Role::Talk,
+                "Send new chat text and recent turns from this connection",
+            ),
+            (
+                "use cloud model ",
+                Role::Talk,
+                "Send new chat text and recent turns from this connection",
+            ),
+            (
+                "use cloud agent model ",
+                Role::Agent,
+                "Send new agent goals",
+            ),
+        ] {
+            if let Some(n) = line.strip_prefix(prefix) {
+                let choice = self.providers.select(role, n)?;
+                let prompt = format!(
+                    "{scope} to {} using {} until quit? Charges may apply. Memory and files stay local.",
+                    choice.provider.name(),
+                    choice.model
+                );
+                return Ok(Some(self.review(Action::UseCloud(choice), prompt)));
+            }
+        }
+        if [
+            "disconnect ",
+            "use cloud ",
+            "connect open",
+            "use local model ",
+            "cloud model ",
+        ]
+        .iter()
+        .any(|s| line.starts_with(s))
+        {
+            return Ok(Some(Reply::new(
+                Card::Cloud,
+                "Say show cloud models, or use local to disconnect.",
+            )));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::tests::{FAKE, completion, fixture, read, reply};
+    use crate::desktop::{Desktop, Detached};
+    use crate::store;
+    use serde_json::{Value, json};
+    use std::{fs, net::TcpStream, thread};
+
+    fn open(dir: &Path) -> Harness {
+        Harness::open(
+            dir,
+            dir.join("no-model"),
+            None,
+            Desktop::new(Detached, true),
+        )
+        .unwrap()
+    }
+
+    fn wait(h: &mut Harness) -> Reply {
+        let start = Instant::now();
+        let mut last = None;
+        while h.busy() {
+            if let Some(r) = h.poll() {
+                last = Some(r)
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
+        last.expect("A catalog, answer or review")
+    }
+
+    fn approve(h: &mut Harness) -> Reply {
+        for _ in 0..10 {
+            let words = h.pending.as_ref().unwrap().words.clone();
+            if !words.is_empty() {
+                return h.hear(&words);
+            }
+            assert_eq!(h.hear("read more").card, Card::Approval)
+        }
+        panic!("Unbounded review")
+    }
+
+    fn catalog(socket: &mut TcpStream) {
+        let (headers, body) = read(socket);
+        assert!(headers.starts_with("GET /v1/models "));
+        assert!(body.is_empty());
+        reply(
+            socket,
+            r#"{"data":[{"id":"gpt-example"},{"id":"gpt-nano"},{"id":"gpt-a"},{"id":"gpt-b"},{"id":"gpt-c"},{"id":"gpt-d"}]}"#,
+            "application/json",
+        );
+    }
+
+    fn connect(h: &mut Harness, c: Connection) {
+        assert_eq!(h.hear("Please connect Open AI").card, Card::Credential);
+        assert_eq!(h.take_provider_prompt(), Some(Provider::OpenAI));
+        assert_eq!(h.take_provider_prompt(), None);
+        h.providers.connect(c).unwrap();
+        let r = wait(h);
+        assert_eq!(r.card, Card::Cloud, "{}", r.text);
+        assert!(r.text.contains("gpt-nano"));
+        assert!(!h.providers.active());
+        assert_eq!(h.hosted_roles(), None);
+    }
+
+    fn post(socket: &mut TcpStream, input: Value, response: &str) {
+        let (headers, body) = read(socket);
+        assert!(headers.starts_with("POST /v1/responses "));
+        let text = std::str::from_utf8(&body).unwrap();
+        assert!(!text.contains(FAKE));
+        assert!(!text.contains("LOCAL_ONLY"));
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["input"], input);
+        assert_eq!(body["model"], "gpt-nano");
+        assert_eq!(body["store"], false);
+        reply(socket, &completion(response), "text/event-stream");
+    }
+
+    #[test]
+    fn only_the_same_approved_chat_returns_to_the_service() {
+        let mut n = 0;
+        let (c, t) = fixture(
+            Provider::OpenAI,
+            move |mut s| {
+                n += 1;
+                match n {
+                    1 => catalog(&mut s),
+                    2 => post(
+                        &mut s,
+                        json!([{"role":"user","content":"What color are bananas?"}]),
+                        "Usually yellow.",
+                    ),
+                    3 => post(
+                        &mut s,
+                        json!([
+                            {"role":"user","content":"What color are bananas?"},
+                            {"role":"assistant","content":"Usually yellow."},
+                            {"role":"user","content":"And when unripe?"}
+                        ]),
+                        r#"{"tool":"write","path":"no.txt","content":"no"}"#,
+                    ),
+                    _ => unreachable!(),
+                }
+            },
+            3,
+        );
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        h.data().remember_turn(Dialogue {
+            request: "LOCAL_ONLY prompt".into(),
+            answer: "LOCAL_ONLY answer".into(),
+            ..Default::default()
+        });
+        h.data().facts.push(store::Fact {
+            text: "LOCAL_ONLY fact".into(),
+            created: now(),
+            source: "owner".into(),
+        });
+        h.memory.sources.push("LOCAL_ONLY recall".into());
+        connect(&mut h, c);
+        assert_eq!(h.hear("Use cloud chat model five").card, Card::Error);
+        assert!(h.hear("Next cloud models").text.contains("gpt-example"));
+        assert_eq!(h.hear("Use cloud chat model one").card, Card::Error);
+        assert!(
+            h.hear("Search cloud models for GPT nano")
+                .text
+                .contains("gpt-nano")
+        );
+        assert_eq!(h.hear("Use cloud chat model one").card, Card::Approval);
+        assert!(!h.providers.active());
+        assert_eq!(h.hear("Yes").card, Card::Error);
+        assert!(!h.providers.active());
+        assert_eq!(h.hear("Use cloud chat model one").card, Card::Approval);
+        assert_eq!(approve(&mut h).card, Card::Cloud);
+        assert!(h.providers.chat.is_some() && h.providers.agents.is_none());
+        assert_eq!(h.hosted_roles(), Some("Cloud chat"));
+        assert!(h.profile().recent_chat().is_empty());
+        for secret in [
+            FAKE,
+            "My key is a fictional phrase",
+            "S K proj pretend only",
+            "sk-example-only",
+            "Open Router key fictional",
+        ] {
+            assert_eq!(h.hear(secret).card, Card::Credential);
+        }
+        assert!(h.profile().jobs.is_empty());
+        h.hear("What color are bananas?");
+        assert_eq!(wait(&mut h).text, "Usually yellow.");
+        h.hear("And when unripe?");
+        assert!(wait(&mut h).text.contains("no.txt"));
+        assert!(!h.has_pending());
+        assert!(!dir.join("workspace/no.txt").exists());
+        assert_eq!(h.profile().recent_chat().len(), 2);
+        t.join().unwrap();
+        assert!(
+            h.hear("Resume conversation one")
+                .text
+                .contains("local chat")
+        );
+        assert!(h.providers.chat.is_none());
+        assert!(
+            h.hear("What was my last question")
+                .text
+                .contains("LOCAL_ONLY prompt")
+        );
+        assert_eq!(h.hear("Disconnect OpenAI").card, Card::Privacy);
+        assert!(h.providers.catalogs.is_empty());
+        let bytes = fs::read_to_string(dir.join("profile.json")).unwrap();
+        assert!(!bytes.contains(FAKE));
+        assert!(!bytes.contains("hosted") && !bytes.contains("grant"));
+        drop(h);
+        let h = open(&dir);
+        assert!(h.profile().history.iter().all(|d| d.hosted.is_none()));
+        assert!(!h.providers.active() && h.providers.catalogs.is_empty());
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hosted_agent_returns_for_local_review_and_keeps_local_results_private() {
+        let mut n = 0;
+        let (c, t) = fixture(
+            Provider::OpenAI,
+            move |mut s| {
+                n += 1;
+                match n {
+                    1 => catalog(&mut s),
+                    2 => post(
+                        &mut s,
+                        json!([{"role":"user","content":"prepare a note"}]),
+                        r#"{"tool":"write","path":"note.txt","content":"Synthetic words"}"#,
+                    ),
+                    3 => post(
+                        &mut s,
+                        json!([{"role":"user","content":"inspect the example"}]),
+                        r#"{"tool":"read","path":"example.txt"}"#,
+                    ),
+                    _ => unreachable!(),
+                }
+            },
+            3,
+        );
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        fs::write(dir.join("workspace/example.txt"), "LOCAL_ONLY contents").unwrap();
+        h.data().remember_turn(Dialogue {
+            request: "LOCAL_ONLY".into(),
+            answer: "LOCAL_ONLY".into(),
+            ..Default::default()
+        });
+        connect(&mut h, c);
+        assert_eq!(h.hear("Use cloud agent model one").card, Card::Approval);
+        assert_eq!(approve(&mut h).card, Card::Cloud);
+        assert!(h.providers.chat.is_none() && h.providers.agents.is_some());
+        assert_eq!(h.hosted_roles(), Some("Cloud agents"));
+        h.hear("Start an agent to prepare a note");
+        let r = wait(&mut h);
+        assert_eq!(r.card, Card::Approval, "{}", r.text);
+        assert!(r.text.contains("note.txt"));
+        let note = dir.join("workspace/note.txt");
+        assert!(!note.exists());
+        approve(&mut h);
+        assert_eq!(fs::read_to_string(note).unwrap(), "Synthetic words");
+        h.hear("Start a subagent to inspect the example");
+        assert!(wait(&mut h).text.contains("LOCAL_ONLY contents"));
+        h.hear("Start a subagent to count files");
+        assert!(wait(&mut h).text.contains("2 visible files"));
+        assert!(h.profile().jobs.last().unwrap().provider.is_none());
+        t.join().unwrap();
+        assert_eq!(h.hear("Use local").card, Card::Privacy);
+        assert_eq!(h.hear("Retry task one").card, Card::Error);
+        let (c, t) = fixture(Provider::OpenAI, |mut s| catalog(&mut s), 1);
+        connect(&mut h, c);
+        t.join().unwrap();
+        h.hear("Use cloud agent model one");
+        approve(&mut h);
+        assert!(h.hear("Retry task one").text.contains("approval ended"));
+        assert!(!h.busy());
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn offline_stops_inflight_requests_and_ignores_late_responses() {
+        let (tx, rx) = mpsc::channel();
+        let (finish, release) = mpsc::channel();
+        let mut first = true;
+        let (c, t) = fixture(
+            Provider::OpenAI,
+            move |mut s| {
+                if first {
+                    first = false;
+                    catalog(&mut s)
+                } else {
+                    let _ = read(&mut s);
+                    tx.send(()).unwrap();
+                    let _ = release.recv_timeout(Duration::from_secs(4));
+                }
+            },
+            2,
+        );
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        h.hear("connect openrouter");
+        h.hear("show settings");
+        assert_eq!(h.take_provider_prompt(), None);
+        connect(&mut h, c);
+        h.hear("Use cloud chat model one");
+        approve(&mut h);
+        h.hear("What is tomorrow?");
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let now = Instant::now();
+        assert_eq!(h.hear("Go offline").card, Card::Privacy);
+        assert!(now.elapsed() < Duration::from_millis(500));
+        assert!(!h.busy() && !h.providers.active());
+        let j = &h.profile().jobs[0];
+        assert_eq!(j.status, Status::Cancelled);
+        let late = Event::Done {
+            id: j.id,
+            run: j.run,
+            success: true,
+            answer: "stale text".into(),
+            trace: vec![],
+        };
+        assert!(h.apply_event(late).unwrap().is_none());
+        assert!(h.profile().history.is_empty());
+        finish.send(()).unwrap();
+        t.join().unwrap();
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -308,3 +308,83 @@ impl Drop for Window {
         })
     }
 }
+
+impl Window {
+    /// Session-only BYOK. No speech or clipboard reads, defaults or field
+    /// editor contents are passed to the profile or to the model.
+    pub(crate) fn provider_key(
+        &self,
+        provider: crate::cloud::Provider,
+        practice: bool,
+    ) -> Result<Option<crate::cloud::Secret>> {
+        use objc2::sel;
+        if objc2::MainThreadMarker::new().is_none() {
+            return Err("Open the private field on the desktop.".into());
+        }
+        let title = if practice {
+            "BurnOS · Test private entry".into()
+        } else {
+            format!("Connect {}", provider.name())
+        };
+        let note = if practice {
+            "Enter fictional text only. This test sends nothing and saves nothing.".to_owned()
+        } else {
+            format!(
+                "Enter your {} API key to load models from {}. The microphone is paused. BurnOS keeps the key until you disconnect or quit.",
+                provider.name(),
+                provider.host()
+            )
+        };
+        let accept = if practice {
+            "Test field"
+        } else {
+            "Load models"
+        };
+        // SAFETY: main-thread AppKit. The alert owns its accessory view for
+        // the modal run. References used during the run are retained here.
+        autoreleasepool(|_| unsafe {
+            let alert: Retained<Obj> = msg_send![class!(NSAlert), new];
+            let _: () = msg_send![&*alert,setMessageText:&*NSString::from_str(&title)];
+            let _: () = msg_send![&*alert,setInformativeText:&*NSString::from_str(&note)];
+            let _: Retained<Obj> =
+                msg_send![&*alert,addButtonWithTitle:&*NSString::from_str(accept)];
+            let _: Retained<Obj> =
+                msg_send![&*alert,addButtonWithTitle:&*NSString::from_str("Cancel")];
+            let field: Allocated<Obj> = msg_send![class!(NSSecureTextField), alloc];
+            let field: Retained<Obj> = msg_send![field,initWithFrame:NSRect::new(NSPoint::new(0.,0.),NSSize::new(320.,28.))];
+            let _: () = msg_send![&*field,setPlaceholderString:&*NSString::from_str(if practice{"Fictional test text"}else{"Provider API key"})];
+            let _: () = msg_send![&*alert,setAccessoryView:&*field];
+            let dialog: Retained<Obj> = msg_send![&*alert, window];
+            let _: () = msg_send![&*dialog,setInitialFirstResponder:&*field];
+            // A menu-less accessory application needs a responder-chain
+            // action for Command-V. BurnOS never inspects the pasteboard.
+            let prior: Option<Retained<Obj>> = msg_send![&*self.app, mainMenu];
+            let menu: Retained<Obj> = msg_send![class!(NSMenu), new];
+            let edit: Retained<Obj> = msg_send![class!(NSMenu), new];
+            let _: () = msg_send![&*edit,setTitle:&*NSString::from_str("Edit")];
+            let item: Retained<Obj> = msg_send![class!(NSMenuItem), new];
+            let _: () = msg_send![&*item,setSubmenu:&*edit];
+            let _: Retained<Obj> = msg_send![&*edit,addItemWithTitle:&*NSString::from_str("Paste"), action:sel!(paste:), keyEquivalent:&*NSString::from_str("v")];
+            let _: () = msg_send![&*menu,addItem:&*item];
+            let _: () = msg_send![&*self.app,setMainMenu:&*menu];
+            if self.displayed {
+                let _: () = msg_send![&*self.panel,orderOut:None::<&Obj>];
+            }
+            let _: () = msg_send![&*self.app,activateIgnoringOtherApps:true];
+            let result: isize = msg_send![&*alert, runModal];
+            let value: Option<Retained<NSString>> = if result == 1000 {
+                msg_send![&*field, stringValue]
+            } else {
+                None
+            };
+            let _: () = msg_send![&*field,setStringValue:&*NSString::from_str("")];
+            let _: () = msg_send![&*self.app,setMainMenu:prior.as_deref()];
+            if self.displayed {
+                let _: () = msg_send![&*self.panel, orderFrontRegardless];
+            }
+            value
+                .map(|s| crate::cloud::Secret::parse(s.to_string().into_bytes()))
+                .transpose()
+        })
+    }
+}

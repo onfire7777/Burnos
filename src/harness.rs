@@ -3,6 +3,7 @@ mod conversation;
 mod lifecycle;
 mod model_picker;
 mod personal;
+mod providers;
 pub(crate) use personal::declarative as is_statement;
 mod reading;
 mod recall;
@@ -32,6 +33,7 @@ pub enum Card {
     Caption,
     Settings,
     Models,
+    Cloud,
     Voice,
     Volume,
     Privacy,
@@ -54,6 +56,7 @@ impl Card {
             Self::Caption => "BurnOS",
             Self::Settings => "Voice settings",
             Self::Models => "Local models",
+            Self::Cloud => "Cloud models",
             Self::Voice => "Voice",
             Self::Volume => "Volume",
             Self::Privacy => "Local mode",
@@ -121,6 +124,7 @@ enum Action {
     Clear,
     Skill(String, String, String),
     SavedSkill(crate::memory::skills::Request),
+    UseCloud(providers::Choice),
     Desktop(crate::desktop::Proposal),
 }
 #[derive(Debug)]
@@ -152,8 +156,10 @@ pub struct Harness {
     rx: Receiver<Event>,
     model: brain::Dispatcher,
     picker: model_picker::Picker,
+    providers: providers::Providers,
     running: BTreeMap<u64, Cancel>,
     pending: Option<Pending>,
+    last_challenge: String,
     undo: Option<Edit>,
     pub awaiting_setup: bool,
     pub preview_voice: Option<usize>,
@@ -161,6 +167,7 @@ pub struct Harness {
 }
 impl Drop for Harness {
     fn drop(&mut self) {
+        self.providers.cancel_prompt();
         for flag in self.running.values() {
             flag.store(true, Ordering::Release);
         }
@@ -193,11 +200,13 @@ impl Harness {
             store,
             model: brain::start(library.clone()),
             picker: model_picker::Picker::new(library),
+            providers: Default::default(),
             tx,
             rx,
             running: BTreeMap::new(),
             workspace: root,
             pending: None,
+            last_challenge: String::new(),
             undo: None,
             dictating: false,
             quit: false,
@@ -221,6 +230,7 @@ impl Harness {
         if self.muted
             || self.input_off
             || self.busy()
+            || self.providers.chat.is_some()
             || self.profile().chat_model != crate::models::Selection::BuiltIn
         {
             return Err("Automatic voice warmup skipped".into());
@@ -231,7 +241,10 @@ impl Harness {
         &self.store.data
     }
     pub fn busy(&self) -> bool {
-        !self.running.is_empty() || self.memory.busy() || self.picker.busy()
+        !self.running.is_empty()
+            || self.memory.busy()
+            || self.picker.busy()
+            || self.providers.busy()
     }
     pub fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -256,6 +269,7 @@ impl Harness {
         Ok(())
     }
     pub fn hard_stop(&mut self) -> Reply {
+        self.providers.cancel_prompt();
         self.picker.cancel();
         self.session.clear();
         self.memory.interrupt();
@@ -272,6 +286,7 @@ impl Harness {
         Reply::silent(Card::Caption, "Stopped")
     }
     pub(crate) fn close_input(&mut self, persist: bool) -> Result<()> {
+        self.providers.cancel_prompt();
         self.picker.cancel();
         self.session.clear();
         self.input_off = true;
@@ -308,6 +323,7 @@ impl Harness {
     }
 
     pub fn toggle(&mut self) -> Reply {
+        self.providers.cancel_prompt();
         self.picker.cancel();
         self.bump_speech();
         let review = self.dismiss_review();
@@ -376,7 +392,22 @@ impl Harness {
         program: Option<Program>,
         context: String,
     ) -> Result<Reply> {
-        self.create_job(goal, role, program, context, None)
+        self.create_job(goal, role, program, context, None, None)
+    }
+
+    fn voice_job(&mut self, goal: &str, role: Role) -> Result<Reply> {
+        let direct = role == Role::Agent && providers::local_read(&normal(goal));
+        let provider = self
+            .providers
+            .route(&role)
+            .filter(|_| !direct)
+            .map(crate::cloud::Route::label);
+        let context = if provider.is_none() && role == Role::Talk {
+            self.context()
+        } else {
+            String::new()
+        };
+        self.create_job(goal, role, None, context, None, provider)
     }
 
     fn create_job(
@@ -386,10 +417,15 @@ impl Harness {
         program: Option<Program>,
         context: String,
         skill: Option<crate::memory::skills::Skill>,
+        provider: Option<String>,
     ) -> Result<Reply> {
         if goal.len() > 4096 || goal.trim().is_empty() {
             return Err("Give me a shorter, nonempty task".into());
         }
+        let grant = provider
+            .as_ref()
+            .and_then(|_| self.providers.route(&role))
+            .map(|r| r.grant);
         let p = self.data();
         if p.jobs.len() >= 100 {
             let n = p
@@ -430,6 +466,8 @@ impl Harness {
             evidence: vec![],
             skill,
             skill_rated: false,
+            provider,
+            grant,
         };
         self.start(job, program, context)
     }
@@ -440,6 +478,17 @@ impl Harness {
         if job.role == Role::Terminal && program.is_none() {
             return Err("Terminal commands must be reviewed again".into());
         }
+        let remote = if let Some(label) = &job.provider {
+            Some(
+                self.providers
+                    .route(&job.role)
+                    .filter(|r| r.label() == *label && job.grant == Some(r.grant))
+                    .cloned()
+                    .ok_or("That cloud approval ended. Please start a new task.")?,
+            )
+        } else {
+            None
+        };
         job.run += 1;
         job.skill_rated = false;
         job.status = Status::Running;
@@ -463,12 +512,24 @@ impl Harness {
             } else {
                 self.profile().agent_model.clone()
             },
-            session: (job.role == Role::Talk).then(|| self.session.lease()),
-            recollection: self.lookup(&job, &cancel),
+            session: (job.role == Role::Talk && remote.is_none()).then(|| self.session.lease()),
+            recollection: if remote.is_none() {
+                self.lookup(&job, &cancel)
+            } else {
+                None
+            },
             job: job.clone(),
-            context,
+            context: if remote.is_some() {
+                String::new()
+            } else {
+                context
+            },
             history: if job.role == Role::Talk {
-                self.profile().recent_chat()
+                let mut history = self.profile().recent_chat();
+                if remote.is_some() {
+                    history.retain(|d| d.hosted == job.grant);
+                }
+                history
             } else {
                 Vec::new()
             },
@@ -484,11 +545,11 @@ impl Harness {
                     .and_then(|(ok, text)| if ok { Ok(text) } else { Err(text.into()) });
                 req.finish(res, vec![format!("Program: {}", program.display())])
             });
+        } else if let Some(route) = remote {
+            brain::remote(req, route);
         } else if job.role == Role::Agent
             && (job.skill.is_none() || req.context.is_empty())
-            && (matches!(task.as_str(), "list files" | "count files")
-                || task.starts_with("find ")
-                || task.starts_with("read file "))
+            && providers::local_read(&task)
         {
             std::thread::spawn(move || {
                 req.step("Checking workspace");
@@ -516,6 +577,15 @@ impl Harness {
             });
         } else {
             self.model.submit(req);
+        }
+        if let Some(provider) = &job.provider {
+            return Ok(match job.role {
+                Role::Talk => Reply::silent(Card::Caption, format!("Thinking · {provider}")),
+                _ => Reply::new(
+                    Card::Task,
+                    format!("Started cloud task {id} with {provider}."),
+                ),
+            });
         }
         Ok(match job.role {
             Role::Talk => Reply::silent(Card::Caption, "Thinking"),
@@ -632,6 +702,7 @@ impl Harness {
                 let turn = (success && job.role == Role::Talk).then(|| Dialogue {
                     request: job.goal.clone(),
                     answer: answer.clone(),
+                    hosted: job.grant,
                     ..Default::default()
                 });
                 let reply = match job.role {
@@ -698,6 +769,9 @@ impl Harness {
                 return Some(Reply::error(err));
             }
             return Some(Reply::silent(Card::Approval, "Request expired"));
+        }
+        if let Some(reply) = self.poll_provider() {
+            return Some(reply);
         }
         match self.poll_models() {
             Ok(None) => {}
@@ -771,7 +845,7 @@ impl Harness {
     }
     fn review(&mut self, action: Action, summary: String) -> Reply {
         let mut request = Pending::new(action, summary);
-        let r = request.present();
+        let r = request.present(&mut self.last_challenge);
         self.pending = Some(request);
         r
     }
@@ -779,7 +853,7 @@ impl Harness {
         let Some(p) = self.pending.as_ref() else {
             return Err("Nothing is waiting for approval.".into());
         };
-        if p.words.is_empty() || p.words != words || p.expires <= Instant::now() {
+        if !p.matches_confirmation(words) || p.expires <= Instant::now() {
             self.close_review(
                 Status::Paused,
                 "Confirmation expired or did not match. Nothing was run.",
@@ -894,6 +968,7 @@ impl Harness {
                 ))
             }
             Action::SavedSkill(call) => self.approved_skill(call),
+            Action::UseCloud(choice) => self.activate_route(choice),
             Action::Skill(name, digest, goal) => {
                 let b = Bundle::load(&self.store.dir.join("skills"), &name)?;
                 if b.hash != digest {
@@ -1126,9 +1201,7 @@ impl Harness {
                 "start an agent for ",
             ],
         ) {
-            return self
-                .new_job(goal, Role::Agent, None, String::new())
-                .map(Some);
+            return self.voice_job(goal, Role::Agent).map(Some);
         }
         if let Some(goal) = suffix(line, &["do this instead ", "do that instead ", "instead "]) {
             return self.steer(None, goal).map(Some);
@@ -1386,24 +1459,6 @@ impl Harness {
             "disable wake word" | "turn off wake word" => {
                 self.data().wake = None;
                 self.awake = true;
-            }
-            "use local mode" | "stay offline" | "use this offline" | "use local" | "go offline"
-            | "privacy" => {
-                return Ok(Some(Reply::new(
-                    Card::Privacy,
-                    "Voice recognition and the local model run on this computer. Say turn off the microphone to close input.",
-                )));
-            }
-            "sign in"
-            | "sign in with chatgpt"
-            | "connect openrouter"
-            | "add an api key"
-            | "show api key"
-            | "connect an account" => {
-                return Ok(Some(Reply::new(
-                    Card::Credential,
-                    "Local mode is available. Account sign-in is not enabled in this build. Do not say your key aloud.",
-                )));
             }
             "turn off the microphone" | "turn off microphone" | "close microphone" => {
                 self.hard_stop();
@@ -1717,6 +1772,15 @@ impl Harness {
         if !self.muted && self.awake && !self.dictating && !line.is_empty() {
             self.memory.turn += 1;
         }
+        if !line.is_empty() && self.providers.connecting() {
+            self.providers.cancel_prompt();
+            if matches!(
+                line.as_str(),
+                "cancel" | "never mind" | "nevermind" | "cancel connection"
+            ) {
+                return Reply::new(Card::Credential, "Connection cancelled.");
+            }
+        }
         if !line.is_empty() && self.picker.busy() {
             self.picker.cancel();
             if matches!(
@@ -1934,7 +1998,7 @@ impl Harness {
         ) {
             return Ok(Reply::new(Card::Caption, "BurnOS 2 is written in Rust."));
         }
-        if sensitive(line) {
+        if sensitive(line) || self.providers.contains_key(raw) {
             return Ok(Reply::new(
                 Card::Credential,
                 "Please keep credentials out of speech.",
@@ -1951,7 +2015,7 @@ impl Harness {
             self.memory.interrupt();
             self.bump_speech();
             if let Some(pending) = self.pending.as_mut() {
-                let mut visible = pending.present();
+                let mut visible = pending.present(&mut self.last_challenge);
                 visible.spoken.clear();
                 return Ok(visible);
             }
@@ -1996,6 +2060,9 @@ impl Harness {
                 Card::Welcome,
                 "I'm BurnOS, your voice assistant. Ask a question or tell me what you want to work on.",
             ));
+        }
+        if let Some(r) = self.provider_command(line)? {
+            return Ok(r);
         }
         if self.memory.changing() {
             return Ok(Reply::silent(Card::Memory, "Finishing the memory update…"));
@@ -2116,12 +2183,22 @@ impl Harness {
         }
         self.stop_chat()?;
         let question = if prefix.is_none() { raw.trim() } else { line };
-        self.new_job(question, Role::Talk, None, self.context())
+        self.voice_job(question, Role::Talk)
     }
 }
 pub(crate) fn sensitive(line: &str) -> bool {
     [
+        "my key is ",
         "my api key is ",
+        "openai key ",
+        "open ai key ",
+        "openrouter key ",
+        "open router key ",
+        "a p i key ",
+        "sk proj ",
+        "s k proj ",
+        "sk or v1 ",
+        "s k or v1 ",
         "password is ",
         "password:",
         "password=",
@@ -2142,7 +2219,6 @@ pub(crate) fn sensitive(line: &str) -> bool {
         "ghs_",
         "github_pat_",
         "bearer ",
-        "sk-",
         "api key is ",
         "ghp_",
         "access token is ",
@@ -2150,6 +2226,14 @@ pub(crate) fn sensitive(line: &str) -> bool {
     ]
     .iter()
     .any(|s| line.contains(s))
+        || line
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .any(|w| w.starts_with("sk-"))
+        || line.split_once("api key ").is_some_and(|(_, tail)| {
+            tail.split_whitespace()
+                .next()
+                .is_some_and(|w| w.len() >= 12)
+        })
 }
 fn suffix<'a>(s: &'a str, options: &[&str]) -> Option<&'a str> {
     options

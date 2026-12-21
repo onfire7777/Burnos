@@ -325,3 +325,80 @@ impl Drop for Window {
         }
     }
 }
+
+impl Window {
+    pub(crate) fn provider_key(
+        &self,
+        provider: crate::cloud::Provider,
+        practice: bool,
+    ) -> Result<Option<crate::cloud::Secret>> {
+        use crate::cloud::{Secret, wipe};
+        use windows_sys::Win32::{
+            Foundation::{ERROR_CANCELLED, ERROR_SUCCESS},
+            Security::Credentials::*,
+        };
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let target = wide(&format!("BurnOS/{}", provider.host()));
+        let title = wide(if practice {
+            "BurnOS · Test private entry"
+        } else {
+            "BurnOS · Connect a model provider"
+        });
+        let note = if practice {
+            wide("Use fictional text only. This test sends nothing and saves nothing.")
+        } else {
+            wide(&format!(
+                "Paste your {} API key into Password to load models from {}. The microphone is paused. The key stays in memory until disconnect or quit.",
+                provider.name(),
+                provider.host()
+            ))
+        };
+        let ui = CREDUI_INFOW {
+            cbSize: size_of::<CREDUI_INFOW>() as u32,
+            hwndParent: self.hwnd,
+            pszCaptionText: title.as_ptr(),
+            pszMessageText: note.as_ptr(),
+            ..Default::default()
+        };
+        let mut name = [0u16; 514];
+        let label = wide(&format!("{} API key", provider.name()));
+        name[..label.len()].copy_from_slice(&label);
+        let mut key = [0u16; 513];
+        let mut save = 0;
+        let flags = CREDUI_FLAGS_GENERIC_CREDENTIALS
+            | CREDUI_FLAGS_DO_NOT_PERSIST
+            | CREDUI_FLAGS_ALWAYS_SHOW_UI
+            | CREDUI_FLAGS_KEEP_USERNAME;
+        // SAFETY: synchronous CredUI with an owning desktop window and
+        // bounded, live UTF-16 buffers. It does not store the credential.
+        let result = unsafe {
+            CredUIPromptForCredentialsW(
+                &ui,
+                target.as_ptr(),
+                std::ptr::null(),
+                0,
+                name.as_mut_ptr(),
+                name.len() as u32,
+                key.as_mut_ptr(),
+                key.len() as u32,
+                &mut save,
+                flags,
+            )
+        };
+        let outcome = match result {
+            ERROR_CANCELLED => Ok(None),
+            ERROR_SUCCESS => {
+                let size = key.iter().position(|c| *c == 0).unwrap_or(key.len());
+                if size == key.len() || !key[..size].iter().all(|c| *c <= 127) {
+                    Err("That key doesn't look valid.".into())
+                } else {
+                    Secret::parse(key[..size].iter().map(|c| *c as u8).collect()).map(Some)
+                }
+            }
+            _ => Err("The private entry field is unavailable.".into()),
+        };
+        wipe(&mut key);
+        wipe(&mut name);
+        outcome
+    }
+}

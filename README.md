@@ -20,6 +20,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Show context” · “New conversation” | Check this chat’s window or start fresh. |
 | “Show conversations” · “Resume conversation one” | Switch to an earlier retained chat. “What did I ask first?” repeats your own words. |
 | “Show models” · “Use agent model two” | [Choose local models](docs/v2/MODELS.md) separately for chat and agent work. |
+| “Show providers” · “Cloud status” · “Use local” | [Optional cloud chat or agents](docs/v2/CLOUD.md). Keep voice and memory on this device. |
 | “Show voices” · “Preview Bella” · “Keep this voice” | Hear one of the eleven original neural voices before saving a change. |
 | “Open settings” · “Set volume to fifty” | Change the local voice or orb and see the result. |
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |

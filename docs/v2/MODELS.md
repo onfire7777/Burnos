@@ -23,7 +23,7 @@ The [Rust catalog](../../src/models.rs) also recognizes local Qwen3 model layers
 
 - The catalog checks filenames and GGUF v2 or v3 headers. Discovery alone cannot establish compatibility. The picker checks weights up to 10 GiB, inspects up to 256 entries per directory and shows up to 32 choices. It ignores hidden names, linked weights and incompatible headers. A v2 manifest link must resolve to a verified manifest blob under the configured store.
 - [Selection](../../src/harness/model_picker.rs) records a filename or registry tag and a SHA-256 digest in the private profile. The [decoder worker](../../src/brain/dispatch.rs) verifies selected data before a fresh load. Moved or modified weights require an explicit new choice. A hash records the selected bytes and cannot establish the publisher's identity. Only use models from trusted sources that fit available memory.
-- The model receives the same Rust-generated role boundaries, tools and review rules as the bundled decoder. Changing models clears the previous conversation's decoder cache. [Conversation history and Mnemosyne](MEMORY.md) remain available. Account connection, additional model families, custom templates and GPU execution are separate work.
+- The model receives the same Rust-generated role boundaries, tools and review rules as the bundled decoder. Changing models clears the previous conversation's decoder cache. [Conversation history and Mnemosyne](MEMORY.md) remain available. [Cloud connections](CLOUD.md) require a separate choice and start hosted chat with an empty window. Additional local model families, custom templates and GPU execution are separate work.
 
 ## Verify
 

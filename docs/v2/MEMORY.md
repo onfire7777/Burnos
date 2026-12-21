@@ -1,6 +1,6 @@
 # Conversations and memory
 
-BurnOS keeps the active conversation in Rust and uses [Mnemosyne](https://github.com/onfire7777/Mnemosyne/tree/89d3488b22d0da992f6bfe1bd6d0008e19b68592) for long-term memory on this device. Installed builds start locally without an account or open network port. The two desktop packages have separate stores. There is no sync to another computer, Codex or an online service.
+BurnOS keeps the active conversation in Rust and uses [Mnemosyne](https://github.com/onfire7777/Mnemosyne/tree/89d3488b22d0da992f6bfe1bd6d0008e19b68592) for long-term memory on this device. Installed builds start locally without an account or open network port. The two desktop packages have separate stores. There is no memory sync to another computer, Codex or an online service. [Optional cloud models](CLOUD.md) start with a separate chat. BurnOS keeps Mnemosyne recall local. Eligible completed hosted conversations follow the same local recording setting.
 
 ## Try it by voice
 

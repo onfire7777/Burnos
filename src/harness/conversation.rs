@@ -55,9 +55,26 @@ impl Harness {
         self.stop_chat()?;
         self.memory.interrupt();
         self.session.clear();
+        let back_to_local = self.providers.chat.as_ref().is_some_and(|r| {
+            self.profile()
+                .history
+                .iter()
+                .any(|d| d.session == id && d.hosted != Some(r.grant))
+        });
+        if back_to_local {
+            self.providers.chat = None;
+        }
         self.data().select_conversation(id)?;
         self.store.save()?;
         let mut reply = Reply::new(Card::Conversation, format!("Resumed conversation {id}."));
+        if back_to_local {
+            reply = Reply::new(
+                Card::Conversation,
+                format!(
+                    "Resumed conversation {id} with local chat. Its history stays on this device."
+                ),
+            );
+        }
         if let Some(last) = self.profile().active_chat().last() {
             reply.text.push_str(&format!(
                 "\nYou asked  ·  {}\nBurnOS  ·  {}",

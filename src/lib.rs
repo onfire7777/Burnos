@@ -28,6 +28,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
 #[cfg(any(target_os = "macos", windows))]
 pub mod app;
 pub mod brain;
+mod cloud;
 pub mod commands;
 pub mod desktop;
 pub mod harness;

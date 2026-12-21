@@ -64,6 +64,13 @@ pub struct Job {
     pub skill: Option<crate::memory::skills::Skill>,
     #[serde(default)]
     pub skill_rated: bool,
+    /// Pinned non-secret route. Retries must not silently change providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Refuse to resubmit text after a restart, disconnect or new approval,
+    /// even when the new credential selects an identically named model.
+    #[serde(skip)]
+    pub(crate) grant: Option<u64>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Terminal {
@@ -100,6 +107,10 @@ pub struct Dialogue {
     pub superseded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pending: Option<Observation>,
+    /// Only turns generated since this approval may go back to the same
+    /// hosted chat. A restarted app never inherits a transmission grant.
+    #[serde(skip)]
+    pub(crate) hosted: Option<u64>,
 }
 
 pub const CHAT_HISTORY: usize = 16;
@@ -230,6 +241,7 @@ impl Profile {
                 allow_lookup: d.allow_lookup,
                 superseded: false,
                 pending: None,
+                hosted: d.hosted,
             })
             .collect()
     }

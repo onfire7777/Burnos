@@ -76,7 +76,7 @@ impl Ears {
 }
 enum Input {
     Enable(Source, u64),
-    Close,
+    Close(Option<Sender<()>>),
     Configure(Ears),
     Quit,
 }
@@ -244,11 +244,14 @@ impl Voice {
                     match cmd {
                         Input::Configure(next) => options = next,
                         Input::Quit => return,
-                        Input::Close => {
+                        Input::Close(ack) => {
                             stream.take();
                             meters.mic.store(0, Release);
                             buffer.reset();
                             meters.listening.store(false, Release);
+                            if let Some(ack) = ack {
+                                let _ = ack.send(());
+                            }
                         }
                         Input::Enable(source, input_id) => {
                             if input_id != meters.input_id.load(Acquire) {
@@ -374,7 +377,17 @@ impl Voice {
     pub fn close(&self) {
         self.levels.input_id.fetch_add(1, AcqRel);
         self.discard();
-        let _ = self.input.send(Input::Close);
+        let _ = self.input.send(Input::Close(None));
+    }
+    /// Discard queued recognition, then wait for the input worker to drop
+    /// its capture stream before presenting a native protected field.
+    pub(crate) fn suspend_for_key(&self) -> bool {
+        self.stop();
+        self.levels.input_id.fetch_add(1, AcqRel);
+        self.discard();
+        let (tx, rx) = mpsc::channel();
+        self.input.send(Input::Close(Some(tx))).is_ok()
+            && rx.recv_timeout(Duration::from_secs(2)).is_ok()
     }
     pub fn configure(&self, p: &Profile, dictating: bool) {
         let _ = self.input.send(Input::Configure(Ears::new(p, dictating)));

@@ -16,6 +16,8 @@ pub struct State {
     pub speaking: bool,
     pub stopped: bool,
     pub working: bool,
+    /// An active hosted role must stay visible after the panel closes.
+    pub hosted: Option<&'static str>,
     pub thinking: bool,
     pub preparing: bool,
     pub error: bool,

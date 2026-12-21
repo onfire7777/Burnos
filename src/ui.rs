@@ -398,6 +398,27 @@ impl Painter {
                 );
             }
         }
+        if let Some(label) = state.hosted {
+            // Inside the orb square so the badge survives panel dismissal
+            // and uses the same coordinate space on both platforms.
+            let size = 11.5;
+            let span = width(self.face, label, size) + 32.;
+            let x = (w as f32 / scale - span) / 2.;
+            let y = (panel_h + n) as f32 / scale - 24.;
+            self.frame
+                .rect([x, y, span, 21.], 10.5, [85, 133, 164], 235);
+            self.frame
+                .rect([x + 1., y + 1., span - 2., 19.], 9.5, [13, 20, 32], 247);
+            self.frame.rect([x + 9., y + 7., 7., 7.], 3.5, ICE, 255);
+            draw(
+                self.face,
+                &mut self.frame,
+                label,
+                [x + 21., y + 14.6],
+                size,
+                WHITE,
+            );
+        }
         &self.frame
     }
 
@@ -460,7 +481,8 @@ impl Painter {
                 Models => "Try “Use chat model one” or “Show models”",
                 Conversation => "Say “Show conversations” or “New chat”",
                 Task => "Say “Review task” or “Show tasks”",
-                Skill => "Say “Show skills”",
+                Skill => "Say “Show saved skills”",
+                Cloud => "Say “Cloud status” or “Use local”",
                 Note => "Say “List files”",
                 Settings => "Say “Change voice” or “Set volume to 50”",
                 Privacy | Credential => "Say “Use local”",
@@ -570,6 +592,8 @@ pub fn preview(dir: &Path) -> Result<()> {
         ),
         ("volume", Card::Volume, "Volume 72 percent."),
         ("settings", Card::Settings, "Voice settings"),
+        ("providers", Card::Credential, "Connect an account"),
+        ("cloud", Card::Cloud, "Cloud models"),
         ("skills", Card::Skill, "Saved skills"),
         ("voices", Card::Voice, "Voices"),
         (
@@ -620,6 +644,22 @@ pub fn preview(dir: &Path) -> Result<()> {
                     total: 3,
                 }
             }
+            Card::Credential => View::Facts {
+                rows: vec![
+                    ("Available", "OpenAI · OpenRouter".into()),
+                    ("Connected", "None".into()),
+                    ("Key storage", "This session".into()),
+                ],
+                hint: "Say “Connect OpenAI” or “Connect OpenRouter”. Never say a key aloud.",
+            },
+            Card::Cloud => View::Facts {
+                rows: vec![
+                    ("Connected", "OpenRouter".into()),
+                    ("Chat", "OpenRouter · demo/quick".into()),
+                    ("Agents", "Local · Built-in Qwen3 0.6B".into()),
+                ],
+                hint: "Connections last until quit. Say “Use local” to disconnect.",
+            },
             Card::Skill => View::Facts {
                 rows: vec![
                     ("One", "inventory · v2".into()),
@@ -635,6 +675,7 @@ pub fn preview(dir: &Path) -> Result<()> {
         };
         let state = State {
             working: card == Card::Task,
+            hosted: (card == Card::Cloud).then_some("Cloud chat"),
             ..Default::default()
         };
         painter

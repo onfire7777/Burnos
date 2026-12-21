@@ -12,6 +12,8 @@ This branch builds both desktop apps from the same Rust source. A previous Windo
 
 For a safe first run, use fictional data and an empty workspace. See [privacy](PRIVACY.md) before granting additional permissions.
 
+For a different model, say **“Show models”** to see [installed choices](v2/MODELS.md). Say **“Show providers”** to see [optional cloud models](v2/CLOUD.md). An API key belongs in the private field. Never say it aloud. Say **“Use local”** to return both roles to this computer and drop provider connections.
+
 ### If the microphone needs attention
 
 - On Mac, answer the [microphone permission prompt](https://developer.apple.com/documentation/avfoundation/requesting-authorization-to-capture-and-save-media) whenever you're ready. BurnOS waits before opening the device. Click the orb during a pending request to keep input off even if permission arrives later. If access was denied, review System Settings → Privacy & Security → Microphone and click the orb to retry. A locally rebuilt app can prompt again because [macOS tracks privacy permissions using code identity](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac).

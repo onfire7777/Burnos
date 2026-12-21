@@ -12,6 +12,12 @@ A packaged BurnOS 2.0 installation starts with local speech and a local language
 - A configured workspace may contain sensitive data. Begin in an empty test folder. Supported processes run with your account’s privileges. Review a command and the project it will run in before approving it. Project build scripts can run arbitrary code.
 - Treat a wake word and spoken confirmation as convenience controls. A recording, another person or audio from a nearby device may be heard. Check the target before granting accessibility access.
 
+## Optional cloud models
+
+- “Connect OpenAI” and “Connect OpenRouter” pause microphone capture for the private key field. Submitting a key contacts the named provider to verify access and load model names. The key stays in memory while connected. The app does not save it in the profile. A clipboard or clipboard manager may separately retain anything you paste.
+- A second approval can send **new chat text and recent turns within that approval**, **new agent goals**, or both if you approve the roles separately. This includes anything the microphone recognizes as a request. Use mute or turn off the microphone for private conversations. Voice processing stays local. BurnOS does not append Mnemosyne records, local transcripts from other chats, workspace contents or tool results to hosted requests. Completed chats can still be recorded in local history and Mnemosyne.
+- “Cloud status” shows current roles. “Use local” cancels provider work and disconnects both providers. Quitting also ends access in BurnOS. Cancelling, forgetting a memory or clearing local history cannot recall a request already sent. Provider usage fees, routing and retention rules can apply. See [cloud controls and data scope](v2/CLOUD.md).
+
 ## Reset or roll back
 
 Quit BurnOS before copying or moving the profile. See [storage](../src/store.rs) for platform paths and overrides. To reset, move the entire BurnOS 2 folder to a private backup, then restart. Workspace files created elsewhere are separate. The desktop rewrite uses its own profile. The optional offline memory importer stages a copy separately. It leaves the old store and credentials alone. Erasure in 2.0 cannot remove the original 0.27 store or independent copies. Keep backups private and consider later erasures before restoring. Restoring a previous application build does not undo edits made in other apps.

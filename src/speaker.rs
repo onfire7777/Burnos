@@ -58,7 +58,18 @@ pub fn choice(name: &str) -> Option<usize> {
         })
 }
 
+/// Only a foreground conversation may have an audible opening. A finished
+/// answer retains its complete text for captions, history and readback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Delivery {
+    #[default]
+    Whole,
+    Opening(u64, u64),
+    Finish(u64, u64),
+}
+
 pub struct Synth {
+    opening: Option<(u64, u64, String)>,
     voice: Kokoro,
     english: English,
 }
@@ -70,6 +81,7 @@ impl Synth {
             (Kokoro::load(dir), task.join())
         });
         Ok(Self {
+            opening: None,
             voice: model?,
             english: english.map_err(|_| "The pronunciation dictionary failed to load")??,
         })
@@ -77,6 +89,18 @@ impl Synth {
 
     pub fn speak(
         &mut self,
+        text: &str,
+        index: usize,
+        speed: u16,
+        cancelled: impl Fn() -> bool + Sync,
+        output: impl FnMut(Audio) -> Result<()>,
+    ) -> Result<()> {
+        self.speak_part(Delivery::Whole, text, index, speed, cancelled, output)
+    }
+
+    pub fn speak_part(
+        &mut self,
+        delivery: Delivery,
         text: &str,
         index: usize,
         speed: u16,
@@ -89,7 +113,26 @@ impl Synth {
         if !self.english.matches(index) {
             self.english = English::new(index)?;
         }
-        let parts = self.english.chunks(text)?;
+        let earlier = self.opening.take();
+        let mut parts = self.english.chunks(text)?;
+        if let Delivery::Finish(job, run) = delivery
+            && let Some((id, attempt, opening)) = earlier
+            && (job, run) == (id, attempt)
+            && let Some(rest) = text.strip_prefix(&opening)
+        {
+            if rest.trim().is_empty() {
+                return Ok(());
+            }
+            // Keep the same prosody as a single, complete utterance. A G2P
+            // tag can change with extra context, so check the actual phonemes.
+            let head = self.english.chunks(&opening)?;
+            if parts.starts_with(&head) {
+                parts.drain(..head.len());
+            } else {
+                // Already played words must never be pronounced a second time.
+                parts = self.english.chunks(rest.trim_start())?;
+            }
+        }
         for part in parts {
             if cancelled() {
                 break;
@@ -108,6 +151,11 @@ impl Synth {
                     .collect(),
             };
             output(audio)?;
+        }
+        if let Delivery::Opening(job, run) = delivery
+            && !cancelled()
+        {
+            self.opening = Some((job, run, text.into()));
         }
         Ok(())
     }
@@ -227,6 +275,42 @@ pub fn export(root: &Path, name: &str, text: &str, destination: &Path) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "uses original Kokoro data at BURNOS_KOKORO"]
+    fn same_audio_and_no_repeated_words_after_early_speech() -> Result<()> {
+        let mut synth = Synth::new(Path::new(&std::env::var("BURNOS_KOKORO")?), 0)?;
+        for (index, opening, end) in [
+            (0, "The sun is a star.", " It lights the Earth."),
+            (8, "When the sky gets dark,", " the stars come out."),
+        ] {
+            let full = format!("{opening}{end}");
+            let baseline = synth.render(&full, index, 100)?;
+            let mut received = Vec::new();
+            for (delivery, text) in [
+                (Delivery::Opening(3, 2), opening),
+                (Delivery::Finish(3, 2), &full),
+            ] {
+                synth.speak_part(
+                    delivery,
+                    text,
+                    index,
+                    100,
+                    || false,
+                    |clip| {
+                        received.extend(clip.samples);
+                        Ok(())
+                    },
+                )?;
+                assert!(!received.is_empty());
+            }
+            assert!(
+                received == baseline.samples,
+                "different speech on voice {index}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn choices_and_cues_are_bound_to_original_voice_and_speed() {
         for (i, name) in NAMES.iter().enumerate() {

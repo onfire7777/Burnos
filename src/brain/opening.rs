@@ -1,0 +1,149 @@
+//! Publish only the first complete spoken phrase. No partial text enters
+//! chat history. Tools and agent work are never streamed into the speaker.
+use super::*;
+
+fn comparable(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn boundary(partial: &str) -> Option<&str> {
+    let s = partial.trim_start();
+    if s.len() > 160
+        || s.contains([
+            '<',
+            '>',
+            '{',
+            '}',
+            '[',
+            ']',
+            char::REPLACEMENT_CHARACTER,
+            '\n',
+            '\r',
+            '\u{60}',
+            '*',
+            '|',
+            '/',
+        ])
+    {
+        return None;
+    }
+    for (i, c) in s.char_indices() {
+        if !matches!(c, '.' | '?' | '!' | ',' | ';') {
+            continue;
+        }
+        let (through, rest) = s.split_at(i + 1);
+        // Require lookahead. Decimals and punctuation at the end of an
+        // incomplete token must never trigger an early break.
+        if !rest.starts_with(' ') || rest.trim_start().is_empty() {
+            continue;
+        }
+        if c == '.' {
+            let word = s[..i].split_whitespace().next_back()?.to_ascii_lowercase();
+            const ABBREVIATIONS: &[&str] = &[
+                "mr", "mrs", "ms", "dr", "prof", "jr", "sr", "st", "vs", "inc", "etc", "fig", "no",
+                "dept", "vol", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept",
+                "oct", "nov", "dec",
+            ];
+            if word.len() <= 1 || word.contains('.') || ABBREVIATIONS.contains(&word.as_str()) {
+                continue;
+            }
+        }
+        if matches!(c, ',' | ';')
+            && (i < 18
+                || through.split_whitespace().count() < 4
+                || rest.split_whitespace().count() < 2)
+        {
+            // The speech engine might already have chosen this break.
+            // A later comma would otherwise start a new, shorter chunk.
+            return None;
+        }
+        if i < 7 || !through.chars().any(|v| v.is_alphabetic()) {
+            continue;
+        }
+        if through.contains(['"', '“', '”', '(', ')']) {
+            return None;
+        }
+        return Some(through);
+    }
+    None
+}
+
+fn allowed(phrase: &str, question: &str, history: &[Dialogue]) -> bool {
+    let key = comparable(phrase);
+    if key.is_empty()
+        || comparable(question).starts_with(&key)
+        || crate::harness::sensitive(&format!("{} ", tools::normal(phrase)))
+    {
+        return false;
+    }
+    // The final answer can still be rechecked for a repeat or have a
+    // first-person attribution fixed. Do not speak a provisional mistake.
+    if phrase.starts_with("I mentioned ") || phrase.starts_with("I asked you to ") {
+        return false;
+    }
+    !history
+        .iter()
+        .any(|d| comparable(&d.answer).starts_with(&key))
+}
+
+pub(super) fn offer(req: &Request, partial: &str) -> bool {
+    if req.job.role != Role::Talk || req.check().is_err() {
+        return true;
+    }
+    let Some(phrase) = boundary(partial) else {
+        return partial.len() >= 160;
+    };
+    if allowed(phrase, &req.job.goal, &req.history) {
+        let _ = req
+            .events
+            .send(Event::Opening(req.job.id, req.job.run, phrase.to_owned()));
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn speak_only_a_stable_clause() {
+        assert_eq!(
+            boundary("Dr. Lee used 1.75 cups. She stirred"),
+            Some("Dr. Lee used 1.75 cups.")
+        );
+        assert_eq!(
+            boundary("If the water is boiling now, add salt"),
+            Some("If the water is boiling now,")
+        );
+        for wait in [
+            "The price is 1,200 dollars.",
+            "For example, consider the U.S. and",
+            "<think>Use private data. Then",
+            r#"{"tool":"list"}. Next"#,
+            "Start with this. ",
+            "What did Dr. Lee",
+            "At 3.14, add",
+            "This is a file.txt example",
+        ] {
+            assert!(boundary(wait).is_none(), "{wait}");
+        }
+    }
+    #[test]
+    fn no_early_repeat_or_unverified_attribution() {
+        let history = [Dialogue {
+            answer: "Hello! What's up?".into(),
+            ..Default::default()
+        }];
+        for phrase in [
+            "Hello! What's up?",
+            "I asked you to try.",
+            "This is my password.",
+            "How are you?",
+        ] {
+            assert!(!allowed(phrase, "How are you?", &history), "{phrase}");
+        }
+        assert!(allowed("I'm feeling well.", "How are you?", &history));
+    }
+}

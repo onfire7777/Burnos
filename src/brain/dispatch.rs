@@ -8,6 +8,7 @@ use std::{
 };
 
 enum Message {
+    Prime(Sender<Result<()>>),
     Run(Box<Request>),
     Probe {
         candidate: Candidate,
@@ -18,6 +19,13 @@ enum Message {
 pub(crate) struct Dispatcher(SyncSender<Message>);
 
 impl Dispatcher {
+    pub(crate) fn prime(&self) -> Result<Receiver<Result<()>>> {
+        let (tx, rx) = mpsc::channel();
+        self.0
+            .try_send(Message::Prime(tx))
+            .map_err(|_| "Model queue busy")?;
+        Ok(rx)
+    }
     pub fn submit(&self, req: Request) {
         if let Err(e) = self.0.try_send(Message::Run(Box::new(req))) {
             let msg = match e {
@@ -139,6 +147,17 @@ pub(crate) fn start(library: Library) -> Dispatcher {
         while let Ok(message) = rx.recv() {
             match message {
                 Message::Run(req) => worker.run(*req),
+                Message::Prime(report) => {
+                    let result = if worker.resident.is_none() || worker.loaded(&Selection::BuiltIn)
+                    {
+                        worker.using(&Selection::BuiltIn, None, &Cancel::default(), |_, m| {
+                            m.prime()
+                        })
+                    } else {
+                        Err("Another model is active".into())
+                    };
+                    let _ = report.send(result);
+                }
                 Message::Probe {
                     candidate,
                     cancel,

@@ -4,14 +4,18 @@ use super::{Event, Levels, Speak};
 use crate::{
     Result,
     platform::audio,
-    speaker::{self, Synth},
+    speaker::{self, Delivery, Synth},
 };
 use flite_rs::Audio;
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::Ordering::{Acquire, Release},
+        atomic::{
+            AtomicU64,
+            Ordering::{AcqRel, Acquire, Release},
+        },
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
     },
     thread,
@@ -19,7 +23,7 @@ use std::{
 };
 
 pub(super) struct Output {
-    pending: Arc<Mutex<Option<Speak>>>,
+    pending: Arc<Mutex<VecDeque<Speak>>>,
     notify: SyncSender<()>,
 }
 
@@ -27,6 +31,39 @@ struct Clip {
     id: u64,
     volume: u8,
     audio: Audio,
+}
+
+// Opening and completion share an interruptible generation. A later
+// command, mute or stop must invalidate both, even in the gap between them.
+pub(super) fn generation(
+    opening: &mut Option<(u64, u64, u64)>,
+    delivery: Delivery,
+    epoch: &AtomicU64,
+) -> Option<u64> {
+    if let Delivery::Finish(job, run) = delivery
+        && let Some((id, attempt, version)) = *opening
+        && (job, run) == (id, attempt)
+    {
+        *opening = None;
+        return (version == epoch.load(Acquire)).then_some(version);
+    }
+    let version = epoch.fetch_add(1, AcqRel) + 1;
+    if let Delivery::Opening(job, run) = delivery {
+        *opening = Some((job, run, version));
+    }
+    Some(version)
+}
+
+fn enqueue(pending: &mut VecDeque<Speak>, request: Speak) {
+    // At most the opening and its own continuation can wait together.
+    if pending
+        .front()
+        .is_none_or(|r| r.id != request.id || !matches!(r.delivery, Delivery::Opening(..)))
+    {
+        pending.clear();
+    }
+    pending.truncate(1);
+    pending.push_back(request);
 }
 
 impl Output {
@@ -37,7 +74,7 @@ impl Output {
         initial: usize,
         preload: bool,
     ) -> Self {
-        let pending = Arc::new(Mutex::new(None::<Speak>));
+        let pending = Arc::new(Mutex::new(VecDeque::<Speak>::with_capacity(2)));
         let (notify, incoming) = mpsc::sync_channel(1);
         let (clips, ready) = mpsc::sync_channel(2);
         let (out, problems) = (levels.clone(), events.clone());
@@ -50,46 +87,50 @@ impl Output {
             let mut warming = preload.then(|| thread::spawn(move || Synth::new(&path, initial)));
             let mut engine = None;
             while incoming.recv().is_ok() {
-                let Some(Speak {
-                    index,
-                    id,
-                    text,
-                    volume,
-                    speed,
-                }) = queue.lock().unwrap_or_else(|e| e.into_inner()).take()
-                else {
-                    continue;
-                };
-                let cancelled = || id != levels.output_epoch.load(Acquire);
-                if cancelled() || volume == 0 {
-                    continue;
-                }
-                let deliver = |audio| -> Result<()> {
-                    if !cancelled() {
-                        clips
-                            .send(Clip { id, volume, audio })
-                            .map_err(|_| "Audio output stopped")?;
+                loop {
+                    let Some(Speak {
+                        delivery,
+                        index,
+                        id,
+                        text,
+                        volume,
+                        speed,
+                    }) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+                    else {
+                        break;
+                    };
+                    let cancelled = || id != levels.output_epoch.load(Acquire);
+                    if cancelled() || volume == 0 {
+                        continue;
                     }
-                    Ok(())
-                };
-                let mut generate = || -> Result<()> {
-                    if let Some(audio) = speaker::cue(&root, index, speed, &text) {
-                        return deliver(audio);
+                    let deliver = |audio| -> Result<()> {
+                        if !cancelled() {
+                            clips
+                                .send(Clip { id, volume, audio })
+                                .map_err(|_| "Audio output stopped")?;
+                        }
+                        Ok(())
+                    };
+                    let mut generate = || -> Result<()> {
+                        if let Some(audio) = speaker::cue(&root, index, speed, &text) {
+                            return deliver(audio);
+                        }
+                        if engine.is_none() {
+                            engine = Some(if let Some(task) = warming.take() {
+                                task.join().map_err(|_| "Voice model loader stopped")??
+                            } else {
+                                Synth::new(&dir, index)?
+                            });
+                        }
+                        let synth = engine.as_mut().ok_or("Local speech is unavailable")?;
+                        synth.speak_part(delivery, &text, index, speed, cancelled, deliver)
+                    };
+                    if let Err(e) = generate()
+                        && !cancelled()
+                    {
+                        let _ =
+                            events.send(Event::Problem(format!("Could not speak locally. {e}")));
                     }
-                    if engine.is_none() {
-                        engine = Some(if let Some(task) = warming.take() {
-                            task.join().map_err(|_| "Voice model loader stopped")??
-                        } else {
-                            Synth::new(&dir, index)?
-                        });
-                    }
-                    let synth = engine.as_mut().ok_or("Local speech is unavailable")?;
-                    synth.speak(&text, index, speed, cancelled, deliver)
-                };
-                if let Err(e) = generate()
-                    && !cancelled()
-                {
-                    let _ = events.send(Event::Problem(format!("Could not speak locally. {e}")));
                 }
             }
         });
@@ -97,7 +138,10 @@ impl Output {
     }
 
     pub fn push(&self, request: Speak) {
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(request);
+        enqueue(
+            &mut self.pending.lock().unwrap_or_else(|e| e.into_inner()),
+            request,
+        );
         // A queued signal already causes the newest request to be taken.
         let _ = self.notify.try_send(());
     }
@@ -181,6 +225,45 @@ fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completion_shares_an_epoch_but_never_restarts_stopped_audio() {
+        let mut opening = None;
+        let epoch = AtomicU64::new(0);
+        let mut next = |part| generation(&mut opening, part, &epoch);
+        assert_eq!(next(Delivery::Opening(2, 1)), Some(1));
+        assert_eq!(next(Delivery::Finish(2, 1)), Some(1));
+        assert_eq!(next(Delivery::Opening(3, 1)), Some(2));
+        epoch.fetch_add(1, AcqRel);
+        assert_eq!(next(Delivery::Finish(3, 1)), None);
+        assert_eq!(next(Delivery::Opening(4, 1)), Some(4));
+        assert_eq!(next(Delivery::Whole), Some(5));
+        assert_eq!(next(Delivery::Finish(4, 1)), None);
+        assert_eq!(next(Delivery::Finish(5, 1)), Some(6));
+    }
+
+    #[test]
+    fn immediate_completion_cannot_evict_a_matching_opening() {
+        let mut q = VecDeque::new();
+        let request = |id, delivery| Speak {
+            index: 0,
+            id,
+            delivery,
+            text: String::new(),
+            speed: 100,
+            volume: 50,
+        };
+        let first = Delivery::Opening(5, 1);
+        let rest = Delivery::Finish(5, 1);
+        enqueue(&mut q, request(10, first));
+        enqueue(&mut q, request(10, rest));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].delivery, first);
+        assert_eq!(q[1].delivery, rest);
+        enqueue(&mut q, request(11, Delivery::Whole));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].id, 11);
+    }
+
     #[test]
     fn stale_pcm_never_opens_output() {
         let levels = Levels::default();

@@ -115,3 +115,35 @@ Mean process CPU time across the two measured runs per version fell from 2.76 to
 ```sh
 BURNOS_MODELS="$PWD/models" /usr/bin/time -lp target/release/burnos rehearse 12 open-settings.wav
 ```
+## December 21 · First local speech
+
+The [dialogue benchmark](../../src/bin/voice_check/dialogue.rs) times 12 fixed questions, each in a fresh conversation with no personal history, provider or microphone. The clock starts when the harness receives the final text. It stops when Kokoro produces the first PCM clip. This excludes recognition, silence detection and device playback. The benchmark also hashes the complete PCM for each reply. It reports a failed answer separately and exits unsuccessfully if any question fails.
+
+```sh
+cargo build --offline --locked --release --bin voice_check
+target/release/voice_check ../models --dialogue
+target/release/voice_check ../models --dialogue --prime
+target/release/voice_check ../models --dialogue --prime --whole
+```
+
+These are representative measurements in milliseconds from the same M1 Pro, model files and default voice. The first two columns use [the prior runtime](https://github.com/onfire7777/Burnos/commit/772c943f6cc02d6879161f381ea8102ccbb1a789) with the same timed questions. “Cold” loads the decoder on question one. “Ready” prepares the built-in chat model’s fixed instructions before the first question, as the desktop can now do after microphone startup and unmuting. “Whole” uses the prepared decoder and waits for the complete answer before starting speech. Preparation took 1.10, 1.00 and 0.99 seconds on those three runs.
+
+| Question | Prior A | Prior B | Cold | Ready A | Ready B | Whole |
+|---|---:|---:|---:|---:|---:|---:|
+| Paris (first) | 2264 | 1748 | 1925 | 699 | 789 | 657 |
+| Sky color | failed | failed | 1650 | 1621 | 1989 | 1575 |
+| Compiler | 1278 | 1271 | 891 | 1088 | 839 | 881 |
+| Multiplication | 1052 | 1053 | 752 | 859 | 699 | 659 |
+| Dog story | 1858 | 1703 | 1004 | 989 | 1054 | 1605 |
+| Study | 1322 | 1301 | 1056 | 990 | 909 | 1027 |
+| Sun and Moon | 1131 | 1132 | 788 | 784 | 721 | 801 |
+| Beach | 1501 | 1303 | 1259 | 998 | 899 | 886 |
+| Seeds | 1687 | 1810 | 1015 | 1042 | 949 | 1240 |
+| Palindrome | 1687 | 1522 | 752 | 805 | 715 | 1122 |
+| RAM | 1592 | 1470 | 1098 | 997 | 1217 | 1390 |
+| Planets | 1171 | 1367 | 844 | 842 | 806 | 1168 |
+| Median of 11 common successes | 1501 | 1367 | 1004 | 989 | 839 | 1027 |
+
+All eleven common answers and their complete PCM hashes agreed across the runs. The two prior runs stopped on a repeating token in the second answer. The new decoder detects shorter cycles and makes at most one bounded sampling retry, before any opening has been released. It follows [Qwen’s non-thinking recommendations](https://huggingface.co/Qwen/Qwen3-0.6B#best-practices) for temperature, top-p and top-k on that retry. The repeated case produced speech on all four new runs. The small model’s explanation overemphasized water vapor and missed the physical mechanism. Answer quality remains an open issue. A slow retry, host scheduling and startup can still dominate an individual result.
+
+[Fixed instruction reuse](../../src/brain.rs) now stops before the final token that can merge with incoming text. A cold pass splits at the identical point and resumes aligned blocks. [Opening detection](../../src/brain/opening.rs) waits for punctuation and lookahead. [Playback](../../src/voice/playback.rs) keeps both parts under the same stop signal. Only complete answers enter history. The first-phrase design draws on [pi-speak’s chunking strategy](https://github.com/benjaminjamesxyz/pi-speak/blob/9fdf1baf142c1eec00235611c899b9fedbbd0492/src/text/chunker.rs). BurnOS uses its own Rust decoder, phoneme pipeline and synthesis. The large differences on multi-clause answers reflect overlap. Many short answers cannot start earlier through splitting alone. No Skydive, live microphone or physical Windows timing was measured here.

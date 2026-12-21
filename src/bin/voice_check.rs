@@ -1,6 +1,8 @@
 //! Render the same corpus through all packaged voices. Compare transcription
 //! on raw speech, zero-padded speech and the exact production endpoint policy.
 //! No speaker, microphone, saved conversations or executed commands.
+#[path = "voice_check/dialogue.rs"]
+mod dialogue;
 use burnos::{
     Result,
     kokoro::VOICES,
@@ -108,6 +110,9 @@ fn main() -> Result<()> {
             .nth(1)
             .ok_or("Supply the models directory")?,
     );
+    if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--dialogue")) {
+        return dialogue::run(&root);
+    }
     if std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--replay")) {
         return replay(
             root,

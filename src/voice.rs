@@ -50,6 +50,7 @@ struct Levels {
     overrun: AtomicBool,
 }
 struct Speak {
+    delivery: speaker::Delivery,
     index: usize,
     speed: u16,
     text: String,
@@ -123,6 +124,7 @@ pub struct Voice {
     events: Receiver<Event>,
     input: Sender<Input>,
     speech: playback::Output,
+    opening: Option<(u64, u64, u64)>,
 }
 impl Voice {
     pub fn start(assets: PathBuf, profile: &Profile, preload: bool) -> Self {
@@ -361,6 +363,7 @@ impl Voice {
             events: events_rx,
             input,
             speech: speak,
+            opening: None,
         }
     }
     pub fn connect(&self, source: Source) {
@@ -382,10 +385,20 @@ impl Voice {
     pub fn stop(&self) {
         self.levels.output_epoch.fetch_add(1, AcqRel);
     }
-    pub fn say(&self, p: &Profile, text: &str, preview: Option<usize>) {
-        let id = self.levels.output_epoch.fetch_add(1, AcqRel) + 1;
+    pub(crate) fn say(
+        &mut self,
+        p: &Profile,
+        text: &str,
+        preview: Option<usize>,
+        delivery: speaker::Delivery,
+    ) {
+        let Some(id) = playback::generation(&mut self.opening, delivery, &self.levels.output_epoch)
+        else {
+            return;
+        };
         if !text.is_empty() && p.volume > 0 {
             self.speech.push(Speak {
+                delivery,
                 index: preview.or_else(|| speaker::voice_id(&p.voice)).unwrap_or(0),
                 speed: p.speed,
                 text: text.to_owned(),

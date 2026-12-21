@@ -148,14 +148,17 @@ impl Harness {
         self.readback.is_some()
     }
 
-    pub(super) fn keep(&mut self, reply: Reply) -> Reply {
-        if reply.text.is_empty()
+    pub(super) fn keep(&mut self, mut reply: Reply) -> Reply {
+        if matches!(reply.delivery, speaker::Delivery::Opening(..))
+            || reply.text.is_empty()
             || matches!(reply.card, Card::Approval | Card::Credential | Card::Error)
         {
             return reply;
         }
+        let delivery = std::mem::take(&mut reply.delivery);
         let book = Pages::new(reply);
-        let front = book.response();
+        let mut front = book.response();
+        front.delivery = delivery;
         self.readback = Some(book);
         front
     }

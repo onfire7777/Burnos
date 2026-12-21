@@ -1,6 +1,7 @@
 //! A resident, CPU-only decoder. No local server and no automatic network fallback.
 //! An agent can propose actions. Only the owner of the active turn can authorize them.
 mod dispatch;
+mod opening;
 pub(crate) mod window;
 use crate::{
     Result,
@@ -170,6 +171,28 @@ impl Brain {
         Ok(best)
     }
 
+    /// Prepare only the fixed chat instructions while the user starts
+    /// speaking. No microphone, profile, recall or conversation data here.
+    fn prime(&self) -> Result<()> {
+        if self.talk.get().is_some() {
+            return Ok(());
+        }
+        let (header, _) = Prompt::single(TALK, "").local();
+        let mut ids = self.encode(&header);
+        ids.pop(); // the final newline can merge with the following speaker
+        if ids.is_empty() {
+            return Err("Empty voice instructions".into());
+        }
+        let mut kv = self.model.config.new_kv_caches();
+        for (i, part) in ids.chunks(BLOCK).enumerate() {
+            let _ = self.model.forward_batch_last(part, i * BLOCK, &mut kv);
+        }
+        if kv.iter().all(|c| c.positions() == ids.len()) {
+            let _ = self.talk.set(Prefix { ids, kv });
+        }
+        Ok(())
+    }
+
     fn prefill(
         &self,
         prompt: &Prompt<'_>,
@@ -185,7 +208,8 @@ impl Brain {
         };
         let (header, ids) = self.fitted(prompt, limit)?;
         // Never split the prompt before tokenization. BPE can merge across the
-        // header boundary. Retain whole blocks to preserve the cold math path.
+        // header boundary. Leave the last instruction token out of the shared
+        // cache, because it can merge with the first word or a leading newline.
         let mut save = 0;
         let fixed = slot
             .get()
@@ -199,22 +223,33 @@ impl Brain {
             (prefix.ids.len(), prefix.kv.clone())
         } else {
             if slot.get().is_none() {
-                let shared = self
-                    .encode(&header)
+                let static_ids = self.encode(&header);
+                let shared = static_ids
                     .iter()
                     .zip(&ids)
                     .take_while(|(a, b)| a == b)
                     .count();
-                save = shared.min(ids.len().saturating_sub(1)) / BLOCK * BLOCK;
+                save = shared
+                    .min(static_ids.len().saturating_sub(1))
+                    .min(ids.len().saturating_sub(1));
             }
             (0, self.model.config.new_kv_caches())
         };
         let mut logits = vec![];
-        for (chunk, part) in ids[offset..].chunks(BLOCK).enumerate() {
+        // Split the cold pass exactly at the immutable boundary. Align every
+        // later batch to a full block for conversation cache compatibility.
+        let mut position = offset;
+        while position < ids.len() {
             check()?;
-            let position = offset + chunk * BLOCK;
-            logits = self.model.forward_batch_last(part, position, &mut cache);
-            if position + part.len() == save && cache.iter().all(|c| c.positions() == save) {
+            let mut end = ids.len().min((position / BLOCK + 1) * BLOCK);
+            if position < save {
+                end = end.min(save);
+            }
+            logits = self
+                .model
+                .forward_batch_last(&ids[position..end], position, &mut cache);
+            position = end;
+            if position == save && cache.iter().all(|c| c.positions() == save) {
                 check()?;
                 // This is the CPU-only decoder. All layers' rows live on host.
                 let _ = slot.set(Prefix {
@@ -232,31 +267,89 @@ impl Brain {
         check: impl Fn() -> Result<()>,
         session: Option<&window::Lease>,
     ) -> Result<String> {
+        self.generate(prompt, limit, check, session, None)
+    }
+    fn generate(
+        &self,
+        prompt: &Prompt<'_>,
+        limit: usize,
+        check: impl Fn() -> Result<()>,
+        session: Option<&window::Lease>,
+        preview: Option<&Request>,
+    ) -> Result<String> {
+        if let Some(value) = self.decode(prompt, limit, &check, session, preview, None)? {
+            return Ok(value);
+        }
+        // A cycle before the opening was spoken gets one fresh decode.
+        // Keep retries out of the action channel and out of chat history.
+        check()?;
+        let sampling = frink_inference::models::SamplingParams {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.8,
+            presence_penalty: 0.4,
+            ..Default::default()
+        };
+        self.decode(prompt, limit, &check, None, None, Some(&sampling))?
+            .ok_or_else(|| "I couldn't get a reliable reply. Could you rephrase that?".into())
+    }
+
+    fn decode(
+        &self,
+        prompt: &Prompt<'_>,
+        limit: usize,
+        check: &impl Fn() -> Result<()>,
+        session: Option<&window::Lease>,
+        mut preview: Option<&Request>,
+        sampling: Option<&frink_inference::models::SamplingParams>,
+    ) -> Result<Option<String>> {
+        use frink_inference::models::{PenaltyWindow, Sampler};
+        let mut sampler = Sampler::new(42);
+        let mut sampled = Vec::new();
+        let allow_early = preview.is_some();
         let Prepared {
             ids,
             mut cache,
             mut logits,
-        } = self.prefill(prompt, limit, &check, session)?;
+        } = self.prefill(prompt, limit, check, session)?;
         let positions = ids.len();
         let mut out = Vec::new();
         for i in 0..limit {
             check()?;
-            let id = logits
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v.is_finite())
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .ok_or("Missing model prediction")?
-                .0;
+            let id = if let Some(params) = sampling {
+                let id = sampler.sample(&logits, params, PenaltyWindow::new(&ids, &sampled));
+                sampled.push(id);
+                id
+            } else {
+                logits
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.is_finite())
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .ok_or("Missing model prediction")?
+                    .0
+            };
             if self.stop.contains(id) {
                 break;
             }
             out.push(id as u32);
+            if prompt.instruction == TALK && repeating(&out) {
+                if allow_early && preview.is_none() {
+                    return Err("I lost the rest of that reply. Could you rephrase that?".into());
+                }
+                return Ok(None);
+            }
             if out
                 .last_chunk::<24>()
                 .is_some_and(|end| end[..16] == end[8..])
             {
                 return Err("Repeated response stopped".into());
+            }
+            if let Some(request) = preview
+                && out.len() >= 4
+                && opening::offer(request, &self.tokens.decode(&out))
+            {
+                preview = None;
             }
             if i + 1 < limit {
                 logits = self.model.forward_token(id, positions + i, &mut cache)
@@ -274,11 +367,20 @@ impl Brain {
         if let Some(window) = session.filter(|_| prompt.instruction == TALK) {
             window.save(&self.identity, ids, cache);
         }
-        Ok(visible.to_owned())
+        Ok(Some(visible.to_owned()))
     }
     pub fn ask(&self, text: &str) -> Result<String> {
         self.complete(&Prompt::single(TALK, text), 128, || Ok(()), None)
     }
+}
+fn repeating(tokens: &[u32]) -> bool {
+    tokens
+        .last_chunk::<4>()
+        .is_some_and(|v| v.iter().all(|x| *x == v[0]))
+        || (2..=10.min(tokens.len() / 3)).any(|size| {
+            let tail = &tokens[tokens.len() - 3 * size..];
+            tail[size..] == tail[..2 * size]
+        })
 }
 const TALK: &str = "You are BurnOS, an English-speaking voice assistant written in Rust. Give a direct answer in one or two short, natural spoken sentences. No markdown. You cannot take actions in this conversation. Never claim to have run a tool, modified a file or verified an outcome.";
 const AGENT: &str = r#"You are BurnOS. To act, output exactly ONE JSON object. Examples:
@@ -356,6 +458,7 @@ impl Tool {
 
 #[derive(Debug)]
 pub enum Event {
+    Opening(u64, u64, String),
     Step(u64, u64, String),
     Propose {
         id: u64,
@@ -373,6 +476,7 @@ pub enum Event {
 }
 
 pub struct Request {
+    pub(crate) early_speech: bool,
     pub(crate) model: crate::models::Selection,
     pub(crate) session: Option<window::Lease>,
     pub job: Job,
@@ -495,7 +599,7 @@ fn work(model: &Brain, req: &Request, trace: &mut Vec<String>) -> Result<Outcome
         } else {
             "Reviewing evidence"
         });
-        let mut answer = model.complete(
+        let mut answer = model.generate(
             &Prompt {
                 instruction: if agent { AGENT } else { TALK },
                 question: &question,
@@ -504,6 +608,7 @@ fn work(model: &Brain, req: &Request, trace: &mut Vec<String>) -> Result<Outcome
             if agent { 224 } else { 112 },
             check,
             req.session.as_ref(),
+            (!agent && req.early_speech).then_some(req),
         )?;
         check()?;
         // A repeated answer can be legitimate. Check it without previous
@@ -585,6 +690,34 @@ mod tests {
     }
     #[test]
     #[ignore = "requires BURNOS_QWEN"]
+    fn conversation_recovers_from_a_known_loop_on_the_bundled_decoder() -> Result<()> {
+        let model = Brain::load(Path::new(&std::env::var("BURNOS_QWEN")?))?;
+        model.prime()?;
+        let value = model.ask("Why is the sky blue?")?;
+        assert!(value.len() > 8 && !value.contains("<think>"));
+        let chars = value.chars().map(|c| c as u32).collect::<Vec<_>>();
+        assert!(
+            !chars
+                .windows(4)
+                .any(|chunk| chunk.iter().all(|v| *v == chunk[0]))
+        );
+        Ok(())
+    }
+    #[test]
+    fn catch_short_and_long_cycles_before_they_reach_speech() {
+        for pattern in [
+            vec![12],
+            vec![4, 5],
+            vec![11, 12, 13],
+            (1..=8).collect::<Vec<_>>(),
+        ] {
+            let tokens = pattern.repeat(4);
+            assert!(repeating(&tokens));
+        }
+        assert!(!repeating(&[1, 1, 1, 4, 5, 4, 5, 6]));
+    }
+    #[test]
+    #[ignore = "requires BURNOS_QWEN"]
     fn shared_prefix_is_exact_across_turns_and_never_stores_user_tokens() {
         let mut brain = Brain::load(Path::new(&std::env::var_os("BURNOS_QWEN").unwrap())).unwrap();
         let cancel = || Err("Stop".into());
@@ -612,8 +745,11 @@ mod tests {
             assert!(saved.ids.len() >= BLOCK);
             let header = format!("<|im_start|>system\n{instruction}<|im_end|>\n<|im_start|>user\n");
             assert!(brain.encode(&header).starts_with(&saved.ids));
-            assert_eq!(saved.ids.len() % BLOCK, 0);
+            assert!(brain.encode(&header).len() - saved.ids.len() <= 2);
             drop(saved);
+            if instruction == TALK {
+                brain.prime().unwrap();
+            }
             brain
                 .prefill(
                     &Prompt::single(instruction, "a different, private query"),

@@ -118,6 +118,7 @@ impl Picker {
         }
         self.shown = Some(Instant::now());
         Reply {
+            delivery: Default::default(),
             view: View::Models { items, total: n },
             card: Card::Models,
             text: rows.join("\n"),
@@ -178,6 +179,7 @@ impl Harness {
             _ => "an installed local model".to_string(),
         };
         Reply {
+            delivery: Default::default(),
             view: View::Facts {
                 rows: vec![("Chat", chat.label()), ("Agents", agents.label())],
                 hint: "Say “Show models” to choose.",

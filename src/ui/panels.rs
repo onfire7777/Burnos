@@ -243,6 +243,7 @@ mod tests {
                 let r = Reply {
                     card: Card::Settings,
                     view,
+                    delivery: Default::default(),
                     spoken: String::new(),
                     text: "sample".into(),
                 };

@@ -77,6 +77,7 @@ pub use views::{ModelRow, View};
 pub struct Reply {
     pub card: Card,
     pub view: View,
+    pub delivery: speaker::Delivery,
     pub text: String,
     pub spoken: String,
 }
@@ -85,6 +86,7 @@ impl Reply {
         let text = text.into();
         let spoken = clip(&text, 330);
         Self {
+            delivery: Default::default(),
             view: View::Standard,
             card,
             text,
@@ -93,6 +95,7 @@ impl Reply {
     }
     pub fn silent(card: Card, text: impl Into<String>) -> Self {
         Self {
+            delivery: Default::default(),
             view: View::Standard,
             card,
             text: text.into(),
@@ -129,6 +132,7 @@ struct Pending {
 }
 pub struct Harness {
     memory: recall::Recall,
+    early_speech: bool,
     session: brain::window::Window,
     pub store: Store,
     pub muted: bool,
@@ -180,6 +184,7 @@ impl Harness {
         let library = crate::models::Library::new(model, &store.dir);
         Ok(Self {
             memory: recall::Recall::default(),
+            early_speech: false,
             session: brain::window::Window::default(),
             awake: store.data.wake.is_none(),
             input_off: store.data.input_off,
@@ -205,6 +210,21 @@ impl Harness {
             preview_voice: None,
             devices: Vec::new(),
         })
+    }
+    /// Desktop and audio diagnostics can consume a two-part spoken reply.
+    /// Text-only clients receive one final answer by default.
+    pub fn enable_early_speech(&mut self) {
+        self.early_speech = true;
+    }
+    pub fn warm_builtin_chat(&self) -> Result<Receiver<Result<()>>> {
+        if self.muted
+            || self.input_off
+            || self.busy()
+            || self.profile().chat_model != crate::models::Selection::BuiltIn
+        {
+            return Err("Automatic voice warmup skipped".into());
+        }
+        self.model.prime()
     }
     pub fn profile(&self) -> &Profile {
         &self.store.data
@@ -422,6 +442,7 @@ impl Harness {
         let cancel = Arc::new(AtomicBool::new(false));
         self.running.insert(id, cancel.clone());
         let req = Request {
+            early_speech: self.early_speech,
             model: if job.role == Role::Talk {
                 self.profile().chat_model.clone()
             } else {
@@ -487,7 +508,8 @@ impl Harness {
     }
     fn apply_event(&mut self, event: Event) -> Result<Option<Reply>> {
         let (id, run) = match &event {
-            Event::Step(id, run, _)
+            Event::Opening(id, run, _)
+            | Event::Step(id, run, _)
             | Event::Done { id, run, .. }
             | Event::Propose { id, run, .. } => (*id, *run),
         };
@@ -501,6 +523,21 @@ impl Harness {
             return Ok(None);
         };
         match event {
+            Event::Opening(_, _, phrase) => {
+                if !self.early_speech
+                    || job.role != Role::Talk
+                    || self.muted
+                    || self.dictating
+                    || self.pending.is_some()
+                    || self.input_off
+                    || !self.awake
+                {
+                    return Ok(None);
+                }
+                let mut r = Reply::new(Card::Caption, phrase);
+                r.delivery = speaker::Delivery::Opening(id, run);
+                Ok(Some(r))
+            }
             Event::Propose { tool, trace, .. } => {
                 if job.role != Role::Agent {
                     return Err("Only agent tasks can propose tools".into());
@@ -575,10 +612,16 @@ impl Harness {
                     ..Default::default()
                 });
                 let reply = match job.role {
-                    Role::Talk => Reply::new(
-                        if success { Card::Caption } else { Card::Error },
-                        answer.clone(),
-                    ),
+                    Role::Talk => {
+                        let mut r = Reply::new(
+                            if success { Card::Caption } else { Card::Error },
+                            answer.clone(),
+                        );
+                        if success && self.early_speech {
+                            r.delivery = speaker::Delivery::Finish(id, run);
+                        }
+                        r
+                    }
                     _ => {
                         let mut r = Reply::new(
                             if job.role == Role::Terminal {
@@ -1192,6 +1235,7 @@ impl Harness {
         self.data().voice = VOICES[index].into();
         self.store.save()?;
         Ok(Some(Reply {
+            delivery: Default::default(),
             view: View::Standard,
             card: Card::Voice,
             text: format!(
@@ -1209,6 +1253,7 @@ impl Harness {
                 let p = self.profile();
                 let name = NAMES[speaker::voice_id(&p.voice).unwrap_or(0)];
                 return Ok(Some(Reply {
+                    delivery: Default::default(),
                     view: View::settings(p),
                     card: Card::Settings,
                     text: format!(
@@ -1269,6 +1314,7 @@ impl Harness {
             | "list voices"
             | "what voices are available" => {
                 return Ok(Some(Reply {
+                    delivery: Default::default(),
                     view: View::voices(self.profile(),self.preview_voice),
                     card: Card::Voice,
                     text: "Original · Bella · Nicole · Sarah · Sky · Adam · Michael · Emma · Isabella · George · Lewis\nSay “preview Bella” or “use voice two”.".into(),
@@ -1403,6 +1449,7 @@ impl Harness {
                 {
                     self.preview_voice = Some(index);
                     return Ok(Some(Reply {
+                        delivery: Default::default(),
                         view: View::voices(self.profile(), Some(index)),
                         card: Card::Voice,
                         text: format!(
@@ -1711,6 +1758,12 @@ impl Harness {
             self.muted = true;
             self.awake = true;
             return Ok(self.toggle());
+        }
+        // A fresh spoken command supersedes the conversational response,
+        // including an opening waiting on the worker. Agent and terminal
+        // jobs continue until the user explicitly stops them.
+        if !self.muted && self.awake && !self.running.is_empty() {
+            self.stop_chat()?;
         }
         if commands::starts_typing(control) {
             self.desktop.begin_dictation()?;
@@ -2197,6 +2250,74 @@ mod tests {
             assert_eq!(h.profile().chat_start, 0);
             assert_eq!(h.profile().recent_chat().last().unwrap().request, "q19");
         });
+    }
+
+    #[test]
+    fn only_complete_chat_enters_history_and_readback() {
+        run(|h, _| {
+            let (dormant, _rx) = brain::Dispatcher::dormant();
+            h.model = dormant;
+            h.enable_early_speech();
+            h.hear("Tell me about Mars");
+            let job = h.profile().jobs.last().unwrap();
+            let (id, attempt) = (job.id, job.run);
+            let first = "Mars is a planet.";
+            let r = h
+                .apply_event(Event::Opening(id, attempt, first.into()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(h.keep(r).delivery, speaker::Delivery::Opening(id, attempt));
+            assert!(h.profile().history.is_empty());
+            let text = "Mars is a planet. It has two moons.";
+            let r = h
+                .apply_event(Event::Done {
+                    id,
+                    run: attempt,
+                    success: true,
+                    answer: text.into(),
+                    trace: vec![],
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(h.keep(r).delivery, speaker::Delivery::Finish(id, attempt));
+            assert!(
+                h.apply_event(Event::Opening(id, attempt, first.into()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(h.profile().history.len(), 1);
+            assert_eq!(h.profile().history[0].answer, text);
+            let replay = h.hear("Repeat that");
+            assert_eq!(replay.spoken, text);
+            assert_eq!(replay.delivery, speaker::Delivery::Whole);
+        })
+    }
+
+    #[test]
+    fn a_setting_interrupts_an_opening_without_stopping_the_agent() {
+        run(|h, _| {
+            let (tx, _rx) = brain::Dispatcher::dormant();
+            h.model = tx;
+            h.enable_early_speech();
+            h.new_job("Review the notes", Role::Agent, None, String::new())
+                .unwrap();
+            let worker = h.profile().jobs.last().unwrap().id;
+            h.hear("Tell a story about a planet");
+            let job = h.profile().jobs.last().unwrap();
+            let (id, attempt) = (job.id, job.run);
+            assert_eq!(h.hear("Open settings").card, Card::Settings);
+            assert_eq!(
+                h.select(Some(worker), false).unwrap().status,
+                Status::Running
+            );
+            assert_eq!(h.select(Some(id), false).unwrap().status, Status::Cancelled);
+            assert!(
+                h.apply_event(Event::Opening(id, attempt, "Mars is red.".into()))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(h.profile().history.is_empty());
+        })
     }
 
     #[test]

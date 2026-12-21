@@ -49,6 +49,7 @@ struct App {
     after_click: Option<(Instant, bool)>,
     menu_open: bool,
     greeted: bool,
+    primed: bool,
     device_failed: bool,
     microphone: Microphone,
 }
@@ -61,7 +62,8 @@ impl App {
             } else {
                 None
             };
-            self.voice.say(self.h.profile(), &r.spoken, preview)
+            self.voice
+                .say(self.h.profile(), &r.spoken, preview, r.delivery)
         }
         let seconds = match r.card {
             Card::Approval if self.h.has_pending() => 31,
@@ -94,6 +96,7 @@ impl App {
             self.h.awaiting_setup = true;
             self.show(Reply {
                 view: Default::default(),
+                delivery: Default::default(),
                 card: Card::Welcome,
                 text: "I’m listening on this device. Say “I’m ready” or ask me anything.".into(),
                 spoken: speaker::HELLO.into(),
@@ -322,6 +325,10 @@ impl App {
                 }
             }
         }
+        if !self.primed && !self.testing && self.loaded && self.stream && !self.h.muted {
+            self.primed = true;
+            let _ = self.h.warm_builtin_chat();
+        }
         if let Some(r) = self.h.poll() {
             self.show(r)
         }
@@ -401,6 +408,7 @@ pub fn run(options: Launch) -> Result<()> {
         workspace.as_deref(),
         desktop,
     )?;
+    h.enable_early_speech();
     if let Some(dir) = std::env::current_exe()?.parent() {
         #[cfg(target_os = "macos")]
         let runtime = dir.parent().unwrap_or(dir).join("Resources/mnemosyne");
@@ -427,6 +435,7 @@ pub fn run(options: Launch) -> Result<()> {
         after_click: None,
         menu_open: false,
         greeted: false,
+        primed: false,
         device_failed: false,
         microphone: Microphone::default(),
     };

@@ -1,0 +1,345 @@
+//! Distinguish speech supplied by the owner from an answer. A match is
+//! never used to authorize a command or to edit a user's original record.
+mod similarity;
+
+use super::{Dialogue, same_answer};
+use crate::tools::normal;
+
+pub(crate) fn literal(goal: &str) -> Option<&str> {
+    let goal = goal.trim();
+    let mut words = goal.split_whitespace();
+    let mut first = words.next()?;
+    if first.eq_ignore_ascii_case("please") {
+        first = words.next()?;
+    }
+    let verb = first.to_ascii_lowercase();
+    let following = words
+        .next()?
+        .trim_end_matches([',', ':'])
+        .to_ascii_lowercase();
+    match (verb.as_str(), following.as_str()) {
+        ("repeat", "after")
+            if words
+                .next()?
+                .trim_end_matches([',', ':'])
+                .eq_ignore_ascii_case("me") => {}
+        ("repeat" | "say", "exactly") | ("quote", "me") | ("echo", "back") => {}
+        _ => return None,
+    }
+    let first_value = words.next()?;
+    Some(&goal[first_value.as_ptr() as usize - goal.as_ptr() as usize..])
+}
+
+fn tokens(raw: &str) -> String {
+    let mut key = String::new();
+    for c in raw.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            key.push(c)
+        } else if !matches!(c, '\'' | '’') && !key.ends_with(' ') && !key.is_empty() {
+            key.push(' ')
+        }
+    }
+    key.truncate(key.trim_end().len());
+    key
+}
+
+fn peeled(mut s: &str) -> &str {
+    const LEADS: &[&str] = &[
+        "you just said ",
+        "you said ",
+        "you asked me to ",
+        "you asked ",
+        "youre asking ",
+        "you are asking ",
+        "what you said was ",
+        "i heard you say ",
+        "i heard ",
+        "your question is ",
+        "your request is ",
+        "the user said ",
+        "user ",
+        "assistant ",
+        "burnos ",
+        "okay ",
+        "ok ",
+        "sure ",
+        "of course ",
+        "got it ",
+        "please ",
+    ];
+    for _ in 0..4 {
+        let Some(rest) = LEADS.iter().find_map(|p| s.strip_prefix(p)) else {
+            break;
+        };
+        s = rest;
+    }
+    s
+}
+
+fn mirrored(goal: &str, answer: &str) -> bool {
+    for (subject, reflection) in [
+        ("my ", "your "),
+        ("i am ", "you are "),
+        ("i am ", "youre "),
+        ("im ", "youre "),
+        ("im ", "you are "),
+        ("i ", "you "),
+        ("our ", "your "),
+    ] {
+        if let Some(a) = goal.strip_prefix(subject)
+            && let Some(b) = answer.strip_prefix(reflection)
+            && a == b
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_copy(goal: &str, answer: &str, older: bool) -> bool {
+    if goal.is_empty() || answer.is_empty() {
+        return false;
+    }
+    let a = peeled(goal);
+    let b = peeled(answer);
+    let count = b.split_whitespace().count();
+    if older
+        && count < 3
+        && !(count == 2
+            && matches!(
+                a.split_whitespace().next(),
+                Some(
+                    "open"
+                        | "close"
+                        | "click"
+                        | "write"
+                        | "launch"
+                        | "show"
+                        | "run"
+                        | "start"
+                        | "send"
+                        | "type"
+                )
+            ))
+    {
+        return false;
+    }
+    if a == b || same_answer(a, b) || mirrored(a, b) {
+        return true;
+    }
+    // Substrings catch a truncated recollection. Require word boundaries
+    // and enough text that a concise factual answer remains valid.
+    if count >= 4
+        && a.len() > b.len()
+        && a.match_indices(b).any(|(i, _)| {
+            (i == 0 || a.as_bytes()[i - 1] == b' ')
+                && a.as_bytes().get(i + b.len()).is_none_or(|&v| v == b' ')
+        })
+    {
+        return true;
+    }
+    // Bound worst-case LCS work, and never mistake new numbers or words
+    // such as "not" for a tiny correction to an otherwise identical copy.
+    if count < 4 || a.len().max(b.len()) > 512 || a.len().min(b.len()) < 16 {
+        return false;
+    }
+    let changed = b
+        .split_whitespace()
+        .filter(|w| !a.split_whitespace().any(|v| v == *w));
+    if changed.clone().any(|w| {
+        w.chars().any(char::is_numeric)
+            || matches!(
+                w,
+                "not" | "no" | "never" | "yes" | "dont" | "wont" | "cant" | "isnt"
+            )
+    }) {
+        return false;
+    }
+    if changed.take(2).count() > 1 {
+        return false;
+    }
+    similarity::sequence_similarity_at_least(a, b, 0.925)
+}
+
+pub(crate) fn copied_request(request: &str, answer: &str) -> bool {
+    literal(request).is_none() && matches_copy(&tokens(request), &tokens(answer), false)
+}
+
+fn recall(goal: &str) -> bool {
+    let key = normal(goal);
+    literal(goal).is_some()
+        || [
+            "what did i ",
+            "what was my ",
+            "what have i ",
+            "what is my ",
+            "whats my ",
+            "do you remember ",
+            "repeat ",
+            "read back ",
+            "quote ",
+            "remind me ",
+            "translate ",
+            "rephrase ",
+            "summarize what i ",
+            "spell ",
+        ]
+        .iter()
+        .any(|p| key.starts_with(p))
+}
+
+pub(crate) fn prior<'a>(goal: &str, answer: &str, sources: impl Iterator<Item = &'a str>) -> bool {
+    if recall(goal) {
+        return false;
+    }
+    let key = tokens(answer);
+    if !key.contains(' ') {
+        return false;
+    }
+    sources
+        .take(96)
+        .any(|s| matches_copy(&tokens(s), &key, true))
+}
+
+// The first complete clause has to satisfy the same checks as a final
+// response. Also hold back partial readings of a longer user utterance.
+pub(crate) fn opening<'a>(
+    goal: &str,
+    phrase: &str,
+    sources: impl Iterator<Item = &'a str>,
+) -> bool {
+    let answer = tokens(phrase);
+    let a = peeled(&answer);
+    if a.is_empty() || recall(goal) {
+        return false;
+    }
+    let source = tokens(goal);
+    if peeled(&source).starts_with(a) || matches_copy(&source, &answer, false) {
+        return false;
+    }
+    !sources.take(96).any(|raw| {
+        let s = tokens(raw);
+        (a.contains(' ') && peeled(&s).starts_with(a)) || matches_copy(&s, &answer, true)
+    })
+}
+
+/// A tiny addition to the preceding answer can slip past exact string
+/// checks. Require enough words to avoid penalizing short factual replies.
+pub(crate) fn recycled(previous: &str, next: &str) -> bool {
+    let a = tokens(previous);
+    let b = tokens(next);
+    if a == b {
+        return !a.is_empty();
+    }
+    if a.len().max(b.len()) > 512 || b.split_whitespace().count() < 6 {
+        return false;
+    }
+    let numbers = |s: &str| s.chars().filter(|c| c.is_numeric()).collect::<String>();
+    numbers(&a) == numbers(&b) && similarity::sequence_similarity_at_least(&a, &b, 0.90)
+}
+
+pub(crate) fn usable(turn: &Dialogue, earlier: &[Dialogue]) -> bool {
+    !turn.superseded
+        && !copied_request(&turn.request, &turn.answer)
+        && !prior(
+            &turn.request,
+            &turn.answer,
+            earlier
+                .iter()
+                .rev()
+                .filter(|t| !t.superseded)
+                .map(|t| t.request.as_str()),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn distinguish_an_answer_from_an_utterance() {
+        for (q, a) in [
+            ("Open Discord", "Sure! You said, “Open DISCORD.”"),
+            ("okay, open discord", "Open Discord."),
+            (
+                "I am testing microphone quality.",
+                "You're testing microphone quality!",
+            ),
+            ("I like sailing", "You like sailing."),
+            (
+                "My telescope is called Comet",
+                "Your telescope is called Comet.",
+            ),
+            (
+                "Could you help with a project for next week",
+                "Could you help with the project for next week?",
+            ),
+            (
+                "is the meeting on Friday afternoon or tomorrow morning",
+                "is the meeting on Friday afternoon",
+            ),
+        ] {
+            assert!(copied_request(q, a), "{q} => {a}")
+        }
+        for (q, a) in [
+            ("How are you?", "I'm well."),
+            ("What color is the blue whale?", "Blue."),
+            (
+                "Is Paris in the United States?",
+                "Paris is not in the United States.",
+            ),
+            ("Which page is next after page 10?", "Page 11."),
+            ("What is Discord?", "Discord is a chat service."),
+            ("Repeat after me: take a break", "take a break"),
+        ] {
+            assert!(!copied_request(q, a), "{q} => {a}")
+        }
+        assert_eq!(
+            literal("Please say exactly: Red and BLUE."),
+            Some("Red and BLUE.")
+        );
+    }
+    #[test]
+    fn reject_the_first_ten_words_of_an_old_twelve_word_request() {
+        const OLD: &str = "Silver balloons drift past the white fence near the river at sunset.";
+        let first = "Silver balloons drift past the white fence near the river.";
+        assert!(prior("Silver.", first, [OLD].into_iter()));
+        assert!(!opening(
+            "Silver.",
+            "Silver balloons drift past,",
+            [OLD].into_iter()
+        ));
+        assert!(!prior(
+            "What did I say about silver?",
+            first,
+            [OLD].into_iter()
+        ));
+        assert!(!prior(
+            "What color were they?",
+            "Silver.",
+            [OLD].into_iter()
+        ));
+        let mut p = crate::store::Profile::default();
+        for (q, a) in [
+            (OLD, OLD),
+            ("Silver.", first),
+            ("What is a balloon?", "An inflatable bag."),
+        ] {
+            p.remember_turn(Dialogue {
+                request: q.into(),
+                answer: a.into(),
+                ..Default::default()
+            });
+        }
+        assert!(prior(
+            "Discord?",
+            "Open Discord.",
+            ["Open Discord."].into_iter()
+        ));
+        assert!(recycled(
+            "A good way to focus is to stay calm and take a few deep breaths before starting.",
+            "A good way to focus is to take a few deep breaths before starting."
+        ));
+        assert_eq!(p.history.len(), 3);
+        assert_eq!(p.recent_chat().len(), 1);
+    }
+}

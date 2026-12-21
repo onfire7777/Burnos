@@ -195,7 +195,23 @@ impl Harness {
         let client = self.memory.client.as_ref()?;
         let mut query = job.goal.clone();
         if self.profile().record_turns
-            && query.split_whitespace().count() < 5
+            && matches!(
+                normal(&query).split_whitespace().next(),
+                Some(
+                    "what"
+                        | "how"
+                        | "when"
+                        | "where"
+                        | "and"
+                        | "why"
+                        | "which"
+                        | "does"
+                        | "would"
+                        | "is"
+                        | "can"
+                )
+            )
+            && (2..5).contains(&query.split_whitespace().count())
             && let Some(last) = self.profile().recent_chat().last()
             && last.allow_lookup
             && !sensitive(&normal(&last.request))

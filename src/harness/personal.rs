@@ -13,6 +13,12 @@ pub(super) struct Question {
 impl Question {
     pub fn parse(line: &str) -> Option<Self> {
         let original = line;
+        let remembered = ["what did i tell you my ", "what did i say my "]
+            .iter()
+            .find_map(|s| line.strip_prefix(s))
+            .and_then(|v| v.strip_suffix(" is").or_else(|| v.strip_suffix(" was")))
+            .map(|v| format!("what is my {v}"));
+        let line = remembered.as_deref().unwrap_or(line);
         let line = line.strip_prefix("do you remember ").unwrap_or(line);
         let line = line
             .replace("favourite", "favorite")

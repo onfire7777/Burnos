@@ -31,7 +31,7 @@ mod voice;
 pub(crate) use voice::Choice;
 pub use voice::Setting;
 pub mod skills;
-pub(crate) use context::contains_topic;
+pub(crate) use context::{contains_topic, pertinent};
 pub use revision::Revision;
 
 pub const REVISION: &str = "89d3488b22d0da992f6bfe1bd6d0008e19b68592";

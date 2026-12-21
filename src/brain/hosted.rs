@@ -56,7 +56,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
         agent,
         &req.cancel,
         |text| {
-            if early && opening::offer(req, text, None) {
+            if early && opening::offer(req, text, None, &[]) {
                 early = false
             }
         },

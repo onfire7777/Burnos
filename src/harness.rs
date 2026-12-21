@@ -460,7 +460,7 @@ impl Harness {
             .filter(|_| !direct)
             .map(|route| JobInput::Hosted(route.label(), route.grant));
         let context = if provider.is_none() && role == Role::Talk {
-            self.context()
+            self.context(goal)
         } else {
             String::new()
         };
@@ -1302,7 +1302,7 @@ impl Harness {
         self.store.save()?;
         Ok(card(text))
     }
-    fn context(&self) -> String {
+    fn context(&self, goal: &str) -> String {
         if !self.profile().memory_on {
             return String::new();
         }
@@ -1310,7 +1310,11 @@ impl Harness {
             .facts
             .iter()
             .rev()
-            .filter(|f| f.source == "explicit user request" && !sensitive(&normal(&f.text)))
+            .filter(|f| {
+                f.source == "explicit user request"
+                    && !sensitive(&normal(&f.text))
+                    && crate::memory::pertinent(goal, &f.text)
+            })
             .take(8)
             .map(|f| clip(&f.text, 150))
             .collect::<Vec<_>>()
@@ -2061,6 +2065,24 @@ impl Harness {
                 "Please keep credentials out of speech.",
             ));
         }
+        // Literal quoting has its own voice command. Neither the words inside it
+        // nor a generated answer may be routed back as another command.
+        if let Some(text) = crate::store::mirror::literal(if prefix.is_some() { line } else { raw })
+        {
+            return Ok(Reply::new(Card::Caption, text));
+        }
+        if matches!(
+            line,
+            "mic check"
+                | "testing"
+                | "test"
+                | "test one two"
+                | "testing one two three"
+                | "testing 123"
+                | "testing testing"
+        ) {
+            return Ok(Reply::new(Card::Voice, "I can hear you."));
+        }
         if matches!(
             line,
             "stop" | "stop that" | "cancel everything" | "stop all tasks"
@@ -2422,6 +2444,22 @@ mod tests {
             assert_eq!(h.profile().history.len(), 16);
             assert_eq!(h.profile().chat_start, 0);
             assert_eq!(h.profile().recent_chat().last().unwrap().request, "q19");
+        });
+    }
+
+    #[test]
+    fn an_explicit_quotation_is_verbatim_and_cannot_run_as_a_command() {
+        run(|h, _| {
+            let before = h.profile().jobs.len();
+            let r = h.hear("Repeat after me, open Discord.");
+            assert_eq!(r.spoken, "open Discord.");
+            assert!(!h.busy() && !h.has_pending());
+            assert_eq!(
+                h.hear("Say exactly: stop everything!").spoken,
+                "stop everything!"
+            );
+            assert_eq!(h.hear("Testing one two three.").spoken, "I can hear you.");
+            assert_eq!(before, h.profile().jobs.len());
         });
     }
 

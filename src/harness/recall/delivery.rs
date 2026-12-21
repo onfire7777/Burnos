@@ -27,6 +27,7 @@ impl Delivery {
 
 fn allowed(turn: &Dialogue) -> bool {
     !turn.superseded
+        && !crate::store::copied_request(&turn.request, &turn.answer)
         && [&turn.request, &turn.answer]
             .iter()
             .all(|s| !s.trim().is_empty() && !sensitive(&normal(s)))

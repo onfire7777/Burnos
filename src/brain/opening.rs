@@ -75,7 +75,11 @@ fn allowed(phrase: &str, question: &str, history: &[Dialogue]) -> bool {
     let key = comparable(phrase);
     if key.is_empty()
         || comparable(question).starts_with(&key)
-        || crate::store::copied_request(question, phrase)
+        || !crate::store::mirror::opening(
+            question,
+            phrase,
+            history.iter().map(|t| t.request.as_str()),
+        )
         || crate::harness::sensitive(&format!("{} ", tools::normal(phrase)))
     {
         return false;
@@ -85,19 +89,33 @@ fn allowed(phrase: &str, question: &str, history: &[Dialogue]) -> bool {
     if phrase.starts_with("I mentioned ") || phrase.starts_with("I asked you to ") {
         return false;
     }
-    !history
-        .iter()
-        .any(|d| comparable(&d.answer).starts_with(&key))
+    !history.iter().any(|d| {
+        comparable(&d.answer).starts_with(&key) || crate::store::mirror::recycled(&d.answer, phrase)
+    })
 }
 
-pub(super) fn offer(req: &Request, partial: &str, name: Option<&str>) -> bool {
+pub(super) fn offer(
+    req: &Request,
+    partial: &str,
+    name: Option<&str>,
+    cited: &[crate::memory::Hit],
+) -> bool {
     if req.job.role != Role::Talk || req.check().is_err() {
         return true;
     }
     let Some(phrase) = boundary(partial) else {
         return partial.len() >= 160;
     };
-    if allowed(phrase, &req.job.goal, &req.history) {
+    if allowed(phrase, &req.job.goal, &req.history)
+        && crate::store::mirror::opening(
+            &req.job.goal,
+            phrase,
+            cited
+                .iter()
+                .map(|h| h.text.as_str())
+                .chain(req.context.lines()),
+        )
+    {
         let _ = req.events.send(Event::Opening(
             req.job.id,
             req.job.run,

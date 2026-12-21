@@ -217,7 +217,7 @@ impl Brain {
     ) -> Result<Prepared> {
         check()?;
         let slot = match prompt.instruction {
-            TALK | BRIEF | DETAILED => &self.talk,
+            TALK | BRIEF | DETAILED | RECOVERY => &self.talk,
             AGENT => &self.agent,
             RESULT_READER => &self.report,
             _ => return Err("Unknown local instruction".into()),
@@ -300,7 +300,25 @@ impl Brain {
         session: Option<&window::Lease>,
         preview: Option<Preview<'_>>,
     ) -> Result<String> {
-        if let Some(value) = self.decode(prompt, limit, &check, session, preview, None)? {
+        // Follow Qwen's non-thinking recipe on the first spoken answer.
+        // JSON tool selection and explanations grounded in exact output
+        // remain deterministic. Reset the generator for reproducible runs.
+        let conversation = matches!(prompt.instruction, TALK | BRIEF | DETAILED | RECOVERY);
+        let recommended = frink_inference::models::SamplingParams {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.8,
+            presence_penalty: 0.25,
+            ..Default::default()
+        };
+        if let Some(value) = self.decode(
+            prompt,
+            limit,
+            &check,
+            session,
+            preview,
+            conversation.then_some(&recommended),
+        )? {
             return Ok(value);
         }
         // A cycle before the opening was spoken gets one fresh decode.
@@ -356,8 +374,10 @@ impl Brain {
                 break;
             }
             out.push(id as u32);
-            if matches!(prompt.instruction, TALK | BRIEF | DETAILED | RESULT_READER)
-                && repeating(&out)
+            if matches!(
+                prompt.instruction,
+                TALK | BRIEF | DETAILED | RESULT_READER | RECOVERY
+            ) && repeating(&out)
             {
                 if allow_early && preview.is_none() {
                     return Err("I lost the rest of that reply. Could you rephrase that?".into());
@@ -411,9 +431,12 @@ fn repeating(tokens: &[u32]) -> bool {
 }
 macro_rules! voice_prompt {
     ($length:literal) => {
-        concat!("You are BurnOS, an English-speaking voice assistant written in Rust. ",$length," No markdown. You cannot take actions in this conversation. Never claim to have run a tool, modified a file or verified an outcome.")
+        concat!("You are BurnOS, a helpful voice assistant. ",$length," Start with useful information. Respond to the latest message without repeating it. Use plain spoken English. No markdown or emoji. Never claim to have taken an action.")
     };
 }
+const RECOVERY: &str = voice_prompt!(
+    "Answer directly in one sentence. If the message is incomplete, ask a short follow-up question."
+);
 const TALK: &str =
     voice_prompt!("Give a direct answer in one or two short, natural spoken sentences.");
 const RESULT_READER: &str = voice_prompt!(
@@ -599,7 +622,7 @@ impl Request {
             ),
             Ok(Outcome::Reply(answer)) => {
                 let answer = if self.job.role == Role::Talk {
-                    reliable_reply(&self.job.goal, answer)
+                    checked_reply(&self, &[], answer)
                 } else {
                     Ok(answer)
                 };
@@ -688,6 +711,34 @@ fn without_echo(goal: &str, answer: String) -> String {
     }
 }
 
+fn sources<'a>(req: &'a Request, hits: &'a [crate::memory::Hit]) -> impl Iterator<Item = &'a str> {
+    hits.iter()
+        .map(|h| h.text.as_str())
+        .chain(req.context.lines())
+        .chain(req.history.iter().rev().map(|d| d.request.as_str()))
+}
+
+fn repeats_input(req: &Request, hits: &[crate::memory::Hit], answer: &str) -> bool {
+    let goal = &req.job.goal;
+    let echoed = |s: &str| {
+        crate::store::copied_request(goal, s)
+            || crate::store::mirror::prior(goal, s, sources(req, hits))
+    };
+    echoed(answer)
+        || answer.split_terminator(['?', '!', '.', '\n']).any(|line| {
+            let line = line.trim();
+            line.split_whitespace().count() >= 3 && echoed(line)
+        })
+}
+
+fn checked_reply(req: &Request, hits: &[crate::memory::Hit], answer: String) -> Result<String> {
+    let clean = reliable_reply(&req.job.goal, answer)?;
+    if !clean.chars().any(char::is_alphanumeric) || repeats_input(req, hits, &clean) {
+        return Err("Could you give me a little more detail?".into());
+    }
+    Ok(clean)
+}
+
 fn reliable_reply(goal: &str, answer: String) -> Result<String> {
     let answer = without_echo(goal, answer);
     if !crate::store::copied_request(goal, &answer) {
@@ -708,12 +759,14 @@ fn reliable_reply(goal: &str, answer: String) -> Result<String> {
     }
 }
 
-// A short decoder can carry a greeting across unrelated turns and echo
-// the user's first-person wording. Only remove a repeated salutation when
-// there is a complete answer behind it. Keep examples and quotations intact.
+// Discard an old greeting. Never recast a copied "My ..." sentence as
+// "Your ..." and speak the same fact back to its author.
 fn spoken_answer(goal: &str, history: &[Dialogue], answer: String) -> String {
     let sentence = |s: &str| s.find(['.', '!', '?']).map(|i| i + 1);
-    let mut content = answer.trim();
+    let speech = |ch: char| {
+        matches!(ch, '\u{1f300}'..='\u{1faff}' | '\u{fe0f}' | '\u{200d}') || ch.is_whitespace()
+    };
+    let mut content = answer.trim_matches(speech);
     if let Some(end) = sentence(content) {
         let (head, body) = content.split_at(end);
         if head.len() <= 48
@@ -727,45 +780,22 @@ fn spoken_answer(goal: &str, history: &[Dialogue], answer: String) -> String {
             content = body.trim_start();
         }
     }
-    if !goal.contains('?') && crate::harness::is_statement(goal) {
-        let end = sentence(content).unwrap_or(content.len());
-        let (first, rest) = content.split_at(end);
-        let copy =
-            crate::store::same_answer(goal, first) || crate::store::same_answer(goal, content);
-        if copy
-            && matches!(
-                tools::normal(goal).split_whitespace().next(),
-                Some("my" | "i" | "im")
-            )
-        {
-            // The speaker said this. Never let the model adopt it as its own.
-            if let Some(fact) = first
-                .strip_prefix("My ")
-                .or_else(|| first.strip_prefix("my "))
-                && !fact.contains(['\n', '“', '"'])
-                && !tools::normal(fact).split_whitespace().any(|s| {
-                    matches!(
-                        s,
-                        "my" | "i" | "we" | "me" | "our" | "you" | "your" | "mine" | "im"
-                    )
-                })
-                && crate::store::same_answer(goal, first)
-            {
-                return format!("Your {fact}");
-            }
-            let rest = rest.trim();
-            return if rest.is_empty() || !crate::store::same_answer(goal, first) {
-                "Got it.".into()
-            } else {
-                rest.to_owned()
-            };
-        }
+    // A generic closing becomes a dominant few-shot example after a
+    // couple of turns. Remove it before playback, capture and context.
+    if let Some(at) = content.rfind("Let me know if ")
+        && at > 0
+        && content[..at].trim_end().ends_with(['.', '?', '!'])
+        && !content[at..]
+            .trim_end_matches(['.', '!', '?'])
+            .contains(['.', '!', '?'])
+        && matches!(
+            content[at..].split_whitespace().nth(4),
+            Some("you" | "there's")
+        )
+    {
+        content = content[..at].trim_end();
     }
-    if content.len() == answer.len() {
-        answer
-    } else {
-        content.to_owned()
-    }
+    without_echo(goal, content.to_owned())
 }
 
 enum Outcome {
@@ -809,7 +839,7 @@ fn work(
             .filter(|h| {
                 let text = h.text.trim();
                 crate::memory::Choice::parse(text).is_none()
-                    && crate::harness::is_statement(text)
+                    && crate::memory::pertinent(&req.job.goal, text)
                     && !req.history.iter().any(|d| d.request == text)
                     && !crate::store::same_answer(text, &req.job.goal)
             })
@@ -851,7 +881,7 @@ fn work(
         });
         let mut first = |partial: &str| {
             style.late_address(&mut pending, &req.history);
-            let complete = opening::offer(req, partial, style.address.as_deref());
+            let complete = opening::offer(req, partial, style.address.as_deref(), &cited);
             if complete {
                 // An opening may already be on its way to the speaker.
                 // Freeze presentation for the rest of the same answer.
@@ -876,35 +906,30 @@ fn work(
             },
         )?;
         check()?;
-        // An exact transcript copy is never a completed conversation.
-        // Give local chat one fresh answer with the current question first.
-        // It cannot call tools. Never retry a provider or a side effect here.
-        if !agent && crate::store::copied_request(&req.job.goal, &answer) {
-            req.step("Answering your question");
-            let recovery = voice_prompt!(
-                "Respond to the speaker's meaning in one helpful sentence. Do not repeat, quote or paraphrase their request. If you need information, ask one specific question."
-            );
-            answer = model.complete(&Prompt::single(recovery, &question), limit, check, None)?;
-            check()?;
-        }
-        // A repeated answer can be legitimate. Check it without previous
-        // assistant text before committing it for a different question.
-        else if !agent
-            && req.history.iter().any(|turn| {
-                crate::store::same_answer(&turn.answer, &answer)
-                    && !crate::store::same_answer(&turn.request, &req.job.goal)
-            })
-        {
-            req.step("Checking the latest question");
-            answer = model.complete(&Prompt::single(instruction, &question), limit, check, None)?;
-            check()?;
-        }
-        if !agent && !req.history.is_empty() {
-            answer = attribute(&req.job.goal, &req.history, answer);
-        }
         if !agent {
             answer = spoken_answer(&req.job.goal, &req.history, answer);
-            answer = reliable_reply(&req.job.goal, answer)?;
+            let repeats =
+                !answer.chars().any(char::is_alphanumeric) || repeats_input(req, &cited, &answer);
+            let stale = req.history.iter().any(|turn| {
+                crate::store::mirror::recycled(&turn.answer, &answer)
+                    && !crate::store::same_answer(&turn.request, &req.job.goal)
+            });
+            if repeats || stale {
+                // Discard both the assistant examples and retrieved quotations.
+                // A retry may never replay a tool, invoke a provider, or claim
+                // to have relied on evidence the retry did not see.
+                req.step("Answering your question");
+                answer =
+                    model.complete(&Prompt::single(RECOVERY, &req.job.goal), limit, check, None)?;
+                check()?;
+                answer = spoken_answer(&req.job.goal, &[], answer);
+                trace.clear();
+            }
+            answer = attribute(&req.job.goal, &req.history, answer);
+            answer = checked_reply(req, &cited, answer)?;
+            if repeats || stale {
+                cited.clear();
+            }
             style.late_address(&mut pending, &req.history);
             return Ok(Outcome::Spoken(answer, style, cited));
         }
@@ -1000,7 +1025,7 @@ mod tests {
                 "My telescope is called Comet.",
                 "Hello, Casey! My telescope is called Comet. How can I help?"
             ),
-            "Your telescope is called Comet."
+            "How can I help?"
         );
         assert_eq!(
             answer(
@@ -1011,13 +1036,18 @@ mod tests {
         );
         assert_eq!(
             answer("My notebook is blue.", "My notebook is blue."),
-            "Your notebook is blue."
+            "My notebook is blue."
         );
         assert_eq!(
             answer("My scanner is mine.", "My scanner is mine."),
-            "Got it."
+            "My scanner is mine."
         );
         assert_eq!(answer("Say hello", "Hello, Casey!"), "Hello, Casey!");
+        assert_eq!(
+            answer("Which planet?", "Mars. Let me know if you need help! 🌎"),
+            "Mars."
+        );
+        assert!(answer("My project", "🏞️").is_empty());
         assert_eq!(
             answer("Give an example.", "My notebook is blue."),
             "My notebook is blue."
@@ -1060,6 +1090,15 @@ mod tests {
     fn conversation_recovers_from_a_known_loop_on_the_bundled_decoder() -> Result<()> {
         let model = Brain::load(Path::new(&std::env::var("BURNOS_QWEN")?))?;
         model.prime()?;
+        // Exercise the actual instruction dispatch, including the previous
+        // "Unknown local instruction" fault in prefill().
+        let retry = model.complete(
+            &Prompt::single(RECOVERY, "Name a fruit."),
+            24,
+            || Ok(()),
+            None,
+        )?;
+        assert!(retry.chars().any(char::is_alphanumeric));
         let value = model.ask("Why is the sky blue?")?;
         assert!(value.len() > 8 && !value.contains("<think>"));
         let chars = value.chars().map(|c| c as u32).collect::<Vec<_>>();

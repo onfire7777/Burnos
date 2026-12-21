@@ -50,6 +50,25 @@ pub(super) fn terms(text: &str) -> Vec<String> {
     words
 }
 
+/// Relevance at search time may include a previous turn. A fragment on
+/// its own cannot introduce a past transcript into a new prompt.
+/// Address and length preferences are resolved separately.
+pub(crate) fn pertinent(goal: &str, text: &str) -> bool {
+    if goal.split_whitespace().count() < 2
+        || !crate::harness::is_statement(text)
+        || text.split_whitespace().count() < 2
+    {
+        return false;
+    }
+    let want = terms(goal);
+    if want.is_empty() {
+        return false;
+    }
+    let found = terms(text);
+    want.iter()
+        .any(|k| k.chars().count() >= 3 && found.contains(k))
+}
+
 pub(crate) fn contains_topic(topic: &str, text: &str) -> bool {
     let needed = terms(topic);
     let found = terms(text);

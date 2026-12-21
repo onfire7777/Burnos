@@ -20,7 +20,8 @@ unsafe extern "C" {
 }
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
-    fn CGColorSpaceCreateDeviceRGB() -> Handle;
+    static kCGColorSpaceSRGB: Handle;
+    fn CGColorSpaceCreateWithName(name: Handle) -> Handle;
     fn CGDataProviderCreateWithCFData(data: Handle) -> Handle;
     fn CGImageCreate(
         w: usize,
@@ -92,6 +93,11 @@ impl Window {
             let panel: Retained<Obj> = msg_send![panel,initWithContentRect:rect, styleMask:128usize, backing:2usize, defer:false];
             let _: () = msg_send![&*panel,setTitle:&*NSString::from_str("BurnOS")];
             let _: () = msg_send![&*panel,setReleasedWhenClosed:false];
+            // The renderer produces sRGB bytes. Tag both the backing store
+            // and each image consistently. Core Animation can then upload
+            // our moving layer without converting its colors every frame.
+            let srgb: Retained<Obj> = msg_send![class!(NSColorSpace), sRGBColorSpace];
+            let _: () = msg_send![&*panel,setColorSpace:&*srgb];
             let _: () = msg_send![&*panel,setOpaque:false];
             let _: () = msg_send![&*panel,setHasShadow:false];
             let _: () = msg_send![&*panel,setHidesOnDeactivate:false];
@@ -119,7 +125,7 @@ impl Window {
                 scratch: vec![],
                 mode,
                 area,
-                space: Owned::new(CGColorSpaceCreateDeviceRGB())?,
+                space: Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceSRGB))?,
                 center,
                 displayed: false,
                 drag: None,

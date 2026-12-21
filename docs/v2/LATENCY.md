@@ -171,3 +171,18 @@ In all 20 loaded trials, the new worker delivered the answer text while the requ
 ```sh
 cargo run --locked --release --bin measure -- --overlap models/qwen3.gguf 5 --audio
 ```
+
+### Color conversion on Mac
+
+A second sample of the idle app still showed Core Graphics converting moving pixels for Core Animation. [The Mac renderer](../../src/platform/mac.rs) now tags the panel backing store and both images with the same sRGB color space. The drawing code, transparency, sizes and refresh rates stayed the same. In an initial four-way trial, changing only the image saved much less work than matching the panel and image. Specifying sRGB on both also avoids caching a particular display’s profile when the window moves.
+
+The [previous build](https://github.com/onfire7777/Burnos/commit/a9542ce0171672a84c226b41a1d68a3d552562cf) and the updated release binary ran the same 16-second “Open settings” rehearsal on the same M1 Pro in alternating order. Each launch used a fresh profile with the same recorded input, models, silent output and visible window. Times from `/usr/bin/time -lp` include startup, recognition, drawing and shutdown.
+
+| Order | Image and panel | User + system CPU seconds | Instructions, billions | First frame, ms |
+|---|---|---:|---:|---:|
+| 1 | Device RGB and default | 2.24 | 15.77 | 140.87 |
+| 2 | Both sRGB | 1.97 | 10.74 | 124.49 |
+| 3 | Both sRGB | 2.23 | 10.66 | 109.77 |
+| 4 | Device RGB and default | 2.76 | 15.33 | 109.10 |
+
+Mean process CPU time fell from 2.50 to 2.10 seconds, 16%. Instructions dropped about 31%. The second pair differed by less than a millisecond at startup. The 16 exported PNG cards matched byte for byte. In a separate native window check both treatments displayed the same Settings values and orb design. That visual check applies to one screen. Check different display profiles and moving between monitors separately. Windows rendering is unchanged.

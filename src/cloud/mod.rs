@@ -2,6 +2,7 @@
 //! from a transcript, environment, model output or another client's profile.
 mod protocol;
 mod wire;
+pub(crate) use wire::public_html;
 
 use crate::{Result, tools::Cancel};
 use std::{

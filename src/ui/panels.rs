@@ -260,7 +260,7 @@ impl Painter {
                 }
                 Some(s)
             }
-            View::Folders(page) | View::Apps(page) => {
+            View::Folders(page) | View::Apps(page) | View::Website(page) => {
                 let aside = if page.names.is_empty() {
                     "No matches".to_owned()
                 } else {

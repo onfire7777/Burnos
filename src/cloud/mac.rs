@@ -61,7 +61,14 @@ define_class!(
                 .downcast_ref::<NSHTTPURLResponse>()
                 .map(|r| r.statusCode() as u32)
                 .unwrap_or(0);
-            let allowed = self.ivars().status(code);
+            let allowed = self.ivars().status(code)
+                && (!self.ivars().page
+                    || self.ivars().accepts_type(
+                        &response
+                            .MIMEType()
+                            .map(|s| s.to_string())
+                            .unwrap_or_default(),
+                    ));
             callback.call((if allowed {
                 Disposition::Allow
             } else {
@@ -87,12 +94,7 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub(super) fn start(
-        target: Address,
-        key: &Secret,
-        body: Option<Vec<u8>>,
-        sink: Sink,
-    ) -> Result<Self> {
+    pub(super) fn start(target: Address, exchange: Exchange, sink: Sink) -> Result<Self> {
         autoreleasepool(|_| {
             let scheme = if target.secure { "https" } else { "http" };
             let url = NSURL::URLWithString(&NSString::from_str(&format!(
@@ -109,16 +111,21 @@ impl Session {
                     &NSString::from_str(name),
                 )
             };
-            let header = Secret(format!("Bearer {}", key.as_str()).into_bytes());
-            set("Authorization", header.as_str());
             set("Cache-Control", "no-store");
-            if let Some(body) = body {
-                set("Content-Type", "application/json");
-                set("Accept", "text/event-stream");
-                request.setHTTPMethod(&NSString::from_str("POST"));
-                request.setHTTPBody(Some(&NSData::with_bytes(&body)));
+            if let Exchange::Provider { key, body } = exchange {
+                let header = Secret(format!("Bearer {}", key.as_str()).into_bytes());
+                set("Authorization", header.as_str());
+                if let Some(body) = body {
+                    set("Content-Type", "application/json");
+                    set("Accept", "text/event-stream");
+                    request.setHTTPMethod(&NSString::from_str("POST"));
+                    request.setHTTPBody(Some(&NSData::with_bytes(&body)));
+                } else {
+                    set("Accept", "application/json")
+                }
             } else {
-                set("Accept", "application/json")
+                set("Accept", "text/html, application/xhtml+xml");
+                set("User-Agent", "BurnOS/2");
             }
             let config = NSURLSessionConfiguration::ephemeralSessionConfiguration();
             config.setHTTPShouldSetCookies(false);

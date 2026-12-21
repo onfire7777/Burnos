@@ -28,6 +28,7 @@ pub enum View {
     },
     Folders(FolderPage),
     Apps(FolderPage),
+    Website(FolderPage),
     Tasks(TaskPage),
     Process {
         task: u64,

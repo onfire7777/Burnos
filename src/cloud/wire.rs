@@ -1,5 +1,6 @@
-//! Native HTTPS on both platforms. The application constructs the entire
-//! origin and path. OS trust and hostname checks are never overridden.
+//! Native HTTPS on both platforms. Fixed provider routes with session
+//! credentials, or a user-reviewed GET without credentials. The system
+//! validates certificates and hostnames for both.
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -11,6 +12,7 @@ pub(super) enum Event {
 }
 
 struct Sink {
+    page: bool,
     tx: Sender<Event>,
     cancel: Cancel,
     closed: Cancel,
@@ -34,9 +36,35 @@ impl Sink {
     fn fail(&self, message: &'static str) {
         self.end(Event::Failed(message))
     }
+    fn accepts_type(&self, mime: &str) -> bool {
+        if !self.page
+            || matches!(
+                mime.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "text/html" | "application/xhtml+xml"
+            )
+        {
+            return true;
+        }
+        self.fail("The destination did not return an HTML page.");
+        false
+    }
     fn status(&self, code: u32) -> bool {
         if code == 200 && self.active() && !self.accepted.swap(true, Ordering::AcqRel) {
             return true;
+        }
+        if self.page {
+            self.fail(match code {
+                300..=399 => "That site redirected the request. Try the final address or open it in your browser.",
+                401 | 403 => "The site requires access. Open it in your regular browser.",
+                404 => "I couldn't find that page.",
+                _ => "That site didn't return a readable page.",
+            });
+            return false;
         }
         self.fail(match code {
             300..=399 => {
@@ -65,7 +93,11 @@ impl Sink {
             || !spend(&self.room, bytes.len())
             || !spend(&self.chunks, 1)
         {
-            self.fail("The provider returned an unexpected or oversized reply.");
+            self.fail(if self.page {
+                "That page is too large for the reader."
+            } else {
+                "The provider returned an unexpected or oversized reply."
+            });
             return false;
         }
         self.tx.send(Event::Chunk(bytes.to_vec())).is_ok()
@@ -104,7 +136,7 @@ impl Drop for Stream {
 }
 
 struct Address {
-    host: &'static str,
+    host: String,
     port: u16,
     path: String,
     secure: bool,
@@ -120,14 +152,14 @@ fn address(connection: &Connection, path: &str, infer: bool) -> Result<Address> 
     #[cfg(test)]
     if let Some(port) = connection.test_port {
         return Ok(Address {
-            host: "127.0.0.1",
+            host: "127.0.0.1".into(),
             port,
             path,
             secure: false,
         });
     }
     Ok(Address {
-        host: connection.provider.host(),
+        host: connection.provider.host().into(),
         port: 443,
         path,
         secure: true,
@@ -143,9 +175,38 @@ pub(super) fn request(
     limit: usize,
 ) -> Result<Stream> {
     let target = address(connection, path, body.is_some())?;
+    start(
+        target,
+        Exchange::Provider {
+            key: connection.key.clone(),
+            body,
+        },
+        cancel,
+        until,
+        limit,
+    )
+}
+
+// Site reads have no slot for a key or upload. The provider path only
+// accepts the origins and routes selected by address() above.
+enum Exchange {
+    Provider {
+        key: Arc<Secret>,
+        body: Option<Vec<u8>>,
+    },
+    Page,
+}
+fn start(
+    target: Address,
+    exchange: Exchange,
+    cancel: &Cancel,
+    until: Instant,
+    limit: usize,
+) -> Result<Stream> {
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
     let sink = Sink {
+        page: matches!(exchange, Exchange::Page),
         tx,
         closed: closed.clone(),
         cancel: cancel.clone(),
@@ -158,9 +219,9 @@ pub(super) fn request(
         return Err("Stopped.".into());
     }
     #[cfg(target_os = "macos")]
-    let session = mac::Session::start(target, &connection.key, body, sink)?;
+    let session = mac::Session::start(target, exchange, sink)?;
     #[cfg(windows)]
-    windows::start(target, connection.key.clone(), body, sink)?;
+    windows::start(target, exchange, sink)?;
     Ok(Stream {
         rx,
         closed,
@@ -168,9 +229,89 @@ pub(super) fn request(
         _session: session,
     })
 }
+pub(crate) fn public_html(page: &crate::web::PageUrl, cancel: &Cancel) -> Result<String> {
+    page.check_host()?;
+    let until = Instant::now() + Duration::from_secs(16);
+    let target = Address {
+        host: page.host().to_string(),
+        path: page.path().to_string(),
+        port: 443,
+        secure: true,
+    };
+    let stream = start(target, Exchange::Page, cancel, until, 1024 * 1024)?;
+    let mut bytes = vec![];
+    while !cancel.load(Ordering::Acquire) && Instant::now() < until {
+        match stream.poll()? {
+            None => continue,
+            Some(Event::Chunk(chunk)) => bytes.extend(chunk),
+            Some(Event::Done) => {
+                return String::from_utf8(bytes)
+                    .map_err(|_| "The reader needs a UTF-8 page.".into());
+            }
+            Some(Event::Failed(UNAVAILABLE)) => {
+                return Err("That site isn't available to the reader.".into());
+            }
+            Some(Event::Failed(msg)) => return Err(msg.into()),
+        }
+    }
+    Err("Page request stopped or timed out.".into())
+}
+
 #[cfg(target_os = "macos")]
 #[path = "mac.rs"]
 mod mac;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod windows;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::tests::{fixture, flag, read};
+    use std::io::Write;
+    #[test]
+    fn reader_never_sends_provider_data_or_replays_cookies() -> Result<()> {
+        let (conn, server) = fixture(
+            Provider::OpenAI,
+            |mut socket| {
+                let (heads, body) = read(&mut socket);
+                let headers = heads.to_ascii_lowercase();
+                assert!(headers.starts_with("get /news/one http/"));
+                assert!(headers.contains("text/html") && body.is_empty());
+                for forbidden in [
+                    "authorization:",
+                    "cookie:",
+                    "referer:",
+                    crate::cloud::tests::FAKE,
+                ] {
+                    assert!(!headers.contains(forbidden));
+                }
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=UTF-8\r\nSet-Cookie: sample=blocked; Path=/\r\nContent-Length: 10\r\nConnection: close\r\n\r\n<p>Yes</p>").unwrap();
+            },
+            2,
+        );
+        for _ in 0..2 {
+            let until = Instant::now() + Duration::from_secs(5);
+            let target = Address {
+                host: "127.0.0.1".into(),
+                path: "/News/One".into(),
+                port: conn.test_port.unwrap(),
+                secure: false,
+            };
+            let s = start(target, Exchange::Page, &flag(), until, 1024)?;
+            let mut got = Vec::new();
+            loop {
+                assert!(Instant::now() < until);
+                match s.poll()? {
+                    None => continue,
+                    Some(Event::Chunk(b)) => got.extend(b),
+                    Some(Event::Done) => break,
+                    Some(Event::Failed(why)) => return Err(why.into()),
+                }
+            }
+            assert_eq!(got, b"<p>Yes</p>");
+        }
+        server.join().unwrap();
+        Ok(())
+    }
+}

@@ -14,6 +14,7 @@ mod projects;
 mod providers;
 mod tasks;
 pub(crate) use personal::declarative as is_statement;
+mod reader;
 mod reading;
 mod recall;
 use crate::{
@@ -56,6 +57,7 @@ pub enum Card {
     Skill,
     Note,
     Desktop,
+    Browser,
     Error,
     Credential,
 }
@@ -80,6 +82,7 @@ impl Card {
             Self::Skill => "Skills",
             Self::Note => "Notes",
             Self::Desktop => "Computer",
+            Self::Browser => "Web reader",
             Self::Error => "Needs attention",
             Self::Credential => "Connect an account",
         }
@@ -130,6 +133,7 @@ enum Action {
     Edit(Edit),
     Project(projects::Change),
     Visit(crate::web::Site),
+    ReadPage(crate::web::PageUrl),
     QuickSearch(crate::web::Engine),
     Delegate(String),
     Remember(String),
@@ -187,6 +191,7 @@ pub struct Harness {
     pub workspace: PathBuf,
     projects: projects::Picker,
     applications: applications::Menu,
+    reader: reader::Reader,
     readback: Option<reading::Pages>,
     replaying: bool,
     pub last_dictation: String,
@@ -248,6 +253,7 @@ impl Harness {
             workspace: root,
             projects,
             applications: Default::default(),
+            reader: Default::default(),
             pending: None,
             last_challenge: String::new(),
             undo: None,
@@ -288,6 +294,7 @@ impl Harness {
             || !self.running.is_empty()
             || self.memory.busy()
             || self.applications.busy()
+            || self.reader.busy()
             || self.projects.busy()
             || self.picker.busy()
             || self.providers.busy()
@@ -321,6 +328,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.applications.clear();
+        self.close_reader();
         self.projects.close();
         self.session.clear();
         self.memory.interrupt();
@@ -340,6 +348,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.applications.clear();
+        self.close_reader();
         self.projects.close();
         self.session.clear();
         self.task_board = None;
@@ -381,6 +390,7 @@ impl Harness {
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.applications.clear();
+        self.close_reader();
         self.projects.close();
         self.bump_speech();
         let review = self.dismiss_review();
@@ -937,6 +947,9 @@ impl Harness {
         if let Some(reply) = self.poll_provider() {
             return Some(reply);
         }
+        if let Some(reply) = self.reader.poll() {
+            return Some(reply.unwrap_or_else(Reply::error));
+        }
         match self.poll_applications() {
             Ok(None) => {}
             Ok(reply) => return reply,
@@ -961,6 +974,7 @@ impl Harness {
             || self.in_conversation()
             || self.memory.busy()
             || self.applications.busy()
+            || self.reader.busy()
             || self.projects.busy()
             || self.providers.connecting()
             || self.picker.busy();
@@ -1102,6 +1116,7 @@ impl Harness {
     }
     fn perform(&mut self, action: Action) -> Result<Reply> {
         match action {
+            Action::ReadPage(page) => self.reader.start(page),
             Action::Visit(site) => self.launch(crate::platform::applications::Request::Visit(site)),
             Action::Clarify(_) => Err("A question cannot approve an action.".into()),
             Action::Directory(name) => self.make_directory(&name),
@@ -1554,6 +1569,7 @@ impl Harness {
                     .as_ref()
                     .ok_or("Set a wake word first.")?
                     .clone();
+                self.close_reader();
                 self.awake = false;
                 return Ok(Some(Reply::new(
                     Card::Voice,
@@ -1867,6 +1883,7 @@ impl Harness {
         }
         if !line.is_empty() {
             self.applications.cancel();
+            self.reader.cancel();
         }
         if !line.is_empty() && self.projects.busy() {
             self.projects.close();
@@ -2176,6 +2193,7 @@ impl Harness {
         ) {
             self.stop_chat()?;
             self.session.clear();
+            self.close_reader();
             self.data().new_conversation()?;
             self.memory.sources.clear();
             self.store.save()?;

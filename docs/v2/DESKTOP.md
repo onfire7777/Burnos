@@ -68,3 +68,21 @@ The [synthetic speech exercise](../../tests/controls.rs) drove the production sp
 ## Source decisions
 
 We compared [Freefall’s ordinal resolution](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/live/resolve.py#L157-L194) and [AX attributes](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/app/Sources/FreefallClient/AX.swift#L11-L111) with [agent-desktop’s bounded native reads](https://github.com/vercel-labs/agent-desktop/blob/433a9ca3624e44ebdd56827e9b5017fb19803a32/crates/macos/src/tree/properties/ax_ipc.rs#L137-L155). BurnOS uses a [shared Rust voice list](../../src/desktop/controls.rs), a [Mac accessibility adapter](../../src/platform/ax.rs) and [Windows identity checks](../../src/platform/win_access/session.rs). It has no external desktop tool runtime.
+## Headless web reader
+
+Say **“Read website www dot iana dot org.”** Confirm the address on the orb. BurnOS fetches and parses one public HTTPS page on a worker. Then try the following.
+
+| Say | Result |
+| --- | --- |
+| “Show page headings”, “Read section two” | A numbered outline, then the selected text. |
+| “Find on page protocol”, “Next match” | Matching lines with the source domain and match count. |
+| “Show page links”, “More links”, “Find links for root” | A short, filterable list. Lists expire after 90 seconds. |
+| “Follow link one” | A fresh review showing the resolved URL. |
+| “Read this page”, “Read more”, “Previous page” | Speak a screenful at a time. |
+| “Previous website”, “Close reader” | Revisit the cached page, or discard the session. |
+
+[Argus](../../vendor/README.md) supplies the HTML tokenizer and DOM. [The reader](../../src/web/reader.rs) resolves links with iri-string and extracts text, headings and up to 400 distinct links. [Reformed Agent's scan](https://github.com/yungSNAT/reformed-agent/blob/55c54496cd0cc8c1352593de6758a9d0cb9f23b0/crates/hermes-tools/src/tools/web.rs#L377-L459) flags suspicious text. The scanner is a warning mechanism. Page text never owns the command loop.
+
+The [network client](../../src/cloud/wire.rs) makes credential-free requests with URLSession or WinHTTP. A site sees the request, including your IP address. Each destination requires approval. No automatic redirects, query strings, custom ports, cookie jar, browser credentials, forms, script execution, stylesheet evaluation or image loads. A DNS preflight rejects private and special addresses. The OS can resolve a hostname again, so this is not DNS pinning. Limits include 1 MiB UTF-8 HTML per request, 16,000 tag delimiters, bounded DOM traversal and four pages in RAM. Muting, a hard stop or starting a fresh conversation drops those pages. For interactive sites use “Open website” with the regular browser and the desktop controls.
+
+The [upstream browser trait](https://github.com/yungSNAT/reformed-agent/blob/55c54496cd0cc8c1352593de6758a9d0cb9f23b0/crates/hermes-tools/src/tools/browser.rs) separates navigation and observation. We chose just the Rust parsing components after reviewing [Argus](https://github.com/KarpelesLab/argus), [OxiBrowser](https://github.com/project-oxi/oxibrowser), [Browser Oxide](https://github.com/yfedoseev/browser_oxide), [Obscura](https://github.com/typerobot/obscura) and [Korvus](https://github.com/KorvusBrowser/korvus-browser). We prioritized keeping the audited Rust dependency graph small and avoiding a new native TLS or JavaScript engine. This comparison covers implementation fit. No cross-engine performance ranking was measured.

@@ -34,30 +34,29 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-pub(super) fn start(
-    target: Address,
-    key: Arc<Secret>,
-    body: Option<Vec<u8>>,
-    sink: Sink,
-) -> Result<()> {
+pub(super) fn start(target: Address, exchange: Exchange, sink: Sink) -> Result<()> {
     std::thread::Builder::new()
         .name("burnos-provider-http".into())
         .spawn(move || {
-            if perform(target, &key, body, &sink).is_err() {
+            if perform(target, exchange, &sink).is_err() {
                 sink.fail(UNAVAILABLE)
             }
         })?;
     Ok(())
 }
-fn perform(target: Address, key: &Secret, body: Option<Vec<u8>>, sink: &Sink) -> Result<()> {
+fn perform(target: Address, exchange: Exchange, sink: &Sink) -> Result<()> {
     if !sink.active() {
         return Ok(());
     }
+    let (key, body) = match exchange {
+        Exchange::Provider { key, body } => (Some(key), body),
+        Exchange::Page => (None, None),
+    };
     let post = body.is_some();
     let bytes = body.as_deref().unwrap_or_default();
     let len = u32::try_from(bytes.len())?;
     let agent = wide("BurnOS/2");
-    let host = wide(target.host);
+    let host = wide(&target.host);
     let path = wide(&target.path);
     let method = wide(if post { "POST" } else { "GET" });
     let flags = if target.secure {
@@ -102,18 +101,25 @@ fn perform(target: Address, key: &Secret, body: Option<Vec<u8>>, sink: &Sink) ->
         if !sink.active() {
             return Ok(());
         }
-        let mut headers = Vec::with_capacity(key.0.len() + 180);
-        headers.extend("Authorization: Bearer ".encode_utf16());
-        headers.extend(key.as_str().encode_utf16());
-        headers.extend("\r\nCache-Control: no-store\r\n".encode_utf16());
-        headers.extend(
-            if post {
-                "Content-Type: application/json\r\nAccept: text/event-stream\r\n"
-            } else {
-                "Accept: application/json\r\n"
-            }
-            .encode_utf16(),
-        );
+        let mut headers = Vec::with_capacity(key.as_ref().map_or(0, |s| s.0.len()) + 180);
+        if let Some(key) = &key {
+            headers.extend("Authorization: Bearer ".encode_utf16());
+            headers.extend(key.as_str().encode_utf16());
+            headers.extend("\r\nCache-Control: no-store\r\n".encode_utf16());
+            headers.extend(
+                if post {
+                    "Content-Type: application/json\r\nAccept: text/event-stream\r\n"
+                } else {
+                    "Accept: application/json\r\n"
+                }
+                .encode_utf16(),
+            );
+        } else {
+            headers.extend(
+                "Cache-Control: no-store\r\nAccept: text/html, application/xhtml+xml\r\n"
+                    .encode_utf16(),
+            );
+        }
         let ok = WinHttpSendRequest(
             r.0,
             headers.as_ptr(),
@@ -141,6 +147,22 @@ fn perform(target: Address, key: &Secret, body: Option<Vec<u8>>, sink: &Sink) ->
         ))?;
         if !sink.status(code) {
             return Ok(());
+        }
+        if sink.page {
+            let mut mime = [0u16; 256];
+            let mut n = std::mem::size_of_val(&mime) as u32;
+            check(WinHttpQueryHeaders(
+                r.0,
+                WINHTTP_QUERY_CONTENT_TYPE,
+                null(),
+                mime.as_mut_ptr().cast(),
+                &mut n,
+                null_mut(),
+            ))?;
+            let count = mime.iter().position(|n| *n == 0).unwrap_or(mime.len());
+            if !sink.accepts_type(&String::from_utf16_lossy(&mime[..count])) {
+                return Ok(());
+            }
         }
         let mut buf = [0u8; 8192];
         while sink.active() {

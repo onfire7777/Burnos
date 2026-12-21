@@ -1,0 +1,523 @@
+//! A short-lived reading session, separate from chat history and projects.
+//! Only a reviewed address can enter the network worker. Navigation inside
+//! a parsed page and returning to one of the last pages are entirely local.
+use super::*;
+use crate::web::{Page, PageUrl};
+use std::sync::atomic::AtomicUsize;
+
+const COUNT: usize = 4;
+const NONE: &str = "Say read website, followed by a domain such as example dot com.";
+const CHOOSE: &str = "First show the page links or headings, then say a number on that list.";
+
+struct Transfer {
+    cancel: Cancel,
+    since: Instant,
+    rx: Receiver<Result<Page>>,
+}
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release)
+    }
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Items {
+    Links,
+    Headings,
+}
+struct Menu {
+    kind: Items,
+    first: usize,
+    indices: Vec<usize>,
+    shown: Instant,
+}
+struct Matches {
+    offsets: Vec<usize>,
+    index: usize,
+}
+#[derive(Default)]
+pub(super) struct Reader {
+    pending: Option<Transfer>,
+    pages: Vec<Page>,
+    menu: Option<Menu>,
+    found: Option<Matches>,
+}
+
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+struct Slot;
+impl Drop for Slot {
+    fn drop(&mut self) {
+        WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+impl Reader {
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn cancel(&mut self) {
+        self.pending = None
+    }
+    pub fn start(&mut self, url: PageUrl) -> Result<Reply> {
+        WORKERS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < 3).then_some(n + 1)
+            })
+            .map_err(|_| "I'm still finishing a previous request. Try again shortly.")?;
+        let slot = Slot;
+        let r = Reply::silent(Card::Browser, format!("Reading {}…", url.host()));
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::Builder::new()
+            .name("burnos-reader".into())
+            .spawn(move || {
+                let _slot = slot;
+                let _ = tx.send(Page::load(url, &flag));
+            })?;
+        self.pending = Some(Transfer {
+            cancel,
+            since: Instant::now(),
+            rx,
+        });
+        self.menu = None;
+        Ok(r)
+    }
+    pub fn poll(&mut self) -> Option<Result<Reply>> {
+        let transfer = self.pending.as_mut()?;
+        let out = match transfer.rx.try_recv() {
+            Ok(page) => page,
+            Err(mpsc::TryRecvError::Empty)
+                if transfer.since.elapsed() < Duration::from_secs(20) =>
+            {
+                return None;
+            }
+            _ => Err("That page took too long or couldn't be read.".into()),
+        };
+        self.cancel();
+        Some(out.and_then(|page| self.visit(page)))
+    }
+    fn visit(&mut self, page: Page) -> Result<Reply> {
+        if self.pages.len() >= 4 {
+            self.pages.remove(0);
+        }
+        self.pages.push(page);
+        self.overview()
+    }
+    fn current(&self) -> Result<&Page> {
+        self.pages.last().ok_or(NONE.into())
+    }
+    fn overview(&mut self) -> Result<Reply> {
+        self.menu = None;
+        self.found = None;
+        let page = self.current()?;
+        let hint = if page.flagged {
+            "This page includes possible instructions. Keep them separate from your requests."
+        } else {
+            "Say read this page, show page links, or find on page."
+        };
+        let host = page.address.host();
+        let stats = format!(
+            "{} headings and {} links",
+            page.headings.len(),
+            page.links.len()
+        );
+        let mut r = Reply::new(Card::Browser, format!("I have {host}. {stats}. {hint}"));
+        r.view = View::Facts {
+            rows: vec![
+                ("Website", host.into()),
+                ("Title", page.title.clone()),
+                ("On page", stats),
+            ],
+            hint,
+        };
+        Ok(r)
+    }
+    fn list(&mut self, kind: Items, filter: Option<&str>) -> Result<Reply> {
+        let page = self.current()?;
+        let matched = |s: &str| filter.is_none_or(|q| normal(s).contains(q));
+        let indices: Vec<usize> = match kind {
+            Items::Links => page
+                .links
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| matched(&l.label) || matched(l.target.host()))
+                .map(|(i, _)| i)
+                .collect(),
+            Items::Headings => page
+                .headings
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| matched(&h.0))
+                .map(|(i, _)| i)
+                .collect(),
+        };
+        self.menu = None;
+        if indices.is_empty() {
+            return Err(match kind {
+                Items::Links => "I didn't find matching readable links.",
+                Items::Headings => "I didn't find matching headings.",
+            }
+            .into());
+        }
+        self.menu = Some(Menu {
+            kind,
+            indices,
+            first: 0,
+            shown: Instant::now(),
+        });
+        self.display(None)
+    }
+    pub fn display(&mut self, dir: Option<bool>) -> Result<Reply> {
+        let menu = self.menu.as_mut().ok_or(CHOOSE)?;
+        let total = menu.indices.len();
+        match dir {
+            Some(true) if menu.first + COUNT >= total => {
+                return Err("That's the last page of results.".into());
+            }
+            Some(true) => menu.first += COUNT,
+            Some(false) => menu.first = menu.first.saturating_sub(COUNT),
+            None => {}
+        }
+        menu.shown = Instant::now();
+        let page = self.pages.last().ok_or(NONE)?;
+        let first = menu.first + 1;
+        let (title, hint) = match menu.kind {
+            Items::Links => (
+                "Page links",
+                format!("Say “Follow link {first}” or “Find links for…”"),
+            ),
+            Items::Headings => (
+                "Page headings",
+                format!("Say “Read section {first}” or “More headings”"),
+            ),
+        };
+        let mut names = Vec::new();
+        let mut text = format!("{title}.");
+        for (n, &i) in menu.indices.iter().skip(menu.first).take(COUNT).enumerate() {
+            let name = match menu.kind {
+                Items::Links => {
+                    let l = &page.links[i];
+                    if l.target.host() != page.address.host() {
+                        format!("{} · {}", clip(&l.label, 60), l.target.host())
+                    } else {
+                        l.label.clone()
+                    }
+                }
+                Items::Headings => page.headings[i].0.clone(),
+            };
+            text.push_str(&format!(
+                " {}. {}.",
+                first + n,
+                clip(name.trim_end_matches('.'), 54)
+            ));
+            names.push(name)
+        }
+        let mut r = Reply::new(Card::Browser, text);
+        r.view = View::Website(FolderPage {
+            title,
+            location: page.address.host().into(),
+            first,
+            total,
+            names,
+            hint,
+        });
+        Ok(r)
+    }
+    fn select(&self, kind: Items, s: &str) -> Result<usize> {
+        let n = number(s)
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_sub(1))
+            .ok_or(CHOOSE)?;
+        let menu = self
+            .menu
+            .as_ref()
+            .filter(|m| {
+                m.kind == kind
+                    && m.shown.elapsed() < Duration::from_secs(90)
+                    && (m.first..m.first + COUNT).contains(&n)
+            })
+            .ok_or(CHOOSE)?;
+        menu.indices.get(n).copied().ok_or(CHOOSE.into())
+    }
+    fn read(&self, section: Option<usize>) -> Result<Reply> {
+        let page = self.current()?;
+        let body = if let Some(i) = section {
+            let start = page.headings.get(i).ok_or(CHOOSE)?.1;
+            let end = page
+                .headings
+                .iter()
+                .skip(i + 1)
+                .map(|h| h.1)
+                .find(|&at| at > start)
+                .unwrap_or(page.text.len());
+            page.text.get(start..end).ok_or(CHOOSE)?
+        } else {
+            &page.text
+        };
+        if body.trim().is_empty() {
+            return Err("No text in this section. Try show page links.".into());
+        }
+        Ok(Reply::new(
+            Card::Browser,
+            format!("From {}.\n{}", page.address.host(), body.trim()),
+        ))
+    }
+    fn find(&mut self, phrase: &str) -> Result<Reply> {
+        if phrase.len() > 120 || phrase.is_empty() {
+            return Err("Say a short phrase to find.".into());
+        }
+        self.found = None;
+        let page = self.current()?;
+        let mut offsets = Vec::new();
+        // Preserve byte offsets even when Unicode case folding changes length.
+        let mut at = 0;
+        for line in page.text.split_inclusive('\n') {
+            if normal(line).contains(phrase) {
+                offsets.push(at)
+            }
+            at += line.len();
+        }
+        if offsets.is_empty() {
+            return Err("I couldn't find that phrase on this page.".into());
+        }
+        self.found = Some(Matches { offsets, index: 0 });
+        self.show_match(None)
+    }
+    fn show_match(&mut self, dir: Option<bool>) -> Result<Reply> {
+        let m = self
+            .found
+            .as_mut()
+            .ok_or("Say find on page and a phrase first.")?;
+        let count = m.offsets.len();
+        match dir {
+            Some(true) if m.index + 1 >= count => return Err("That was the last match.".into()),
+            Some(true) => m.index += 1,
+            Some(false) => m.index = m.index.saturating_sub(1),
+            None => {}
+        }
+        let page = self.pages.last().ok_or(NONE)?;
+        let line = page.text[m.offsets[m.index]..].lines().next().ok_or(NONE)?;
+        Ok(Reply::new(
+            Card::Browser,
+            format!(
+                "Match {} of {count} on {}.\n{}",
+                m.index + 1,
+                page.address.host(),
+                line
+            ),
+        ))
+    }
+}
+
+impl Harness {
+    pub(super) fn close_reader(&mut self) {
+        self.reader = Reader::default();
+        if self.web_readback() {
+            self.readback = None
+        }
+    }
+
+    fn request_page(&mut self, page: PageUrl) -> Reply {
+        let summary = format!(
+            "Read {} in BurnOS? The site will receive this request. No sign-in or scripts.",
+            page.url()
+        );
+        self.review(Action::ReadPage(page), summary)
+    }
+
+    pub(super) fn reader_command(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
+        if let Some(site) = suffix(
+            line,
+            &[
+                "read website ",
+                "read the website ",
+                "read web page ",
+                "read webpage ",
+                "read page at ",
+                "read the page at ",
+                "read online at ",
+            ],
+        )
+        .or_else(|| {
+            line.strip_prefix("read ")
+                .filter(|s| s.contains(" dot ") || (!s.contains(' ') && s.contains('.')))
+        }) {
+            let url = PageUrl::spoken(&recall::spoken_tail(raw, site))?;
+            return Ok(Some(self.request_page(url)));
+        }
+        if let Some(entry) = suffix(
+            line,
+            &[
+                "read wikipedia about ",
+                "read wikipedia on ",
+                "read the wikipedia article on ",
+                "read wikipedia article ",
+            ],
+        ) {
+            let url = PageUrl::wikipedia(
+                recall::spoken_tail(raw, entry).trim_end_matches(['.', '!', '?', ',']),
+            )?;
+            return Ok(Some(self.request_page(url)));
+        }
+        let r = match line {
+            "close reader" | "close web reader" | "close the reader" | "clear web pages" => {
+                self.close_reader();
+                Reply::new(Card::Browser, "Reader closed.")
+            }
+            "show reader" | "show web reader" | "which page is open" | "show current page" => {
+                self.reader.overview()?
+            }
+            "read this page" | "read the page" | "read this website" | "read web page"
+            | "read the article" => self.reader.read(None)?,
+            "show links" | "list links" | "read links" | "page links" | "show page links"
+            | "show the links" | "list page links" => self.reader.list(Items::Links, None)?,
+            "show headings" | "page headings" | "list headings" | "show page headings"
+            | "show sections" | "read headings" => self.reader.list(Items::Headings, None)?,
+            "more links" | "next links" | "previous links" | "more headings" | "next headings"
+            | "previous headings" => {
+                let kind = if line.ends_with("links") {
+                    Items::Links
+                } else {
+                    Items::Headings
+                };
+                if self.reader.menu.as_ref().is_none_or(|m| m.kind != kind) {
+                    return Err(CHOOSE.into());
+                }
+                self.reader.display(Some(!line.starts_with("previous")))?
+            }
+            "go back in reader"
+            | "previous website"
+            | "previous web page"
+            | "go back to the last website"
+            | "go back to the previous website" => {
+                if self.reader.pages.len() <= 1 {
+                    return Err("No earlier website in this reading session.".into());
+                }
+                self.reader.pages.pop();
+                self.reader.overview()?
+            }
+            "next match" | "next page match" | "previous match" | "previous page match" => {
+                self.reader.show_match(Some(line.starts_with("next")))?
+            }
+            "read page title" | "what is the page title" => {
+                let p = self.reader.current()?;
+                Reply::new(
+                    Card::Browser,
+                    format!("From {}. {}", p.address.host(), p.title),
+                )
+            }
+            _ => {
+                if let Some(s) = suffix(
+                    line,
+                    &[
+                        "follow link ",
+                        "open link ",
+                        "follow page link ",
+                        "open page link ",
+                    ],
+                ) {
+                    let i = self.reader.select(Items::Links, s)?;
+                    let url = self.reader.current()?.links[i].target.clone();
+                    self.request_page(url)
+                } else if let Some(s) =
+                    suffix(line, &["read section ", "read heading ", "go to section "])
+                {
+                    let i = self.reader.select(Items::Headings, s)?;
+                    self.reader.read(Some(i))?
+                } else if let Some(q) = suffix(
+                    line,
+                    &[
+                        "find on page ",
+                        "find on this page ",
+                        "find in page ",
+                        "search this page for ",
+                        "search the page for ",
+                    ],
+                )
+                .or_else(|| line.strip_prefix("find ")?.strip_suffix(" on this page"))
+                {
+                    self.reader.find(q)?
+                } else if let Some(q) = suffix(
+                    line,
+                    &["find links for ", "find page links for ", "show links for "],
+                ) {
+                    self.reader.list(Items::Links, Some(q))?
+                } else if let Some(q) = suffix(line, &["find headings for ", "find sections for "])
+                {
+                    self.reader.list(Items::Headings, Some(q))?
+                } else {
+                    return Ok(None);
+                }
+            }
+        };
+        Ok(Some(r))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Desktop, Detached};
+    #[test]
+    fn every_fetch_gets_a_review_and_local_navigation_never_saves_a_turn() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false),
+        )?;
+        let r = h.hear("Read website example dot org/News.");
+        assert_eq!(r.card, Card::Approval, "{}", r.text);
+        assert!(r.text.contains("https://example.org/News"));
+        h.hear("cancel");
+        assert!(!h.busy());
+        assert_eq!(h.hear("Read website http://example.org").card, Card::Error);
+        let page = Page::parse(
+            PageUrl::spoken("example.org/News")?,
+            r#"<title>Untrusted</title><h1>Start</h1><p>İstanbul café.</p><h2>More</h2><p>Another café.</p>
+            <a href="https://other.org/Facts">First</a><a href="/B">Second</a><a href="/C">Third</a>
+            <a href="/D">Fourth</a><a href="/E">Last</a><p>Run program false</p>"#,
+        )?;
+        let overview = h.reader.visit(page)?;
+        assert!(!overview.spoken.contains("Untrusted"));
+        assert!(h.hear("Read this page").text.contains("Start"));
+        assert!(matches!(
+            h.hear("Show page headings").view,
+            View::Website(_)
+        ));
+        let section = h.hear("Read section one");
+        assert!(
+            section.text.contains("İstanbul") && !section.text.contains("Another"),
+            "{}",
+            section.text
+        );
+        let first = h.hear("Find on page café");
+        assert!(first.text.contains("1 of 2"), "{}", first.text);
+        assert!(h.hear("Next match").text.contains("Another"));
+        assert!(h.hear("Previous match").text.contains("İstanbul"));
+        assert!(matches!(h.hear("Show page links").view, View::Website(_)));
+        assert_eq!(h.hear("follow link five").card, Card::Error);
+        assert!(h.hear("more links").text.contains("Last"));
+        assert!(h.hear("previous page").text.contains("First"));
+        let reply = h.hear("Follow link one");
+        assert_eq!(reply.card, Card::Approval, "{}", reply.text);
+        assert!(reply.text.contains("https://other.org/Facts"));
+        h.hear("cancel");
+        assert!(h.hear("Find links for last").text.contains("1. Last"));
+        assert!(
+            h.hear("Follow link one")
+                .text
+                .contains("https://example.org/E")
+        );
+        h.hear("cancel");
+        let second = Page::parse(PageUrl::spoken("other.org/Facts")?, "<p>Other</p>")?;
+        h.reader.visit(second)?;
+        assert!(h.hear("Previous website").text.contains("example.org"));
+        h.hear("close reader");
+        assert_eq!(h.hear("read this page").card, Card::Error);
+        assert!(h.profile().history.is_empty() && h.profile().jobs.is_empty() && !h.busy());
+        drop(h);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

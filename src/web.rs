@@ -1,6 +1,8 @@
 //! A browser destination is constructed here, never from a generic URL,
 //! shell command, model answer, page title or accessibility label.
+mod reader;
 use crate::Result;
+pub(crate) use reader::{Page, PageUrl};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 

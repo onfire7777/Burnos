@@ -242,6 +242,11 @@ impl Pending {
 }
 
 impl Harness {
+    pub(super) fn web_readback(&self) -> bool {
+        self.readback
+            .as_ref()
+            .is_some_and(|p| p.source.card == Card::Browser)
+    }
     pub(crate) fn has_readback(&self) -> bool {
         self.readback.is_some()
     }
@@ -287,6 +292,14 @@ impl Harness {
         let Some(pages) = self.readback.as_mut() else {
             return Ok(Some(Reply::new(Card::Caption, "Nothing to repeat yet.")));
         };
+        if matches!(pages.source.view, View::Website(_)) {
+            let direction = match dir {
+                Move::Next => Some(true),
+                Move::Previous => Some(false),
+                Move::Repeat => None,
+            };
+            return self.reader.display(direction).map(Some);
+        }
         if matches!(pages.source.view, View::Apps(_)) {
             let direction = match dir {
                 Move::Next => Some(true),

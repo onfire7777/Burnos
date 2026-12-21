@@ -66,6 +66,9 @@ impl Harness {
 
     pub(super) fn browser_command(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
         let line = commands::polite(line);
+        if let Some(reply) = self.reader_command(line, raw)? {
+            return Ok(Some(reply));
+        }
         let pref = self.profile().web;
         if matches!(
             line,

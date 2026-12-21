@@ -177,3 +177,46 @@ fn calculator_stops_before_another_press_on_interrupt_timeout_or_divergence() {
         })
     }
 }
+
+#[test]
+fn calculator_lost_input_invalidates_review_and_stops_partial_entry() {
+    run(|h, m| {
+        let words = ask(h, ASK);
+        let closed = h.input_gap();
+        assert!(!h.has_pending());
+        assert!(closed.text.contains("Review closed"));
+        h.hear(&words);
+        assert!(h.calculation.is_none());
+        m.no_writes();
+
+        let fresh = ask(h, ASK);
+        assert_ne!(fresh, words);
+        h.hear(&fresh);
+        assert!(tick(h, false).unwrap().is_none());
+        assert_eq!(m.writes().len(), 1);
+        let stopped = h.input_gap();
+        assert!(stopped.text.contains("partial input"));
+        m.string(DISPLAY, A::Value, "2");
+        assert!(h.calculation.is_none());
+        assert!(h.poll().is_none());
+        assert_eq!(m.writes().len(), 1);
+    })
+}
+
+#[test]
+fn calculator_approval_must_start_after_preview_with_no_later_speech_queued() {
+    run(|h, m| {
+        for queued in [false, true] {
+            let pre_preview = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            let words = ask(h, ASK);
+            let clear_start = (!queued).then_some(pre_preview);
+            let rejected =
+                h.receive_transcript(&words, None, false, std::time::Instant::now(), clear_start);
+            assert_eq!(rejected.card, Card::Error, "{rejected:?}");
+            assert!(rejected.text.contains("interrupted"));
+            assert!(!h.has_pending());
+            assert!(h.calculation.is_none());
+            m.no_writes();
+        }
+    })
+}

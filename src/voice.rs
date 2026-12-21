@@ -5,8 +5,10 @@ mod duplex_tests;
 mod echo;
 mod interruption;
 pub use interruption::Interruption;
+mod pending;
 mod playback;
 use crate::{speaker, speech, store::Profile, vad};
+use pending::Pending;
 use std::{
     path::PathBuf,
     sync::{
@@ -15,7 +17,7 @@ use std::{
             AtomicBool, AtomicU32, AtomicU64,
             Ordering::{AcqRel, Acquire, Release},
         },
-        mpsc::{self, Receiver, Sender, SyncSender},
+        mpsc::{self, Sender, SyncSender, TrySendError},
     },
     thread,
     time::{Duration, Instant},
@@ -36,6 +38,7 @@ pub enum Event {
         epoch: u64,
         line: String,
         continuation: bool,
+        started: Instant,
         ended: Instant,
         decode: Duration,
         reused: bool,
@@ -54,7 +57,7 @@ struct Levels {
     speaking: AtomicBool,
     echo: AtomicBool,
     reference: echo::Reference,
-    decoding: AtomicBool,
+    pending: AtomicU32,
     listening: AtomicBool,
     input_id: AtomicU64,
     epoch: AtomicU64,
@@ -118,7 +121,21 @@ struct Utterance {
 }
 enum Decode {
     Preview(Utterance),
-    Final(Utterance),
+    Final(Utterance, Pending),
+}
+
+fn queue_final(queue: &SyncSender<Decode>, message: Decode, events: &pending::Events) -> bool {
+    match queue.try_send(message) {
+        Ok(()) => true,
+        Err(
+            TrySendError::Full(Decode::Final(_, ticket))
+            | TrySendError::Disconnected(Decode::Final(_, ticket)),
+        ) => {
+            let _ = events.deliver(Event::AudioDrop, ticket);
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 struct Prepared {
@@ -143,7 +160,7 @@ impl Prepared {
 
 pub struct Voice {
     levels: Arc<Levels>,
-    events: Receiver<Event>,
+    events: pending::Inbox,
     input: Sender<Input>,
     speech: playback::Output,
     opening: Option<(u64, u64, u64)>,
@@ -153,7 +170,7 @@ impl Voice {
         let pack = assets.join("parakeet.pack");
         let model_dir = assets.clone();
         let detector = assets.join(vad::MODEL_FILE);
-        let (events, events_rx) = mpsc::channel();
+        let (events, events_rx) = pending::channel();
         let (input, input_rx) = mpsc::channel();
         let (pieces, pieces_rx) = mpsc::sync_channel(36);
         // Two slots stay available to confirmed turns. Only one speculative
@@ -193,7 +210,7 @@ impl Voice {
                 } else {
                     break;
                 };
-                let audio = match message {
+                let (audio, ticket) = match message {
                     Decode::Preview(audio) => {
                         prepared = None;
                         if audio.epoch == meters.epoch.load(Acquire)
@@ -211,7 +228,7 @@ impl Voice {
                         preview_pending.store(false, Release);
                         continue;
                     }
-                    Decode::Final(audio) => audio,
+                    Decode::Final(audio, ticket) => (audio, ticket),
                 };
                 let epoch = audio.epoch;
                 let candidate = prepared.take();
@@ -219,7 +236,6 @@ impl Voice {
                     continue;
                 }
                 let start = Instant::now();
-                meters.decoding.store(true, Release);
                 let ready = candidate.filter(|p| p.matches(&audio));
                 let reused = ready.is_some();
                 let result = if let Some(p) = ready {
@@ -234,7 +250,6 @@ impl Voice {
                         audio.options.dictating,
                     )
                 };
-                meters.decoding.store(false, Release);
                 if epoch != meters.epoch.load(Acquire) {
                     continue;
                 }
@@ -290,14 +305,15 @@ impl Voice {
                         epoch,
                         line,
                         continuation,
+                        started: audio.capture.started,
                         ended: audio.capture.ended,
                         decode: start.elapsed(),
                         reused,
                     },
                     Ok(_) => continue,
-                    Err(e) => Event::Problem(format!("Could not recognize speech. {e}")),
+                    Err(_) => Event::AudioDrop,
                 };
-                if tx.send(event).is_err() {
+                if tx.deliver(event, ticket).is_err() {
                     break;
                 }
             }
@@ -390,10 +406,11 @@ impl Voice {
                 if meters.overrun.swap(false, AcqRel)
                     || piece.when.elapsed() > Duration::from_millis(600)
                 {
+                    let ticket = Pending::new(&meters, meters.epoch.load(Acquire));
                     buffer.reset();
                     meters.listening.store(false, Release);
                     while pieces_rx.try_recv().is_ok() {}
-                    let _ = tx.send(Event::AudioDrop);
+                    let _ = tx.deliver(Event::AudioDrop, ticket);
                     continue;
                 }
                 if piece.epoch != meters.epoch.load(Acquire) {
@@ -401,20 +418,26 @@ impl Voice {
                 }
                 let peak = speech::rms(&piece.samples);
                 meters.mic.store(peak.to_bits(), Release);
-                let speech = buffer.consume(piece, &options, &meters.reference);
+                // Acquire before publishing the end of listening. Otherwise the UI
+                // can advance a pending action while a stop is queued for ASR.
+                let speech = buffer
+                    .consume(piece, &options, &meters.reference)
+                    .map(|audio| {
+                        let ticket = Pending::new(&meters, audio.epoch);
+                        Decode::Final(audio, ticket)
+                    });
                 meters.listening.store(buffer.vad.active(), Release);
                 if buffer.interrupted {
                     meters.output_epoch.fetch_add(1, AcqRel);
                 }
                 if let Some(utterance) = speech {
-                    if utterances.try_send(Decode::Final(utterance)).is_err() {
+                    if !queue_final(&utterances, utterance, &tx) {
                         buffer.reset();
-                        let _ = tx.send(Event::AudioDrop);
                     }
                 } else if !buffer.overlap
                     && !options.dictating
                     && !preparing.load(Acquire)
-                    && !meters.decoding.load(Acquire)
+                    && !meters.decoding()
                     && let Some(samples) = buffer.vad.take_preview(options.pause)
                 {
                     preparing.store(true, Release);
@@ -502,26 +525,16 @@ impl Voice {
         }
     }
     pub fn poll(&self) -> Option<Event> {
-        loop {
-            let event = self.events.try_recv().ok()?;
-            if let Event::Ready(id) | Event::StreamClosed(id, _) = &event
-                && *id != self.levels.input_id.load(Acquire)
-            {
-                continue;
-            }
-            if let Event::Heard { epoch, .. } | Event::Interrupted { epoch, .. } = event
-                && epoch != self.levels.epoch.load(Acquire)
-            {
-                continue;
-            }
-            return Some(event);
-        }
+        self.events.poll(&self.levels)
     }
     pub fn decoding(&self) -> bool {
-        self.levels.decoding.load(Acquire)
+        self.levels.decoding()
+    }
+    pub(crate) fn input_pending(&self) -> bool {
+        self.listening() || self.decoding()
     }
     pub fn occupied(&self) -> bool {
-        self.speech.busy() || self.listening() || self.decoding()
+        self.speech.busy() || self.input_pending()
     }
     pub fn speaking(&self) -> bool {
         self.levels.speaking.load(Acquire)
@@ -650,6 +663,36 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_or_closed_decoder_queue_holds_the_turn_until_audio_loss_arrives() {
+        for disconnected in [false, true] {
+            let levels = Arc::new(Levels::default());
+            let (events, inbox) = pending::channel();
+            let (queue, decoder) = mpsc::sync_channel(0);
+            let decoder = (!disconnected).then_some(decoder);
+            let at = Instant::now();
+            let audio = Utterance {
+                capture: crate::commands::Captured {
+                    started: at,
+                    ended: at,
+                    stream: 0,
+                },
+                samples: vec![0.2; 320],
+                epoch: 0,
+                overlap: false,
+                isolated: false,
+                options: Ears::new(&Profile::default(), false),
+            };
+            let message = Decode::Final(audio, Pending::new(&levels, 0));
+            assert!(!queue_final(&queue, message, &events));
+            assert!(levels.decoding());
+            assert!(matches!(inbox.poll(&levels), Some(Event::AudioDrop)));
+            assert!(!levels.decoding());
+            assert!(inbox.poll(&levels).is_none());
+            drop(decoder);
+        }
+    }
+
     #[test]
     fn only_the_identical_final_utterance_can_reuse_a_preview() {
         let spoken = || Utterance {

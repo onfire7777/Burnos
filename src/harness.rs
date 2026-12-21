@@ -193,6 +193,7 @@ struct Pending {
     action: Action,
     owner: Option<(u64, u64)>,
     expires: Instant,
+    issued: Instant,
     words: String,
     pages: reading::Pages,
 }
@@ -1265,10 +1266,17 @@ impl Harness {
         self.pending = Some(request);
         r
     }
-    fn confirm(&mut self, words: &str) -> Result<Reply> {
+    fn confirm(&mut self, words: &str, clear_start: Option<Instant>) -> Result<Reply> {
         let Some(p) = self.pending.as_ref() else {
             return Err("Nothing is waiting for approval.".into());
         };
+        // Only a complete, uninterrupted turn that began after the last
+        // preview page can authorize this exact proposal. Decoder backlog
+        // must never turn earlier speech into a new confirmation.
+        if clear_start.is_none_or(|started| started < p.issued) {
+            self.dismiss_review()?;
+            return Err("Approval interrupted. Nothing was run. Please review again.".into());
+        }
         if !p.matches_confirmation(words) || p.expires <= Instant::now() {
             self.close_review(
                 Status::Paused,
@@ -2142,6 +2150,17 @@ impl Harness {
         continuation: bool,
         ended: Instant,
     ) -> Reply {
+        self.receive_transcript(raw, decision, continuation, ended, Some(ended))
+    }
+
+    pub(crate) fn receive_transcript(
+        &mut self,
+        raw: &str,
+        decision: Option<&crate::intent::Prediction>,
+        continuation: bool,
+        ended: Instant,
+        clear_start: Option<Instant>,
+    ) -> Reply {
         if self.store.requires_reopen() {
             return self.hard_stop();
         }
@@ -2221,7 +2240,7 @@ impl Harness {
         }
         self.replaying = false;
         let reply = self
-            .route(&line, raw, decision)
+            .route(&line, raw, decision, clear_start)
             .unwrap_or_else(Reply::error);
         if !line.is_empty() && !self.replaying && !matches!(reply.card, Card::Project | Card::Error)
         {
@@ -2261,6 +2280,7 @@ impl Harness {
         mut line: &str,
         raw: &str,
         decision: Option<&crate::intent::Prediction>,
+        clear_start: Option<Instant>,
     ) -> Result<Reply> {
         if line.is_empty() {
             return Ok(Reply::quiet());
@@ -2394,7 +2414,7 @@ impl Harness {
                 return Ok(Reply::new(Card::Approval, "Cancelled."));
             }
             if line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes") {
-                return self.confirm(line);
+                return self.confirm(line, clear_start);
             }
             if !matches!(
                 line,
@@ -2503,7 +2523,7 @@ impl Harness {
             return self.quiet();
         }
         if line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes") {
-            return self.confirm(line);
+            return self.confirm(line, clear_start);
         }
         if matches!(
             line,
@@ -3568,6 +3588,30 @@ mod tests {
             assert_eq!(h.profile().jobs.last().unwrap().status, Status::Cancelled);
         })
     }
+    #[test]
+    fn speech_captured_before_the_preview_cannot_approve_a_new_effect() {
+        let dir = fixture();
+        let mut h = open(&dir, Fake::default());
+        let older = Instant::now() - Duration::from_secs(2);
+        model_review(
+            &mut h,
+            r#"{"tool":"write","path":"draft.md","content":"hi"}"#,
+        )
+        .unwrap();
+        let words = h.pending.as_ref().unwrap().words.clone();
+        assert!(!words.is_empty());
+        let reply = h.recognized(&words, None, false, older);
+        let applied = h.workspace.join("draft.md").exists();
+        let status = h.profile().jobs.last().unwrap().status.clone();
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(
+            !applied,
+            "pre-preview speech authorized the change: {reply:?}"
+        );
+        assert_eq!(status, Status::Paused);
+    }
+
     #[test]
     fn cancelling_or_dismissing_a_review_ends_the_old_authority() {
         let dir = fixture();

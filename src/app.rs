@@ -424,6 +424,7 @@ impl App {
                 Event::Heard {
                     line,
                     continuation,
+                    started,
                     ended,
                     decode,
                     decision,
@@ -444,14 +445,19 @@ impl App {
                             | "hide numbers"
                             | "clear the screen labels"
                     );
+                    let clear_start = (!self.voice.input_pending()).then_some(started);
                     self.turn(quiet, |h| {
-                        h.recognized(&line, decision.as_deref(), continuation, ended)
+                        h.receive_transcript(
+                            &line,
+                            decision.as_deref(),
+                            continuation,
+                            ended,
+                            clear_start,
+                        )
                     })
                 }
                 Event::Interrupted { action, .. } => self.turn(true, |h| h.interrupt(action)),
-                Event::AudioDrop => {
-                    self.show(Reply::silent(Card::Voice, "I missed that. Please repeat."))
-                }
+                Event::AudioDrop => self.turn(true, Harness::input_gap),
             }
         }
         if !self.primed && !self.testing && self.loaded && self.stream && !self.h.muted {

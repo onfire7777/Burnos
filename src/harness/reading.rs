@@ -141,6 +141,7 @@ impl Pending {
             action,
             owner: None,
             expires: Instant::now() + Duration::from_secs(deadline),
+            issued: Instant::now(),
             words: String::new(),
             pages: Pages::new(Reply::new(Card::Approval, summary)),
         }
@@ -261,6 +262,7 @@ impl Pending {
         } else {
             if self.words.is_empty() {
                 self.words = Self::fresh_words(last);
+                self.issued = Instant::now();
                 last.clone_from(&self.words);
             }
             format!("Say {}, or cancel.", self.words)

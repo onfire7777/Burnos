@@ -1,6 +1,6 @@
 //! Latest-request mailbox feeding synthesis and a bounded output queue.
 //! Dropping a generation interrupts both ongoing inference and audible speech.
-use super::{Event, Levels, Speak};
+use super::{Event, Levels, Speak, pending::Events};
 use crate::{
     Result,
     platform::audio,
@@ -16,7 +16,7 @@ use std::{
             AtomicU64,
             Ordering::{AcqRel, Acquire, Release},
         },
-        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -72,7 +72,7 @@ impl Output {
     pub fn start(
         root: PathBuf,
         levels: Arc<Levels>,
-        events: Sender<Event>,
+        events: Events,
         initial: usize,
         preload: bool,
     ) -> Self {
@@ -164,7 +164,7 @@ impl Output {
     }
 }
 
-fn player(rx: Receiver<Clip>, levels: Arc<Levels>, events: Sender<Event>) {
+fn player(rx: Receiver<Clip>, levels: Arc<Levels>, events: Events) {
     let mut tail = None::<Instant>;
     loop {
         let clip = if let Some(end) = tail {

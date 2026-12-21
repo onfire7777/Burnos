@@ -57,6 +57,31 @@ impl Harness {
         self.question.is_some() || self.talking()
     }
 
+    /// A dropped utterance may have been a cancellation. Never continue
+    /// entering keys or let an old challenge remain valid after that gap.
+    pub(crate) fn input_gap(&mut self) -> Reply {
+        if let Some(stopped) = self.stop_calculation() {
+            return stopped;
+        }
+        self.epoch += 1;
+        self.bump_speech();
+        if self.has_pending() {
+            if let Err(e) = self.dismiss_review() {
+                return Reply::error(e);
+            }
+            return Reply::silent(
+                Card::Approval,
+                "I missed that. Review closed. Please ask again.",
+            );
+        }
+        if self.dictating {
+            self.dictating = false;
+            self.desktop.clear();
+            return Reply::silent(Card::Voice, "I missed that. Dictation stopped.");
+        }
+        Reply::silent(Card::Voice, "I missed that. Please repeat.")
+    }
+
     pub(crate) fn stop_focus(&mut self) -> Reply {
         if let Some(reply) = self.stop_calculation() {
             return reply;

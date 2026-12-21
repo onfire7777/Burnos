@@ -43,6 +43,16 @@ fn replay(dir: &str, model: &str, lines: &[&str]) -> Result<()> {
 fn main() -> Result<()> {
     let a = std::env::args().skip(1).collect::<Vec<_>>();
     match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        #[cfg(target_os = "macos")]
+        [] => burnos::app::run(burnos::app::Launch {
+            limit: None,
+            wav: None,
+        })?,
+        #[cfg(target_os = "macos")]
+        ["rehearse", seconds, files @ ..] => burnos::app::run(burnos::app::Launch {
+            limit: Some(std::time::Duration::from_secs(seconds.parse()?)),
+            wav: files.first().map(std::path::PathBuf::from),
+        })?,
         ["replay", dir, model, lines @ ..] => replay(dir, model, lines)?,
         ["ask", path, text @ ..] if !text.is_empty() => println!(
             "{}",

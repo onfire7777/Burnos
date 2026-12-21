@@ -78,6 +78,7 @@ pub struct Dialogue {
 #[serde(default)]
 pub struct Profile {
     pub version: u32,
+    pub onboarded: bool,
     pub next_id: u64,
     pub jobs: Vec<Job>,
     pub terminals: BTreeMap<u64, Terminal>,
@@ -100,6 +101,7 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             version: 1,
+            onboarded: false,
             next_id: 1,
             next_terminal: 1,
             voice: "slt".into(),

@@ -15,15 +15,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 // Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
 // accept a new manifest automatically. The tool has no update or bypass switch.
-const LOCK: &str = "a86532bd35ff1b1d4054a8cd48bfce1088d718dc45dff9ae4439fbe4b985a1f1";
+const LOCK: &str = "b9133855fca5194a28bf02ad6f102756ad1bf0d78bfcf0141a246eb27020ffb5";
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
-        "c5f5c6b29e19b74a7deaaf43b41beb734ef8e48490b17272d67644099e197023",
+        "ef46587a4a5e37a419624c5498f4b25bbc3b87f7b54a1d357c474787af27314a",
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "3663c21da965888be22ae6528f5f019f02149d5a61a111f509bb5fbd37a822ab",
+        "3d82eb866abfd53b52e651c643084421fd719b3c958584aae5675dd0bf18d4e4",
     ),
 ];
 
@@ -424,6 +424,10 @@ fn os_import(name: &str) -> bool {
             | "ntdll.dll"
             | "ole32.dll"
             | "oleaut32.dll"
+            | "oleacc.dll"
+            | "uiautomationcore.dll"
+            | "combase.dll"
+            | "credui.dll"
             | "user32.dll"
             | "gdi32.dll"
             | "winmm.dll"
@@ -536,7 +540,7 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
         .dir()?
         .join("LICENSE-APACHE");
     fs::copy(apache, out.join("Apache-2.0.txt"))?;
-    // objc2's three packages declare MIT in their manifests but keep
+    // These objc2 packages permit MIT in their manifests but keep
     // licensing notes in the upstream repository, outside the archives.
     let (_, terms) = mit
         .split_once("Permission is hereby granted")
@@ -544,7 +548,7 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
     fs::write(
         out.join("objc2-MIT.txt"),
         format!(
-            "MIT License\n\nobjc2, objc2-encode and objc2-foundation\nMads Marquart and the objc2 contributors\nhttps://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md\n\nPermission is hereby granted{terms}"
+            "MIT License\n\nobjc2, objc2-encode, objc2-foundation and objc2-core-foundation\nMads Marquart and the objc2 contributors\nhttps://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md\n\nPermission is hereby granted{terms}"
         ),
     )?;
     for (id, (p, _)) in &audit.packages {
@@ -578,7 +582,11 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
         let location = if files.is_empty() {
             if p.source.is_none() && license == "MIT" {
                 "BurnOS-LICENSE.txt"
-            } else if p.name.starts_with("objc2") && license == "MIT" {
+            } else if matches!(
+                p.name.as_str(),
+                "objc2" | "objc2-encode" | "objc2-foundation" | "objc2-core-foundation"
+            ) && license.split(" OR ").any(|choice| choice == "MIT")
+            {
                 "objc2-MIT.txt"
             } else if p.name.starts_with("frink-") && license == "Apache-2.0" {
                 "Apache-2.0.txt"

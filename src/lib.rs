@@ -26,3 +26,6 @@ pub mod store;
 pub mod tools;
 pub mod ui;
 pub mod platform;
+pub mod voice;
+#[cfg(target_os="macos")]
+pub mod app;

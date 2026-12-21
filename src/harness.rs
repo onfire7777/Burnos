@@ -1512,6 +1512,47 @@ impl Harness {
         if wake.is_some() && !self.awake {
             return Ok(Reply::quiet());
         }
+        if self.awaiting_setup {
+            self.awaiting_setup = false;
+            self.data().onboarded = true;
+            self.store.save()?;
+            if matches!(
+                line,
+                "im ready"
+                    | "i am ready"
+                    | "ready"
+                    | "yes"
+                    | "lets go"
+                    | "get started"
+                    | "skip"
+                    | "skip setup"
+                    | "hello"
+                    | "hi"
+                    | "test my voice"
+                    | "can you hear me"
+            ) {
+                return Ok(Reply::new(
+                    Card::Welcome,
+                    "I hear you. You’re ready to go. Say open settings or start a task.",
+                ));
+            }
+        }
+        if matches!(
+            line,
+            "restart setup" | "show setup" | "set up burnos" | "start setup" | "start onboarding"
+        ) {
+            self.awaiting_setup = true;
+            return Ok(Reply::new(
+                Card::Welcome,
+                "Voice is running locally. Say I’m ready, or ask me anything.",
+            ));
+        }
+        if matches!(
+            line,
+            "test my voice" | "test microphone" | "can you hear me"
+        ) {
+            return Ok(Reply::new(Card::Voice, "I hear you."));
+        }
         if sensitive(line) {
             return Ok(Reply::new(
                 Card::Credential,

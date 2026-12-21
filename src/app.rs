@@ -1,0 +1,357 @@
+//! One main loop for a packaged app or a no-microphone rehearsal.
+use crate::{
+    Result,
+    desktop::{Desktop, Detached},
+    harness::{Card, Harness, Reply},
+    orb::State,
+    platform::{Gesture, Window},
+    store::{self, Role, Status},
+    ui::Painter,
+    voice::{Event, Source, Voice},
+};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+pub fn resources() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("BURNOS_MODELS") {
+        return Ok(dir.into());
+    }
+    let bin = std::env::current_exe()?;
+    let dir = bin.parent().ok_or("Unknown executable location")?;
+    #[cfg(target_os = "macos")]
+    if dir.ends_with("MacOS") {
+        return Ok(dir
+            .parent()
+            .ok_or("Invalid bundle")?
+            .join("Resources/models"));
+    }
+    Ok(dir.join("models"))
+}
+pub struct Launch {
+    pub limit: Option<Duration>,
+    pub wav: Option<PathBuf>,
+}
+struct App {
+    voice: Voice,
+    h: Harness,
+    reply: Option<Reply>,
+    until: Instant,
+    recently_stopped: Instant,
+    boot: Instant,
+    active: Instant,
+    loaded: bool,
+    stream: bool,
+    testing: bool,
+    after_click: Option<(Instant, bool)>,
+}
+impl App {
+    fn show(&mut self, r: Reply) {
+        if !self.testing && !r.spoken.is_empty() {
+            self.voice.say(self.h.profile(), &r.spoken)
+        }
+        let seconds = match r.card {
+            Card::Approval if self.h.has_pending() => 31,
+            Card::Welcome | Card::Settings | Card::Error | Card::Credential => 30,
+            Card::Terminal | Card::Task | Card::Note => 18,
+            _ => (r.text.chars().count() / 12 + 3).clamp(4, 20),
+        };
+        self.until = Instant::now() + Duration::from_secs(seconds as u64);
+        self.reply = (!r.text.is_empty()).then_some(r);
+    }
+    fn welcome(&mut self) {
+        let first = !self.h.profile().onboarded;
+        if first {
+            self.h.awaiting_setup = true;
+            self.show(Reply {
+                card: Card::Welcome,
+                text: "I’m listening on this device. Say “I’m ready” or ask me anything.".into(),
+                spoken: "Hi, I’m BurnOS. Say I'm ready, or ask me anything.".into(),
+            });
+        } else {
+            self.show(Reply::silent(Card::Caption, "Ready"));
+        }
+    }
+    fn stop(&mut self) {
+        self.voice.stop();
+        self.voice.discard();
+        self.recently_stopped = Instant::now() + Duration::from_secs(2);
+        self.h.hard_stop();
+        self.reply = None;
+        self.voice.configure(self.h.profile(), false);
+    }
+    fn heard(&mut self, line: &str) {
+        let (epoch, was, device) = (
+            self.h.epoch,
+            self.h.dictating,
+            self.h.profile().device.clone(),
+        );
+        let r = self.h.hear(line);
+        if self.h.epoch != epoch {
+            self.recently_stopped = Instant::now() + Duration::from_secs(2);
+            self.voice.discard();
+        }
+        if self.testing {
+            eprintln!("rehearsal {:?} | {}", r.card, r.text)
+        }
+        if self.h.input_off {
+            self.voice.close();
+            self.stream = false;
+        }
+        if device != self.h.profile().device && !self.testing && !self.h.input_off {
+            self.voice
+                .connect(Source::Mic(self.h.profile().device.clone()));
+        }
+        if !r.text.is_empty()
+            || matches!(
+                crate::tools::normal(line).as_str(),
+                "stop talking" | "be quiet" | "dismiss" | "hide that" | "close settings"
+            )
+        {
+            self.voice.stop();
+            self.active = Instant::now();
+            self.show(r);
+        }
+        if was != self.h.dictating {
+            self.voice.discard()
+        }
+        self.voice.configure(self.h.profile(), self.h.dictating);
+    }
+    fn gesture(&mut self, g: Gesture) {
+        match g {
+            Gesture::Click => {
+                if self.h.input_off && !self.testing {
+                    self.h.input_off = false;
+                    self.h.muted = false;
+                    self.voice
+                        .connect(Source::Mic(self.h.profile().device.clone()));
+                    self.show(Reply::silent(Card::Voice, "Starting microphone…"));
+                } else {
+                    self.after_click = Some((Instant::now(), self.h.muted));
+                    self.voice.stop();
+                    self.voice.discard();
+                    let r = self.h.toggle();
+                    self.show(r);
+                }
+            }
+            Gesture::Double => {
+                if let Some((stamp, before)) = self.after_click.take()
+                    && stamp.elapsed() < Duration::from_secs(1)
+                {
+                    self.h.muted = before
+                }
+                self.stop();
+            }
+            Gesture::Move(pos) => {
+                self.h.store.data.location = Some(pos);
+                if let Err(e) = self.h.store.save() {
+                    self.show(Reply::error(e))
+                }
+            }
+            Gesture::Menu => {
+                if self
+                    .reply
+                    .as_ref()
+                    .is_some_and(|r| r.card == Card::Settings)
+                {
+                    self.h.quit = true
+                } else {
+                    self.show(Reply::silent(Card::Settings,"Click to mute. Double-click to stop. Drag to move. Right-click again to quit BurnOS."))
+                }
+            }
+            Gesture::Dismiss => {
+                self.voice.stop();
+                self.reply = None;
+            }
+            Gesture::Quit => self.h.quit = true,
+        }
+    }
+    fn update(&mut self) {
+        while let Some(event) = self.voice.poll() {
+            match event {
+                Event::Loaded(duration) => {
+                    eprintln!("Loaded local speech model in {duration:.2?}");
+                    self.loaded = true;
+                    if self.stream {
+                        self.welcome();
+                    }
+                }
+                Event::Ready(_) => {
+                    self.stream = true;
+                    eprintln!("Input ready at {:.2?}", self.boot.elapsed());
+                    if self.loaded {
+                        self.welcome()
+                    }
+                }
+                Event::Problem(message) => self.show(Reply::silent(Card::Error, message)),
+                Event::StreamClosed(err) => {
+                    self.h.input_off = true;
+                    self.h.muted = true;
+                    self.stream = false;
+                    self.voice.close();
+                    self.show(Reply::silent(Card::Error,format!("Microphone unavailable. Check microphone permission, then click the orb to retry. {err}")))
+                }
+                Event::Heard { line, decode, .. } => {
+                    if self.testing {
+                        eprintln!("Recognition {decode:.2?}")
+                    }
+                    self.heard(&line)
+                }
+                Event::AudioDrop => {
+                    self.show(Reply::silent(Card::Voice, "I missed that. Please repeat."))
+                }
+            }
+        }
+        if let Some(r) = self.h.poll() {
+            self.show(r)
+        }
+        if self.voice.speaking()
+            || self.h.busy()
+            || self.h.has_pending()
+            || self.voice.mic() > self.h.profile().threshold
+        {
+            self.active = Instant::now()
+        }
+        if self.active.elapsed() > Duration::from_secs(8)
+            && !self.h.dictating
+            && self.h.profile().wake.is_some()
+        {
+            self.h.awake = false
+        }
+        if Instant::now() >= self.until && !self.voice.speaking() && !self.h.has_pending() {
+            self.reply = None;
+        }
+    }
+    fn state(&self) -> State {
+        let speaking = self.voice.speaking();
+        let muted = self.h.muted || self.h.input_off;
+        let current = self
+            .h
+            .profile()
+            .jobs
+            .iter()
+            .any(|j| j.status == Status::Running && j.role == Role::Talk);
+        let mic = if speaking || muted || !self.h.awake {
+            0.
+        } else {
+            ((self.voice.mic() - self.h.profile().threshold * 0.7) * 11.).clamp(0., 1.)
+        };
+        State {
+            speaking,
+            muted,
+            waiting: !self.h.awake,
+            dictating: self.h.dictating,
+            stopped: Instant::now() < self.recently_stopped,
+            working: self.h.busy(),
+            thinking: self.voice.decoding() || current,
+            preparing: !self.loaded || !self.stream && !muted,
+            error: self.reply.as_ref().is_some_and(|r| r.card == Card::Error),
+            mic,
+            voice: (self.voice.output() * 2.).min(1.),
+        }
+    }
+}
+pub fn run(options: Launch) -> Result<()> {
+    let boot = Instant::now();
+    let assets = resources()?;
+    let testing = options.limit.is_some();
+    let home = if testing {
+        std::env::temp_dir().join(format!(
+            "burnos-rehearsal-{}-{}",
+            std::process::id(),
+            store::now()
+        ))
+    } else {
+        store::home()
+    };
+    let workspace = if testing {
+        None
+    } else {
+        std::env::var_os("BURNOS_WORKSPACE").map(PathBuf::from)
+    };
+    let desktop = Desktop::new(Detached, true);
+    let h = Harness::open(
+        &home,
+        assets.join("qwen3.gguf"),
+        workspace.as_deref(),
+        desktop,
+    )?;
+    let mut window = Window::open(h.profile().location)?;
+    let voice = Voice::start(assets.join("parakeet.pack"), h.profile());
+    let mut painter = Painter::new()?;
+    let mut app = App {
+        h,
+        voice,
+        reply: None,
+        until: boot,
+        recently_stopped: boot,
+        active: boot,
+        boot,
+        loaded: false,
+        stream: false,
+        testing,
+        after_click: None,
+    };
+    app.show(Reply::silent(Card::Welcome, "Starting local voice…"));
+    let mut last = boot;
+    let mut first = true;
+    let mut next = boot;
+    let mut heard = false;
+    loop {
+        let now = Instant::now();
+        if options.limit.is_some_and(|t| boot.elapsed() >= t) || app.h.quit {
+            break;
+        }
+        app.update();
+        if app.testing && !app.h.last_reply.is_empty() {
+            heard = true
+        }
+        if now >= next {
+            let state = app.state();
+            let p = app.h.profile();
+            let frame = painter.compose(
+                state,
+                now.duration_since(last).as_secs_f32(),
+                window.scale(),
+                p,
+                app.reply.as_ref(),
+            );
+            window.render(frame, p.topmost, p.size)?;
+            if first {
+                first = false;
+                eprintln!("First frame {:.2?}", boot.elapsed());
+                if let Some(path) = &options.wav {
+                    app.voice.connect(Source::Recording(path.clone()))
+                } else if !testing {
+                    app.voice.connect(Source::Mic(p.device.clone()))
+                } else {
+                    app.stream = true
+                }
+            }
+            last = now;
+            let interval = if state.working || state.mic > 0.01 || state.speaking || state.stopped {
+                16
+            } else {
+                50
+            };
+            next = now + Duration::from_millis(interval);
+        }
+        if let Some(g) = window.poll(
+            next.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(20)),
+        ) {
+            app.gesture(g);
+            next = Instant::now();
+        }
+    }
+    app.stop();
+    if testing {
+        let loaded = app.loaded;
+        drop(app);
+        std::fs::remove_dir_all(home)?;
+        if !loaded || (options.wav.is_some() && !heard) {
+            return Err("Voice rehearsal incomplete".into());
+        }
+    }
+    Ok(())
+}

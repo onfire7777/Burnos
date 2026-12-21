@@ -1,0 +1,102 @@
+//! Assemble a new bundle or portable directory. This tool never modifies an install.
+use burnos::{Result, hash_file};
+use std::{env, fs, path::Path};
+const MODELS: [(&str, &str); 2] = [
+    (
+        "parakeet.pack",
+        "a0deeb5ece236fda043fd669f8e1114832f7b0707f19041c85066bd5a51af848",
+    ),
+    (
+        "qwen3.gguf",
+        "7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa",
+    ),
+];
+fn copy_tree(src: &Path, out: &Path) -> Result<()> {
+    fs::create_dir(out)?;
+    for e in fs::read_dir(src)? {
+        let e = e?;
+        let dest = out.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            copy_tree(&e.path(), &dest)?
+        } else if e.file_type()?.is_file() {
+            fs::copy(e.path(), dest)?;
+        } else {
+            return Err("Unexpected link in notices".into());
+        }
+    }
+    Ok(())
+}
+fn main() -> Result<()> {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let [platform, exe, assets, notices, out, build] = args.as_slice() else {
+        return Err("package mac|windows EXE MODELS NOTICES NEW_OUTPUT BUILD_NUMBER".into());
+    };
+    let (root, assets, notices) = (Path::new(out), Path::new(assets), Path::new(notices));
+    let build: u32 = build.parse()?;
+    if !notices.join("MODEL-NOTICES.txt").is_file() || !notices.join("PACKAGES.txt").is_file() {
+        return Err("Export notices with the audit tool first".into());
+    }
+    if root.try_exists()? {
+        return Err("Choose a new output directory".into());
+    }
+    let resources = match platform.as_str() {
+        "mac" => {
+            if root.extension().is_none_or(|ext| ext != "app") {
+                return Err("Choose a .app destination".into());
+            }
+            let contents = root.join("Contents");
+            let bin = contents.join("MacOS");
+            let r = contents.join("Resources");
+            fs::create_dir_all(&bin)?;
+            fs::create_dir(&r)?;
+            fs::copy(exe, bin.join("BurnOS"))?;
+            fs::copy("assets/BurnOS.icns", r.join("BurnOS.icns"))?;
+            fs::write(
+                contents.join("Info.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>BurnOS</string>
+<key>CFBundleName</key><string>BurnOS</string>
+<key>CFBundleIdentifier</key><string>com.burnos.mac</string>
+<key>CFBundleIconFile</key><string>BurnOS.icns</string>
+<key>CFBundleShortVersionString</key><string>2.0.0</string>
+<key>CFBundleVersion</key><string>{build}</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>LSMinimumSystemVersion</key><string>14.4</string>
+<key>LSUIElement</key><true/>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>BurnOS converts your speech into commands on this Mac. You can turn off the microphone at any time.</string>
+</dict></plist>
+"#
+                ),
+            )?;
+            r
+        }
+        "windows" => {
+            fs::create_dir_all(root)?;
+            fs::copy(exe, root.join("BurnOS.exe"))?;
+            root.to_path_buf()
+        }
+        _ => return Err("Expected mac or windows".into()),
+    };
+    copy_tree(notices, &resources.join("Notices"))?;
+    let models = resources.join("models");
+    fs::create_dir(&models)?;
+    for (name, expected) in MODELS {
+        let file = models.join(name);
+        fs::copy(assets.join(name), &file)?;
+        if hash_file(&file)? != expected {
+            return Err(format!("Model checksum mismatch for {name}").into());
+        }
+    }
+    fs::write(
+        resources.join("version.txt"),
+        format!("{} build {build}\n", env!("CARGO_PKG_VERSION")),
+    )?;
+    println!("Built {} for {platform}", root.display());
+    Ok(())
+}

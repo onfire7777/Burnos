@@ -36,7 +36,14 @@ pub fn prepare(dir: &Path, out: &Path) -> Result<()> {
 }
 
 pub fn load(path: &Path) -> Result<Model> {
-    Ok(Model::load(path, &Options::default())?)
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
+    Ok(Model::load(
+        path,
+        &Options {
+            threads,
+            ..Default::default()
+        },
+    )?)
 }
 pub fn read(path: &Path) -> Result<Vec<f32>> {
     if path.metadata()?.len() > 64 * 1024 * 1024 {

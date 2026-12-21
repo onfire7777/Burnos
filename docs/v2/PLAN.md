@@ -72,3 +72,21 @@ A capability is unfinished if a user has to fall back to a terminal, a typed pro
 - “Open a terminal”, “list files”, “read the output”, “run the tests”, “stop that”, “switch to terminal two”. Keep working directories separate. Prefer Rust tools, preview external programs and never turn arbitrary model text into a shell command.
 - “Start a subagent to …”, “what are you working on?”, “tell task two to …”, “stop task two”, “read the result”, “pick up where we left off”. Scope workers, surface failures and bind each control to an unambiguous running job.
 - “What can I say?” should expose tools in context. Keep raw diagnostics in developer tools, speak human-sized summaries and offer the full result on request. Test aliases and everyday variations through recognition, not just text fixtures.
+
+## Contextual UI and account-free onboarding
+
+The stable home is the orb. Assemble temporary, prebuilt Rust views based on what the user asks for. Style, layout, allowable fields and event handlers belong to the app. No downloaded markup, code, webview, tool-defined forms or model-written permission dialogs.
+
+| Context | Show next to the orb | Things to say |
+|---|---|---|
+| Clean install | Local readiness, microphone permission, short trial phrase | “What can I say?”, “Use this offline”, “Test my voice” |
+| Capturing and responding | Optional live text, then a concise final caption | “Repeat that”, “Say less”, “Hide that” |
+| Preferences | Just the requested slider, choice or state | “Make the orb smaller”, “Volume 50”, “Change your voice” |
+| Missing credential | Provider-specific explanation, protected entry and a keep-local choice | “Use local”, “Connect OpenRouter”, “Cancel” |
+| Account | Explicit provider and account handoff, status without token text | “Sign in with ChatGPT”, “Disconnect” |
+| Terminal, agent, note or action | Relevant output, progress, target, diff or expiring approval | “Read more”, “Stop task two”, “What changed?”, “Cancel” |
+| Offline or error | Short cause and one next action. Preserve the unfinished request | “Retry”, “Stay offline”, “What happened?” |
+
+First run must work with networking disabled and an empty home. Package local recognition, an offline voice, command routing, first-run help and a small conversational model with provenance. Do not require an API key to reach settings or local tools. Only the OS can grant microphone or accessibility access. After onboarding, dismiss transient views and return to the same orb without a dashboard.
+
+Local deterministic routing is always available. Later allow separate configurable conversation, task and UI decision providers. A decision model receives redacted typed context and returns only a validated choice among available cards. Reject unknown choices, unsolicited credential requests, invented tools and actions. Fall back locally on timeout. API keys are entered privately, never dictated into history. Use Keychain or Credential Manager and suppress capture while onboarding a secret. Provider OAuth uses its documented flow, never another app's credentials. Keep every hosted route opt-in, including UI classification and speech-to-speech.

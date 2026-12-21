@@ -1,0 +1,541 @@
+//! Voice terminal primitives. There is no shell expansion or ambient command execution.
+use crate::{Result, store};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+pub const OUTPUT: usize = 12 * 1024;
+pub fn clip(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    format!(
+        "{}…",
+        &text[..text.floor_char_boundary(max.saturating_sub(3))]
+    )
+}
+pub fn normal(text: &str) -> String {
+    text.trim()
+        .trim_end_matches(['.', '!', '?', ',', ':'])
+        .to_lowercase()
+        .replace(['’', '\''], "")
+        .replace([',', ';', '—'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+pub fn number(word: &str) -> Option<u64> {
+    let w = word.trim_matches(|c: char| c.is_ascii_punctuation());
+    [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+        "twenty",
+    ]
+    .iter()
+    .position(|s| *s == w)
+    .map(|n| n as u64)
+    .or_else(|| w.parse().ok())
+}
+fn check_component(name: &std::ffi::OsStr) -> Result<()> {
+    let name = name.to_str().ok_or("Use a Unicode file name")?;
+    if name.starts_with('.')
+        || name.contains([':', '\\', '\0'])
+        || name.ends_with([' ', '.'])
+        || name.chars().any(char::is_control)
+    {
+        return Err("Hidden or special paths are unavailable".into());
+    }
+    Ok(())
+}
+pub fn resolve(root: &Path, rel: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let mut p = root.clone();
+    for c in rel.components() {
+        match c {
+            Component::CurDir => continue,
+            Component::Normal(name) => {
+                check_component(name)?;
+                p.push(name);
+                let info = fs::symlink_metadata(&p)?;
+                if info.is_symlink() || (!info.is_dir() && !info.is_file()) {
+                    return Err("Use a regular file or folder, without links".into());
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if info.file_attributes() & 0x400 != 0 {
+                        return Err("Reparse points are unavailable".into());
+                    }
+                }
+            }
+            _ => return Err("Stay inside the selected workspace".into()),
+        }
+    }
+    let p = p.canonicalize()?;
+    if !p.starts_with(root) {
+        return Err("Path leaves the workspace".into());
+    }
+    Ok(p)
+}
+fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let f = fs::File::open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err("Expected a regular file".into());
+    }
+    let mut bytes = vec![];
+    f.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(format!("File exceeds {limit} bytes").into());
+    }
+    Ok(bytes)
+}
+pub fn read(root: &Path, path: &Path) -> Result<String> {
+    let p = resolve(root, path)?;
+    let bytes = read_limited(&p, 256 * 1024)?;
+    if bytes.contains(&0) {
+        return Err("This looks like a binary file".into());
+    }
+    Ok(clip(&String::from_utf8(bytes)?, OUTPUT))
+}
+pub fn list(root: &Path, path: &Path) -> Result<String> {
+    let mut names = vec![];
+    let mut more = false;
+    for entry in fs::read_dir(resolve(root, path)?)?.take(1001) {
+        let e = entry?;
+        if check_component(&e.file_name()).is_err() || e.file_type()?.is_symlink() {
+            continue;
+        }
+        if names.len() >= 200 {
+            more = true;
+            break;
+        }
+        names.push(format!(
+            "{}{}",
+            e.file_name().to_string_lossy(),
+            if e.file_type()?.is_dir() { "/" } else { "" }
+        ));
+    }
+    names.sort();
+    if more {
+        names.push("Results truncated".to_string())
+    }
+    Ok(if names.is_empty() {
+        "This folder is empty.".into()
+    } else {
+        clip(&names.join(", "), OUTPUT)
+    })
+}
+pub fn search(root: &Path, dir: &Path, needle: &str, stop: &AtomicBool) -> Result<String> {
+    if needle.trim().is_empty() {
+        return Err("Say what to search for".into());
+    }
+    let lower = needle.to_lowercase();
+    let mut todo = vec![dir.to_owned()];
+    let mut hits = vec![];
+    let mut count = 0;
+    let mut bytes = 0;
+    while let Some(rel) = todo.pop() {
+        for entry in fs::read_dir(resolve(root, &rel)?)? {
+            if stop.load(Ordering::Relaxed) {
+                return Err("Search cancelled".into());
+            }
+            count += 1;
+            if count > 1000 || bytes > 8 * 1024 * 1024 || hits.len() >= 40 {
+                hits.push("Search truncated.".to_string());
+                return Ok(clip(&hits.join("\n"), OUTPUT));
+            }
+            let e = entry?;
+            let name = e.file_name();
+            if check_component(&name).is_err()
+                || e.file_type()?.is_symlink()
+                || name == "target"
+                || name == "node_modules"
+            {
+                continue;
+            }
+            let p = rel.join(name);
+            if e.file_type()?.is_dir() {
+                if p.components().count() <= 10 {
+                    todo.push(p)
+                }
+                continue;
+            }
+            if p.to_string_lossy().to_lowercase().contains(&lower) {
+                hits.push(p.display().to_string())
+            }
+            if e.metadata()?.len() > 256 * 1024 {
+                continue;
+            }
+            if let Ok(content) = read_limited(&resolve(root, &p)?, 256 * 1024) {
+                bytes += content.len();
+                if let Ok(text) = std::str::from_utf8(&content) {
+                    for (i, line) in text.lines().enumerate() {
+                        if line.to_lowercase().contains(&lower) {
+                            hits.push(format!("{}:{} {}", p.display(), i + 1, clip(line, 180)));
+                            if hits.len() >= 40 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(if hits.is_empty() {
+        "No matches in readable text.".into()
+    } else {
+        clip(&hits.join("\n"), OUTPUT)
+    })
+}
+pub fn file_name(spoken: &str) -> String {
+    spoken
+        .trim()
+        .replace(" dot ", ".")
+        .replace(" slash ", "/")
+        .replace(" underscore ", "_")
+        .replace(" dash ", "-")
+}
+pub fn note_name(spoken: &str) -> Result<String> {
+    let s = spoken.trim();
+    if s.is_empty() || s.len() > 80 || !s.chars().all(|c| c.is_alphanumeric() || " -_".contains(c))
+    {
+        return Err("Use a short note name with letters or numbers".into());
+    }
+    Ok(format!("{s}.md"))
+}
+#[derive(Clone, Debug)]
+pub struct Edit {
+    pub name: String,
+    pub before: Option<String>,
+    pub after: String,
+}
+impl Edit {
+    pub fn propose(root: &Path, name: String, after: String) -> Result<Self> {
+        let file = note_name(&name)?;
+        let before = if root.join(&file).try_exists()? {
+            Some(String::from_utf8(read_limited(
+                &resolve(root, Path::new(&file))?,
+                OUTPUT,
+            )?)?)
+        } else {
+            None
+        };
+        if after.is_empty() || after.len() > OUTPUT {
+            return Err("Use a shorter nonempty note".into());
+        }
+        Ok(Self {
+            name: file,
+            before,
+            after,
+        })
+    }
+    pub fn apply(&self, root: &Path) -> Result<()> {
+        let file = root.join(&self.name);
+        if let Some(old) = &self.before {
+            let existing = resolve(root, Path::new(&self.name))?;
+            if read_limited(&existing, OUTPUT)? != old.as_bytes() {
+                return Err("Note changed. Propose the edit again.".into());
+            }
+            store::atomic_write(&file, self.after.as_bytes())?;
+        } else {
+            use std::io::Write;
+            let mut f = fs::File::create_new(&file)?;
+            f.write_all(self.after.as_bytes())?;
+            f.sync_all()?;
+        }
+        if read_limited(&file, OUTPUT)? != self.after.as_bytes() {
+            return Err("Write could not be verified".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Bundle {
+    pub name: String,
+    pub content: String,
+    pub hash: String,
+    pub files: usize,
+}
+impl Bundle {
+    pub fn load(root: &Path, spoken: &str) -> Result<Self> {
+        let name = spoken.trim().replace(' ', "-");
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("Invalid skill name".into());
+        }
+        let base = resolve(root, Path::new(&name))?;
+        let mut todo = vec![PathBuf::new()];
+        let mut files = BTreeMap::new();
+        let mut total = 0;
+        let mut visited = 0;
+        while let Some(rel) = todo.pop() {
+            for e in fs::read_dir(resolve(&base, &rel)?)? {
+                let e = e?;
+                let p = rel.join(e.file_name());
+                if matches!(
+                    e.file_name().to_str(),
+                    Some(".git" | "__pycache__" | "__pypackages__" | "metadata.json")
+                ) {
+                    continue;
+                }
+                visited += 1;
+                if visited > 128 || p.components().count() > 10 {
+                    return Err("Skill directory limit".into());
+                }
+                let full = resolve(&base, &p)?;
+                if full.is_dir() {
+                    todo.push(p);
+                    continue;
+                }
+                let raw = read_limited(&full, 128 * 1024)?;
+                total += raw.len();
+                if total > 512 * 1024 {
+                    return Err("Skill bundle exceeds 512 KiB".into());
+                }
+                let text = String::from_utf8(raw)?.replace("\r\n", "\n");
+                files.insert(p.to_string_lossy().replace('\\', "/"), text);
+            }
+        }
+        if !files.contains_key("SKILL.md") {
+            return Err("Missing SKILL.md".into());
+        }
+        let mut h = Sha256::new();
+        let mut content = String::new();
+        for (path, text) in &files {
+            h.update(format!("{path}\0{}\0{text}", text.len()).as_bytes());
+            content.push_str(&format!("\n[{path}]\n{text}"));
+        }
+        let hash = h.finalize().iter().map(|x| format!("{x:02x}")).collect();
+        Ok(Self {
+            name,
+            content,
+            hash,
+            files: files.len(),
+        })
+    }
+}
+
+pub type Cancel = Arc<AtomicBool>;
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub name: String,
+    pub args: Vec<String>,
+}
+impl Program {
+    pub fn parse(text: &str) -> Result<Self> {
+        let line = match text {
+            "run tests" | "run the tests" | "test" => "cargo test --locked",
+            "check the build" => "cargo check --locked",
+            "build the project" => "cargo build --locked",
+            "show changes" => "git diff --stat",
+            "git status" => "git status --short",
+            other => other,
+        };
+        let mut words = line.split_whitespace();
+        let name = words.next().ok_or("Name a program")?;
+        let args: Vec<_> = words.map(str::to_string).collect();
+        let verb = args.first().map(String::as_str).unwrap_or_default();
+        if !matches!(
+            (name, verb),
+            (
+                "cargo",
+                "test" | "check" | "build" | "fmt" | "clippy" | "--version"
+            ) | ("git", "status" | "diff" | "log" | "branch" | "--version")
+                | ("rustc", "--version")
+        ) || !args[1.min(args.len())..].iter().all(|s| {
+            matches!(
+                s.as_str(),
+                "--short"
+                    | "--stat"
+                    | "--check"
+                    | "--locked"
+                    | "--offline"
+                    | "--oneline"
+                    | "--list"
+                    | "--lib"
+                    | "--release"
+                    | "--all-targets"
+            )
+        }) {
+            return Err("Available programs are Cargo build, check, test, format or Clippy, Git status, diff, log or branch list, and version checks.".into());
+        }
+        if verb == "fmt" && !args.iter().any(|s| s == "--check") {
+            return Err("Only cargo fmt --check is available".into());
+        }
+        Ok(Self {
+            name: name.into(),
+            args,
+        })
+    }
+    pub fn display(&self) -> String {
+        format!("{} {}", self.name, self.args.join(" "))
+    }
+}
+fn collect(mut out: impl Read) -> String {
+    let mut data = vec![];
+    let mut buf = [0; 4096];
+    let mut truncated = false;
+    while let Ok(n) = out.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        let keep = n.min(OUTPUT / 2 - data.len());
+        data.extend_from_slice(&buf[..keep]);
+        truncated |= keep != n;
+    }
+    let mut text = String::from_utf8_lossy(&data)
+        .replace(|c: char| c.is_control() && !['\n', '\t'].contains(&c), " ");
+    if truncated {
+        text.push_str("… output truncated")
+    }
+    text
+}
+pub fn execute(p: &Program, root: &Path, cwd: &Path, cancel: &Cancel) -> Result<(bool, String)> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Stopped before launch".into());
+    }
+    let mut cmd = Command::new(&p.name);
+    cmd.args(&p.args)
+        .current_dir(resolve(root, cwd)?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().to_uppercase().contains("KEY")
+            || key.to_string_lossy().to_uppercase().contains("TOKEN")
+            || key.to_string_lossy().starts_with("BURNOS_")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .env("CARGO_TERM_COLOR", "never");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let a = std::thread::spawn(move || collect(stdout));
+    let b = std::thread::spawn(move || collect(stderr));
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let output = format!(
+                "{status}\n{}\n{}",
+                a.join().unwrap_or_default(),
+                b.join().unwrap_or_default()
+            );
+            return Ok((status.success(), clip(&output, OUTPUT)));
+        }
+        if cancel.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(180) {
+            #[cfg(unix)]
+            {
+                unsafe extern "C" {
+                    fn kill(pid: i32, signal: i32) -> i32;
+                }
+                // This child was created as its own process group.
+                unsafe {
+                    kill(-(child.id() as i32), 9);
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Process stopped. Check any effects already made.".into());
+        }
+        std::thread::sleep(Duration::from_millis(20))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn disallow_shell_and_arbitrary_subcommands() {
+        for s in [
+            "git checkout main",
+            "cargo test && echo unsafe",
+            "cargo publish",
+            "git diff --output=out",
+            "cargo fmt",
+            "sh",
+            "git -c x=y status",
+        ] {
+            assert!(Program::parse(s).is_err(), "{s}")
+        }
+        assert_eq!(
+            Program::parse("run the tests").unwrap().display(),
+            "cargo test --locked"
+        );
+    }
+    #[test]
+    fn filesystem_boundaries_and_stale_edits() {
+        let dir = store::fixture();
+        fs::create_dir_all(&dir).unwrap();
+        for path in ["../secret", "/", "a:b", ".env", "/etc/hosts"] {
+            assert!(resolve(&dir, Path::new(path)).is_err())
+        }
+        let new = Edit::propose(&dir, "sample".into(), "first".into()).unwrap();
+        new.apply(&dir).unwrap();
+        assert!(new.apply(&dir).is_err());
+        let edit = Edit::propose(&dir, "sample".into(), "second".into()).unwrap();
+        fs::write(dir.join("sample.md"), "concurrent").unwrap();
+        assert!(edit.apply(&dir).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dir, dir.join("link")).unwrap();
+            assert!(resolve(&dir, Path::new("link/sample.md")).is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn hashes_support_files_and_normalizes_line_endings() {
+        let dir = store::fixture();
+        let base = dir.join("sample");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("SKILL.md"), "hi\r\n").unwrap();
+        let a = Bundle::load(&dir, "sample").unwrap();
+        fs::write(base.join("SKILL.md"), "hi\n").unwrap();
+        let b = Bundle::load(&dir, "sample").unwrap();
+        assert_eq!(a.hash, b.hash);
+        fs::write(base.join("guide.md"), "extra").unwrap();
+        let c = Bundle::load(&dir, "sample").unwrap();
+        assert_ne!(a.hash, c.hash);
+        assert_eq!(c.files, 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

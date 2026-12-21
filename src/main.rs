@@ -3,6 +3,10 @@ use std::{path::Path, time::Instant};
 fn main() -> Result<()> {
     let a = std::env::args().skip(1).collect::<Vec<_>>();
     match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["ask", path, text @ ..] if !text.is_empty() => println!(
+            "{}",
+            burnos::brain::Brain::load(Path::new(path))?.ask(&text.join(" "))?
+        ),
         ["preview", out] => burnos::orb::preview(Path::new(out))?,
         ["pack", source, out] => speech::prepare(Path::new(source), Path::new(out))?,
         ["synthesize", name, out, words @ ..] if !words.is_empty() => {

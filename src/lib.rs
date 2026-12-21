@@ -17,4 +17,9 @@ pub fn hash_file(path: &Path) -> Result<String> {
     }
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
+pub mod brain;
+pub mod desktop;
+pub mod harness;
 pub mod orb;
+pub mod store;
+pub mod tools;

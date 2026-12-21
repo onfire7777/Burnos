@@ -68,11 +68,20 @@ pub struct Fact {
     pub created: u64,
     pub source: String,
 }
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Dialogue {
     pub request: String,
     pub answer: String,
+    /// Zero means archived by an older release with no reliable session ID.
+    #[serde(default)]
+    pub session: u64,
+    /// A turn recorded with memory paused must not be added to a later query.
+    #[serde(default)]
+    pub allow_lookup: bool,
 }
+
+pub const CHAT_HISTORY: usize = 16;
+pub const EXTENDED_HISTORY: usize = 40;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
@@ -89,6 +98,10 @@ pub struct Profile {
     /// First turn of the active conversation in the bounded history.
     pub chat_start: usize,
     pub conversation: u64,
+    pub conversation_serial: u64,
+    pub context_turns: usize,
+    /// Turns omitted at the head of this chat after a context rollover.
+    pub context_offset: usize,
     pub memory_on: bool,
     pub record_turns: bool,
     pub voice: String,
@@ -126,6 +139,9 @@ impl Default for Profile {
             history: vec![],
             chat_start: 0,
             conversation: 1,
+            conversation_serial: 1,
+            context_turns: CHAT_HISTORY,
+            context_offset: 0,
             memory_on: true,
             record_turns: true,
             wake: None,
@@ -138,30 +154,82 @@ impl Default for Profile {
     }
 }
 impl Profile {
+    pub fn active_chat(&self) -> &[Dialogue] {
+        &self.history[self.chat_start.min(self.history.len())..]
+    }
+    pub fn new_conversation(&mut self) -> Result<()> {
+        self.conversation_serial = self
+            .conversation_serial
+            .max(self.conversation)
+            .checked_add(1)
+            .ok_or("Conversation index is full")?;
+        self.conversation = self.conversation_serial;
+        self.chat_start = self.history.len();
+        self.context_offset = 0;
+        Ok(())
+    }
+    pub fn select_conversation(&mut self, id: u64) -> Result<()> {
+        if id == 0 || !self.history.iter().any(|d| d.session == id) {
+            return Err("I can't find that conversation. Say show conversations.".into());
+        }
+        // Keep the current conversation as a contiguous tail for both new
+        // and older readers. Preserve chronological order within each chat.
+        self.history.sort_by_key(|d| d.session == id);
+        self.chat_start = self.history.partition_point(|d| d.session != id);
+        self.conversation = id;
+        self.context_offset = 0;
+        Ok(())
+    }
     pub fn recent_chat(&self) -> Vec<Dialogue> {
         use crate::tools::clip;
-        let start = self.chat_start.min(self.history.len());
-        let turns = &self.history[start..];
+        let turns = self.active_chat();
         // Older builds sometimes got stuck repeating one answer to different
         // questions. Leave the transcript intact but do not prime a new loop.
         let after_loop = turns
             .windows(2)
             .rposition(|pair| same_answer(&pair[0].answer, &pair[1].answer))
             .map_or(0, |i| i + 2);
-        turns[after_loop.max(turns.len().saturating_sub(3))..]
+        let from = self
+            .context_offset
+            .min(turns.len())
+            .max(after_loop)
+            .max(turns.len().saturating_sub(self.context_turns));
+        turns[from..]
             .iter()
             .map(|d| Dialogue {
                 request: clip(&d.request, 180),
                 answer: clip(&d.answer, 320),
+                session: d.session,
+                allow_lookup: d.allow_lookup,
             })
             .collect()
     }
-    pub fn remember_turn(&mut self, turn: Dialogue) {
+    pub fn remember_turn(&mut self, mut turn: Dialogue) {
+        turn.session = self.conversation;
+        turn.allow_lookup = self.memory_on && self.record_turns;
         self.chat_start = self.chat_start.min(self.history.len());
+        let current = self.active_chat().len();
+        // Moving the oldest turn every time would invalidate every cached
+        // attention row. Fold a full window back to four turns at once.
+        // The full retained transcript remains available for direct recall.
+        if self.context_turns > 4
+            && current.saturating_sub(self.context_offset) >= self.context_turns
+        {
+            self.context_offset = current.saturating_sub(3);
+        }
         self.history.push(turn);
-        if self.history.len() > 16 {
-            let drop = self.history.len() - 16;
+        // Reduce the model window without suddenly deleting older entries.
+        // History still rolls forward by one turn at its prior high-water mark.
+        let limit = self
+            .context_turns
+            .max(self.history.len() - 1)
+            .clamp(CHAT_HISTORY, EXTENDED_HISTORY);
+        if self.history.len() > limit {
+            let drop = self.history.len() - limit;
             self.history.drain(..drop);
+            self.context_offset = self
+                .context_offset
+                .saturating_sub(drop.saturating_sub(self.chat_start));
             self.chat_start = self.chat_start.saturating_sub(drop);
         }
     }
@@ -245,6 +313,22 @@ impl Store {
         if data.version != 1 {
             return Err("Unsupported profile version. Open with its original version.".into());
         }
+        data.chat_start = data.chat_start.min(data.history.len());
+        data.conversation = data.conversation.max(1);
+        data.conversation_serial = data.conversation_serial.max(data.conversation);
+        // Profiles through build 20005 knew only the active boundary. Keep
+        // older, undifferentiated history searchable without merging chats.
+        for (index, turn) in data.history.iter_mut().enumerate() {
+            if index >= data.chat_start && turn.session == 0 {
+                turn.session = data.conversation;
+            }
+            if index >= data.chat_start && turn.session != data.conversation {
+                return Err("Conversation boundaries are inconsistent. Check your backup.".into());
+            }
+            data.conversation_serial = data.conversation_serial.max(turn.session);
+        }
+        data.context_turns = data.context_turns.clamp(1, EXTENDED_HISTORY);
+        data.context_offset = data.context_offset.min(data.active_chat().len());
         data.volume = data.volume.min(100);
         data.size = data.size.clamp(140, 320);
         // Early 2.0 profiles stored amplitude. Only those profiles need
@@ -312,6 +396,63 @@ pub(crate) fn fixture() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn older_archives_do_not_get_attached_to_the_active_chat() -> Result<()> {
+        let dir = fixture();
+        private_dir(&dir)?;
+        fs::write(
+            dir.join("profile.json"),
+            r#"{"version":1,"chat_start":1,"conversation":9,
+            "history":[{"request":"other conversation","answer":"one"},
+                       {"request":"latest conversation","answer":"two"}]}"#,
+        )?;
+        let mut store = Store::open(&dir)?;
+        assert_eq!(store.data.active_chat().len(), 1);
+        assert_eq!(store.data.history[0].session, 0);
+        assert_eq!(store.data.recent_chat()[0].session, 9);
+        assert!(!store.data.recent_chat()[0].allow_lookup);
+        store.data.new_conversation()?;
+        assert_eq!(store.data.conversation, 10);
+        assert!(store.data.select_conversation(0).is_err());
+        store.data.select_conversation(9)?;
+        assert_eq!(store.data.active_chat().len(), 1);
+        store.save()?;
+        drop(store);
+        let mut store = Store::open(&dir)?;
+        store.data.new_conversation()?;
+        assert_eq!(store.data.conversation, 11);
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn context_rollover_preserves_archives_and_adjacent_windows() {
+        let mut p = Profile::default();
+        for i in 0..60 {
+            p.remember_turn(Dialogue {
+                request: format!("q{i}"),
+                answer: format!("a{i}"),
+                ..Default::default()
+            });
+            let context = p.recent_chat();
+            assert_eq!(context.last().unwrap().request, format!("q{i}"));
+            assert!((i + 1).min(4) <= context.len() && context.len() <= CHAT_HISTORY);
+            if i == 16 {
+                assert_eq!(context[0].request, "q13");
+                assert_eq!(p.history[0].request, "q1");
+            }
+        }
+        p.new_conversation().unwrap();
+        assert!(p.recent_chat().is_empty());
+        p.remember_turn(Dialogue {
+            request: "a new chat".into(),
+            answer: "hello".into(),
+            ..Default::default()
+        });
+        assert_eq!(p.recent_chat().len(), 1);
+        p.select_conversation(1).unwrap();
+        assert!(p.recent_chat().iter().all(|d| d.session == 1));
+    }
     #[test]
     fn excludes_simultaneous_writer_and_wont_clobber_broken_state() {
         let dir = fixture();

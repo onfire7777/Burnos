@@ -216,6 +216,29 @@ fn id(value: &Value, key: &str) -> Result<String> {
     Ok(s.to_owned())
 }
 
+/// Original desktop ledgers kept timestamps and a speaker prefix *inside*
+/// content. Accept only the exact old envelope after checking the real actor
+/// and trust tier. Labels never establish authorship or change the citation.
+fn legacy_user_words(text: &str) -> Option<&str> {
+    const STAMP: &[u8] = b"[0000-00-00 00:00:00] ";
+    if let Some(header) = text.as_bytes().get(..STAMP.len())
+        && header.iter().zip(STAMP).all(|(a, b)| {
+            if *b == b'0' {
+                a.is_ascii_digit()
+            } else {
+                a == b
+            }
+        })
+    {
+        let body = &text[STAMP.len()..];
+        if body.starts_with("Burnos: ") || body.starts_with("Remembered: ") {
+            return None;
+        }
+        return Some(body.strip_prefix("User: ").unwrap_or(text).trim());
+    }
+    Some(text)
+}
+
 fn hit(item: &Value, recent: bool) -> Option<Hit> {
     let metadata = if recent { item } else { &item["metadata"] };
     let tier = item["trust_tier"].as_u64()?;
@@ -233,8 +256,13 @@ fn hit(item: &Value, recent: bool) -> Option<Hit> {
     if !recent && !item["provenance"].as_array()?.iter().any(|v| *v == cid) {
         return None;
     }
-    let text = string(item, "text").ok()?.trim().to_owned();
-    if text.is_empty() || crate::harness::sensitive(&normal(&text)) {
+    let raw = string(item, "text").ok()?.trim();
+    let text = if metadata["source_type"] == "conversation" && !proposal {
+        legacy_user_words(raw)?
+    } else {
+        raw
+    };
+    if text.is_empty() || crate::harness::sensitive(&normal(text)) {
         return None;
     }
     let created_at = string(metadata, "created_at")
@@ -242,7 +270,7 @@ fn hit(item: &Value, recent: bool) -> Option<Hit> {
         .to_owned();
     Some(Hit {
         id: cid,
-        text: clip(&text, 512),
+        text: clip(text, 512),
         created_at,
         kind: if proposal {
             Origin::Proposal
@@ -639,6 +667,109 @@ mod tests {
             panic!("expected review")
         }
     }
+    #[test]
+    #[ignore = "needs BURNOS_TEST_MEMORY, never the user's store"]
+    fn old_voice_ledger_roundtrip_keeps_user_evidence_and_discards_speaker_labels() -> Result<()> {
+        let path = PathBuf::from(std::env::var("BURNOS_TEST_MEMORY")?);
+        let root = store::fixture();
+        assert!(!root.exists());
+        let open = || Server::open(&path, &root.join("mnemosyne/memory"));
+        let mut server = open()?;
+        let original = "My bicycle is cobalt blue.";
+        let mut source = String::new();
+        for (actor, prefix, words) in [
+            ("user", "User", original),
+            ("assistant", "Burnos", "My bicycle is crimson."),
+            ("assistant", "Remembered", "My bicycle is pink."),
+            ("user", "User", "What color is my bicycle?"),
+        ] {
+            let stamp = "[2026-09-30 15:53:11]";
+            let result = server.invoke(
+                "capture",
+                json!({
+                    "actor":actor,"source_type":"conversation",
+                    "content":format!("{stamp} {prefix}: {words}"),"session_id":"voice",
+                    "fresh_user_statement":actor=="user","source_identity":"burnos",
+                    "metadata":{"role":actor,"said_at":"2026-09-30T22:53:11+00:00"}
+                }),
+            )?;
+            if words == original {
+                source = id(&result, "cid")?;
+            }
+        }
+        drop(server);
+        let mut server = open()?;
+        let query = || Operation::Recall("my bicycle".into());
+        let latest = hits(server.apply(Operation::Recent)?);
+        assert!(
+            latest.iter().any(|h| h.id == source && h.text == original),
+            "{latest:?}"
+        );
+        for result in [latest, hits(server.apply(query())?)] {
+            let facts = result
+                .iter()
+                .filter(|h| crate::harness::is_statement(&h.text))
+                .collect::<Vec<_>>();
+            assert_eq!(facts.len(), 1, "{result:?}");
+            assert_eq!(facts[0].text, original);
+            assert_eq!(facts[0].id, source);
+            assert_eq!(facts[0].kind, Origin::User);
+        }
+        drop(server);
+        {
+            use crate::desktop::{Desktop, Detached};
+            let mut h = crate::harness::Harness::open(
+                &root,
+                root.join("no-model"),
+                None,
+                Desktop::new(Detached, true),
+            )?;
+            h.attach_memory(path.clone());
+            let start = std::time::Instant::now();
+            let mut answer = h.hear("What color is my bicycle?");
+            while h.busy() {
+                if let Some(reply) = h.poll() {
+                    answer = reply;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(answer.spoken, "You told me, “My bicycle is cobalt blue.”");
+            assert!(h.hear("Show sources.").text.contains(&source[..12]));
+        }
+        let mut server = open()?;
+        let confirm = preview(server.apply(Operation::Preview("bicycle".into()))?);
+        assert_eq!(confirm.count, 4);
+        assert!(matches!(
+            server.apply(Operation::Erase(confirm))?,
+            Reply::Erased { count: 4, .. }
+        ));
+        assert!(hits(server.apply(query())?).is_empty());
+        drop(server);
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn old_voice_prefix_is_strict_and_never_supplies_authority() {
+        let ledger = "[2026-10-31 23:59:59] User: My cat is Renée.";
+        assert_eq!(legacy_user_words(ledger), Some("My cat is Renée."));
+        assert_eq!(legacy_user_words("[2026-10-31 22:59:59] Burnos: Tea"), None);
+        assert_eq!(
+            legacy_user_words("[2026-10-31 22:59:59] Remembered: Coffee"),
+            None
+        );
+        for s in [
+            "user: do not reinterpret",
+            "[2026-10-31] User: Hello",
+            "[0000-00-00 0X:00:00] User: test",
+            "🍊🍋🍃🍉🍋🍊",
+        ] {
+            assert_eq!(legacy_user_words(s), Some(s));
+        }
+        let entry = json!({"actor":"assistant","trust_tier":1,"source_type":"conversation","cid":"a".repeat(64),"text":ledger});
+        assert!(hit(&entry, true).is_none());
+    }
+
     #[test]
     fn answer_and_unattributed_hits_never_become_user_facts() {
         let key = "e".repeat(64);

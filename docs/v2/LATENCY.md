@@ -49,3 +49,48 @@ The [voice check](../../src/bin/voice_check.rs) replayed five short recorded com
 Across the wider 209-clip synthetic test, 202 final waveforms were exact preview matches. The full detector still gave 206 correct word sequences. In the original eight gain and phase trials with the two longer Mac recordings only five previews matched. All eight final waveforms and endpoint times remained unchanged.
 
 Run `cargo run --release --locked --bin voice_check -- MODELS --replay WAV1 WAV2` to exercise real capture pacing without opening the microphone. The column `post_endpoint_us` measures the decoder's processing after it receives a final segment. A prepared result still cost a full transcription during the pause.
+
+## December 21 · Conversation length and local model comparison
+
+These are release `replay` measurements with a fresh profile, the same CPU decoder and fictional text. They cover routing, model inference and saving the turn. They exclude live audio, synthesis, Mnemosyne and provider traffic. Both voice and agent instructions are still cached separately. [The Rust conversation cache](../../src/brain/window.rs) reuses only exact 32-token blocks within the same conversation and decoder. The model-backed test compared every vocabulary logit after a warm conversation prefix against recomputation and verified identical results. It also checked that oversized history drops whole turns.
+
+The 12-question baseline at [fe23692](https://github.com/onfire7777/Burnos/commit/fe23692ce5c6d4ca02d3358620c2a27c796304af) took 26.57, 25.54 and 26.72 seconds. The seventh question referred to a turn outside its three-turn prompt. A first pass with expanded history and reusable attention took 14.83 and 13.29 seconds. It recovered the numbers but reversed the speaker. A longer 24-question replay exposed the sliding-window cost at question 18. Recomputing every row after the oldest turn fell out cost 6.77 to 7.97 seconds on each remaining question.
+
+| 24-question replay | Wall time | Median turn | Slowest turn | Peak process RSS |
+|---|---:|---:|---:|---:|
+| 0.6B, expanded history before rollover | 70.62 s | 1.29 s | 7.97 s | 851 MiB |
+| 0.6B, rollover and transcript lookup, run 1 | 25.67 s | 1.04 s | 2.15 s | 887 MiB |
+| 0.6B, rollover and transcript lookup, run 2 | 26.26 s | 1.08 s | 2.08 s | 806 MiB |
+| 1.7B, rollover and transcript lookup | 67.63 s | 2.79 s | 6.47 s | 1,640 MiB |
+
+These pathways do different work. Two direct transcript queries now bypass inference. They quoted the original arithmetic request and Rome answer, with the correct speakers. The remaining requests can use fewer turns after rollover. On questions 12 and 16 the revised 0.6B replay was 0.34 to 0.56 seconds slower. Several other short questions varied between runs. Repetitions produced different wording on the mammal question. The smaller model incorrectly classified eagles as flightless on both revised runs. The larger model named penguins and ostriches, but answered “Rust” on the language question in an English conversation. Neither model should be treated as a factual reference. This sample does not establish broad accuracy or a comparison with another app.
+
+Run the same input after building. Use a new test directory each time and substitute the model path. The transcript is safe to use without action permissions.
+
+```sh
+target/release/burnos replay NEW_PROFILE_DIR MODELS/qwen3.gguf \
+  "What is two plus two?" \
+  "What is three plus two?" \
+  "What is a compiler? Answer in one sentence." \
+  "What language are we using?" \
+  "What's the difference between Rust and Python?" \
+  "What language did I mention first in my last question?" \
+  "Give me the first two numbers I asked you to add." \
+  "What is the capital of Sweden?" \
+  "What country is that city in?" \
+  "What is the opposite of hot?" \
+  "What is the largest planet?" \
+  "Which ocean lies between America and Europe?" \
+  "Which planet is closest to the sun?" \
+  "Describe a common sunflower in a short sentence." \
+  "What does DNA stand for?" \
+  "Give me an example of a mammal." \
+  "What's the capital of Spain?" \
+  "What is the capital of Italy?" \
+  "Which city was your last answer?" \
+  "What currency does Japan use?" \
+  "What is the largest continent?" \
+  "How many legs does a spider have?" \
+  "What is a good name for a pet dog?" \
+  "Name two birds that cannot fly."
+```

@@ -65,7 +65,9 @@ impl App {
         }
         let seconds = match r.card {
             Card::Approval if self.h.has_pending() => 31,
-            Card::Welcome | Card::Settings | Card::Error | Card::Credential => 30,
+            Card::Welcome | Card::Settings | Card::Error | Card::Microphone | Card::Credential => {
+                30
+            }
             Card::Terminal | Card::Task | Card::Note => 18,
             _ => (r.text.chars().count() / 12 + 3).clamp(4, 20),
         };
@@ -79,7 +81,7 @@ impl App {
         self.greeted = true;
         if self.h.muted {
             self.show(Reply::silent(
-                Card::Privacy,
+                Card::Microphone,
                 "Muted. Say “unmute” or click the orb.",
             ));
             return;
@@ -114,7 +116,7 @@ impl App {
         self.check_access();
         if self.microphone.waiting() {
             eprintln!("Waiting for microphone permission");
-            self.show(Reply::silent(Card::Privacy,
+            self.show(Reply::silent(Card::Microphone,
                 "Choose Allow in the microphone prompt to use voice. Click the orb to keep the microphone off."));
         }
     }
@@ -150,7 +152,7 @@ impl App {
         let help = "Enable BurnOS in System Settings → Privacy & Security → Microphone. Click the orb to retry.";
         #[cfg(windows)]
         let help = "Allow desktop apps in Settings → Privacy & security → Microphone. Click the orb to retry.";
-        self.show(Reply::silent(Card::Privacy, help));
+        self.show(Reply::silent(Card::Microphone, help));
     }
 
     fn heard(&mut self, line: &str) {
@@ -197,7 +199,7 @@ impl App {
                     self.voice.close();
                     let r = match self.h.close_input(true) {
                         Ok(()) => Reply::silent(
-                            Card::Privacy,
+                            Card::Microphone,
                             "Microphone off. Click the orb to restart.",
                         ),
                         Err(err) => Reply::error(err),
@@ -449,7 +451,7 @@ pub fn run(options: Launch) -> Result<()> {
                     app.voice.connect(Source::Recording(path.clone()))
                 } else if app.h.input_off {
                     app.show(Reply::silent(
-                        Card::Privacy,
+                        Card::Microphone,
                         "Microphone off. Click the orb to restart.",
                     ));
                 } else if !testing {

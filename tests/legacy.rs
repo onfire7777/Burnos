@@ -824,7 +824,9 @@ fn closing_input_stays_off_across_restarts() {
     let mut h = dir.open(&editor);
     assert_eq!(h.hear("Use microphone two.").card, Card::Error);
     assert!(h.profile().device.is_none());
-    assert_eq!(h.hear("Turn off the microphone.").card, Card::Privacy);
+    let off = h.hear("Turn off the microphone.");
+    assert_eq!(off.card, Card::Microphone);
+    assert!(off.spoken.is_empty() && off.text.contains("Click the orb"));
     assert!(h.input_off && h.muted);
     drop(h);
     let mut h = dir.open(&editor);

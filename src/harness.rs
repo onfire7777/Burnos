@@ -1,4 +1,5 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
+mod conversation;
 mod personal;
 pub(crate) use personal::declarative as is_statement;
 mod recall;
@@ -34,6 +35,8 @@ pub enum Card {
     Task,
     Approval,
     Memory,
+    Conversation,
+    Microphone,
     Skill,
     Note,
     Desktop,
@@ -53,6 +56,8 @@ impl Card {
             Self::Task => "Tasks",
             Self::Approval => "Review action",
             Self::Memory => "Memory",
+            Self::Conversation => "Conversation",
+            Self::Microphone => "Microphone",
             Self::Skill => "Skills",
             Self::Note => "Notes",
             Self::Desktop => "Computer",
@@ -108,6 +113,7 @@ struct Pending {
 }
 pub struct Harness {
     memory: recall::Recall,
+    session: brain::window::Window,
     pub store: Store,
     pub muted: bool,
     pub dictating: bool,
@@ -156,6 +162,7 @@ impl Harness {
         let (tx, rx) = mpsc::channel();
         Ok(Self {
             memory: recall::Recall::default(),
+            session: brain::window::Window::default(),
             awake: store.data.wake.is_none(),
             input_off: store.data.input_off,
             muted: store.data.input_off || store.data.muted,
@@ -232,6 +239,7 @@ impl Harness {
         Ok(())
     }
     pub fn hard_stop(&mut self) -> Reply {
+        self.session.clear();
         self.memory.interrupt();
         self.preview_voice = None;
         self.pending = None;
@@ -259,17 +267,19 @@ impl Harness {
         Reply::silent(Card::Caption, "Stopped")
     }
     pub(crate) fn close_input(&mut self, persist: bool) -> Result<()> {
+        self.session.clear();
         self.input_off = true;
         self.muted = true;
         self.dictating = false;
         self.desktop.clear();
         self.pending = None;
         self.bump_speech();
+        let stopped = self.stop_chat();
         if persist {
             self.data().input_off = true;
             self.store.save()?;
         }
-        Ok(())
+        stopped
     }
 
     pub(crate) fn restore_input(&mut self, system_device: bool) -> Result<()> {
@@ -297,6 +307,7 @@ impl Harness {
         self.muted = !self.muted;
         self.data().muted = self.muted;
         if self.muted {
+            self.session.clear();
             self.memory.interrupt();
             if let Err(e) = self.stop_chat() {
                 return Reply::error(e);
@@ -422,6 +433,7 @@ impl Harness {
         let cancel = Arc::new(AtomicBool::new(false));
         self.running.insert(id, cancel.clone());
         let req = Request {
+            session: (job.role == Role::Talk).then(|| self.session.lease()),
             recollection: self.lookup(&job, &cancel),
             job: job.clone(),
             context,
@@ -562,6 +574,7 @@ impl Harness {
                 let turn = (success && job.role == Role::Talk).then(|| Dialogue {
                     request: job.goal.clone(),
                     answer: answer.clone(),
+                    ..Default::default()
                 });
                 let reply = match job.role {
                     Role::Talk => Reply::new(
@@ -813,6 +826,7 @@ impl Harness {
             }
             Action::EraseMemory(preview) => self.erase_approved(preview),
             Action::Forget(needle) => {
+                self.session.clear();
                 let before = self.profile().facts.len();
                 self.data()
                     .facts
@@ -828,8 +842,7 @@ impl Harness {
                 self.hard_stop();
                 let p = self.data();
                 p.history.clear();
-                p.chat_start = 0;
-                p.conversation += 1;
+                p.new_conversation()?;
                 p.jobs.clear();
                 p.terminals.clear();
                 p.current = None;
@@ -1330,7 +1343,7 @@ impl Harness {
                 self.hard_stop();
                 self.close_input(true)?;
                 return Ok(Some(Reply::silent(
-                    Card::Privacy,
+                    Card::Microphone,
                     "Microphone off. Click the orb to restart.",
                 )));
             }
@@ -1861,8 +1874,8 @@ impl Harness {
                 | "clear context"
         ) {
             self.stop_chat()?;
-            self.data().chat_start = self.profile().history.len();
-            self.data().conversation += 1;
+            self.session.clear();
+            self.data().new_conversation()?;
             self.memory.sources.clear();
             self.store.save()?;
             return Ok(Reply::new(
@@ -1916,6 +1929,9 @@ impl Harness {
             return Ok(Reply::quiet());
         }
         if let Some(r) = self.settings(line)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.conversation_command(line)? {
             return Ok(r);
         }
         if let Some(r) = self.memory_command(line, raw)? {
@@ -2144,12 +2160,14 @@ mod tests {
                 h.data().remember_turn(Dialogue {
                     request: q.into(),
                     answer: a.into(),
+                    ..Default::default()
                 });
             }
             assert!(h.profile().recent_chat().is_empty());
             h.data().remember_turn(Dialogue {
                 request: "My name is Jules".into(),
                 answer: "Nice to meet you.".into(),
+                ..Default::default()
             });
             assert_eq!(h.profile().recent_chat().len(), 1);
             assert_eq!(
@@ -2168,6 +2186,7 @@ mod tests {
                 h.data().remember_turn(Dialogue {
                     request: format!("q{i}"),
                     answer: format!("reply {i}"),
+                    ..Default::default()
                 });
             }
             assert_eq!(h.profile().history.len(), 16);

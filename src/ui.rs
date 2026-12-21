@@ -326,6 +326,7 @@ impl Painter {
                 Terminal => "Say “Read the output” or “Close terminal”",
                 Voice => "Say “Open settings”",
                 Memory => "Say “What do you remember?”",
+                Conversation => "Say “Show conversations” or “New chat”",
                 Task => "Say “Review task” or “Show tasks”",
                 Skill => "Say “Show skills”",
                 Note => "Say “List files”",
@@ -354,7 +355,7 @@ impl Painter {
         let accent = match r.card {
             Approval => AMBER,
             Error => [255, 161, 159],
-            Memory | Note | Skill => [143, 246, 202],
+            Conversation | Memory | Note | Skill => [143, 246, 202],
             Task => [180, 168, 255],
             _ => ICE,
         };

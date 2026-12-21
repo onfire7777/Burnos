@@ -98,6 +98,7 @@ impl Harness {
     }
     pub(super) fn erase_approved(&mut self, preview: memory::Erasure) -> Result<Reply> {
         self.stop_chat()?;
+        self.session.clear();
         self.request_memory(Op::Erase(preview), None, None)
     }
     pub(super) fn observe(&mut self, turn: &Dialogue, id: u64, run: u64) {
@@ -127,8 +128,11 @@ impl Harness {
         }
         let client = self.memory.client.as_ref()?;
         let mut query = job.goal.clone();
-        if query.split_whitespace().count() < 5
+        if self.profile().record_turns
+            && query.split_whitespace().count() < 5
             && let Some(last) = self.profile().recent_chat().last()
+            && last.allow_lookup
+            && !sensitive(&normal(&last.request))
         {
             query = format!("{} {}", clip(&last.request, 160), query);
         }
@@ -295,6 +299,7 @@ impl Harness {
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty() && !stop.split_whitespace().any(|w| w == *s))
             .collect::<Vec<_>>();
+        self.session.clear();
         let p = self.data();
         let linked: Vec<String> = p
             .jobs
@@ -320,8 +325,7 @@ impl Harness {
         };
         p.history
             .retain(|h| !matches(&h.request) && !matches(&h.answer));
-        p.chat_start = p.history.len();
-        p.conversation += 1;
+        p.new_conversation()?;
         p.jobs
             .retain(|j| j.role != Role::Talk || (!matches(&j.goal) && !matches(&j.result)));
         p.facts.retain(|f| !matches(&f.text));
@@ -336,8 +340,7 @@ impl Harness {
             .iter()
             .filter(|h| question.matches(&h.text))
             .max_by_key(|h| &h.created_at);
-        let local =
-            &self.profile().history[self.profile().chat_start.min(self.profile().history.len())..];
+        let local = self.profile().active_chat();
         let current = local
             .iter()
             .rev()
@@ -418,9 +421,9 @@ impl Harness {
         ) {
             self.stop_chat()?;
             self.memory.interrupt();
+            self.session.clear();
             self.data().memory_on = false;
-            self.data().chat_start = self.profile().history.len();
-            self.data().conversation += 1;
+            self.data().new_conversation()?;
             self.store.save()?;
             return Ok(card(
                 "Long-term memory is paused. Local chat history stays on this device.",

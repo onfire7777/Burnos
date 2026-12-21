@@ -229,6 +229,18 @@ fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
     let answer = round(&mut h, "What is my cat called?")?;
     assert!(answer.spoken.to_lowercase().contains("pepper"));
     assert_eq!(round(&mut h, "Show sources.")?.text, source);
+    let switch = round(&mut h, "Resume conversation one.")?;
+    assert!(
+        switch.text.contains("Resumed conversation 1."),
+        "{switch:?}"
+    );
+    let quote = round(&mut h, "What was my last question?")?;
+    assert!(quote.text.to_lowercase().contains("pepper"), "{quote:?}");
+    assert!(
+        round(&mut h, "Show context.")?
+            .text
+            .contains("Conversation 1")
+    );
     let prompt = round(&mut h, "Forget about Pepper.")?;
     let words = approval(&prompt);
     assert!(hear(&mut h, &words).text.contains("Removed"));
@@ -238,6 +250,7 @@ fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
             .to_lowercase()
             .contains("pepper")
     );
+    assert_eq!(hear(&mut h, "Resume conversation one.").card, Card::Error);
     assert!(
         h.profile()
             .history

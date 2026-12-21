@@ -1,5 +1,6 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
 mod conversation;
+mod lifecycle;
 mod model_picker;
 mod personal;
 pub(crate) use personal::declarative as is_statement;
@@ -208,29 +209,6 @@ impl Harness {
     fn bump_speech(&mut self) {
         self.speech_epoch += 1;
     }
-    fn cancel(&mut self, id: u64, pause: bool) -> Result<()> {
-        let j = self
-            .data()
-            .jobs
-            .iter_mut()
-            .find(|j| j.id == id)
-            .ok_or("Unknown task")?;
-        if j.status != Status::Running {
-            return Err("That task is not running".into());
-        }
-        j.status = if j.role == Role::Terminal {
-            Status::Unconfirmed
-        } else if pause {
-            Status::Paused
-        } else {
-            Status::Cancelled
-        };
-        j.progress = "Stop requested".into();
-        if let Some(flag) = self.running.remove(&id) {
-            flag.store(true, Ordering::Release)
-        }
-        self.store.save()
-    }
     fn stop_chat(&mut self) -> Result<()> {
         let ids: Vec<_> = self
             .profile()
@@ -249,24 +227,11 @@ impl Harness {
         self.session.clear();
         self.memory.interrupt();
         self.preview_voice = None;
-        self.pending = None;
         self.epoch += 1;
         self.bump_speech();
         self.dictating = false;
         self.last_dictation.clear();
-        for (_, flag) in std::mem::take(&mut self.running) {
-            flag.store(true, Ordering::Release)
-        }
-        for job in &mut self.data().jobs {
-            if job.status == Status::Running {
-                job.status = if job.role == Role::Terminal {
-                    Status::Unconfirmed
-                } else {
-                    Status::Cancelled
-                };
-                job.progress = "Stopped".into();
-            }
-        }
+        self.stop_all_jobs();
         self.desktop.clear();
         if let Err(e) = self.store.save() {
             return Reply::error(e);
@@ -280,14 +245,14 @@ impl Harness {
         self.muted = true;
         self.dictating = false;
         self.desktop.clear();
-        self.pending = None;
+        let review = self.dismiss_review();
         self.bump_speech();
         let stopped = self.stop_chat();
         if persist {
             self.data().input_off = true;
             self.store.save()?;
         }
-        stopped
+        stopped.and(review)
     }
 
     pub(crate) fn restore_input(&mut self, system_device: bool) -> Result<()> {
@@ -312,7 +277,7 @@ impl Harness {
     pub fn toggle(&mut self) -> Reply {
         self.picker.cancel();
         self.bump_speech();
-        self.pending = None;
+        let review = self.dismiss_review();
         self.muted = !self.muted;
         self.data().muted = self.muted;
         if self.muted {
@@ -325,6 +290,9 @@ impl Harness {
         if let Err(e) = self.store.save() {
             return Reply::error(e);
         }
+        if let Err(err) = review {
+            return Reply::error(err);
+        }
         if self.muted {
             Reply::silent(Card::Caption, "Muted")
         } else {
@@ -334,7 +302,7 @@ impl Harness {
 
     fn describe_job(job: &Job) -> String {
         let state = match job.status {
-            Status::Running => &job.progress,
+            Status::Running | Status::Review | Status::Waiting | Status::Applying => &job.progress,
             Status::Paused => "Paused",
             Status::Cancelled => "Stopped",
             Status::Finished => "Finished",
@@ -526,20 +494,26 @@ impl Harness {
                     return Err("Only agent tasks can propose tools".into());
                 }
                 self.running.remove(&id);
-                job.status = Status::Paused;
+                job.status = Status::Review;
                 job.evidence = trace;
-                job.progress = "Review required".into();
+                job.progress = "Awaiting review".into();
                 job.result = "Awaiting review. Resume the task if the request expired.".into();
                 let child = job.parent.is_some();
-                self.store.save()?;
                 if self.pending.is_some()
                     || self.muted
                     || self.dictating
                     || !self.awake
                     || self.input_off
                 {
+                    self.end_chain(
+                        (id, run),
+                        Status::Paused,
+                        "Review unavailable. Resume the task to request a new review.".into(),
+                    );
+                    self.store.save()?;
                     return Ok(None);
                 }
+                self.store.save()?;
                 match self.propose_tool(tool, child) {
                     Ok((action, summary)) => {
                         let reply = self.review(action, format!("Task {id}. {summary}"));
@@ -637,7 +611,12 @@ impl Harness {
             .as_ref()
             .is_some_and(|p| p.expires < Instant::now())
         {
-            self.pending = None;
+            if let Err(err) = self.close_review(
+                Status::Paused,
+                "Review expired. Resume the task to review again.",
+            ) {
+                return Some(Reply::error(err));
+            }
             return Some(Reply::silent(Card::Approval, "Request expired"));
         }
         match self.poll_models() {
@@ -658,27 +637,6 @@ impl Harness {
             }
         }
         None
-    }
-    fn settle(&mut self, (id, run): (u64, u64), success: bool, answer: String) -> Result<()> {
-        if let Some(job) = self
-            .data()
-            .jobs
-            .iter_mut()
-            .find(|j| j.id == id && j.run == run && j.status == Status::Paused)
-        {
-            job.status = if success {
-                Status::Finished
-            } else {
-                Status::Failed
-            };
-            job.progress.clear();
-            job.result = clip(&answer, tools::OUTPUT);
-            job.evidence.push(clip(&answer, 512));
-            if let Some(parent) = job.parent {
-                self.settle(parent, success, format!("Task {id} returned {answer}"))?;
-            }
-        }
-        self.store.save()
     }
     fn propose_tool(&mut self, tool: brain::Tool, child: bool) -> Result<(Action, String)> {
         use brain::Tool;
@@ -761,25 +719,30 @@ impl Harness {
         }
     }
     fn confirm(&mut self, words: &str) -> Result<Reply> {
-        let Some(p) = self.pending.take() else {
+        let Some(p) = self.pending.as_ref() else {
             return Err("Nothing is waiting for approval.".into());
         };
         if p.words != words || p.expires <= Instant::now() {
+            self.close_review(
+                Status::Paused,
+                "Confirmation expired or did not match. Nothing was run.",
+            )?;
             return Err("Confirmation expired or did not match. Nothing was run.".into());
         }
-        if let Some((id, run)) = p.owner
-            && !self
-                .profile()
-                .jobs
-                .iter()
-                .any(|j| j.id == id && j.run == run && j.status == Status::Paused)
-        {
-            return Err("This task changed. No action taken.".into());
+        let p = self.pending.take().ok_or("Review unavailable.")?;
+        if let Some(owner) = p.owner {
+            self.begin_action(owner)?
         }
         if let Action::Remember(text) = &p.action
             && self.memory.connected()
         {
-            return self.save_approved(text.clone(), p.owner);
+            let result = self.save_approved(text.clone(), p.owner);
+            if let Err(e) = &result
+                && let Some(owner) = p.owner
+            {
+                self.settle(owner, false, e.to_string())?;
+            }
+            return result;
         }
         let initial = self.profile().next_id;
         let outcome = self.perform(p.action);
@@ -790,6 +753,7 @@ impl Harness {
                         job.parent = Some(owner)
                     }
                     if let Some(job) = self.data().jobs.iter_mut().find(|j| j.id == owner.0) {
+                        job.status = Status::Waiting;
                         job.progress = format!("Waiting for task {initial}");
                         job.result = r.text.clone();
                         job.evidence.push(format!("Spawned task {initial}"))
@@ -1066,15 +1030,17 @@ impl Harness {
                 .iter()
                 .rev()
                 .filter(|j| {
-                    j.status == Status::Running
-                        || matches!(
-                            line,
-                            "list tasks"
-                                | "show tasks"
-                                | "list agents"
-                                | "show agents"
-                                | "list subagents"
-                        )
+                    matches!(
+                        j.status,
+                        Status::Running | Status::Review | Status::Waiting | Status::Applying
+                    ) || matches!(
+                        line,
+                        "list tasks"
+                            | "show tasks"
+                            | "list agents"
+                            | "show agents"
+                            | "list subagents"
+                    )
                 })
                 .take(8)
                 .map(Self::describe_job)
@@ -1185,10 +1151,15 @@ impl Harness {
                     } else {
                         self.select(id, false)?
                     };
-                    if job.status == Status::Running {
-                        return Err("Already running".into());
+                    match job.status {
+                        Status::Running|Status::Applying|Status::Waiting|Status::Review=>return Err("The task is still active. Say show tasks.".into()),
+                        Status::Unconfirmed=>return Err("The previous outcome is uncertain. Check it before starting a new task.".into()),
+                        _=>{}
                     }
-                    return self.start(job.clone(), None, self.context()).map(Some);
+                    let mut job = job.clone();
+                    // A fresh attempt cannot settle a prior parent.
+                    job.parent = None;
+                    return self.start(job, None, self.context()).map(Some);
                 }
             }
         }
@@ -1199,9 +1170,16 @@ impl Harness {
         if job.role == Role::Terminal {
             return Err("Stop this process before asking for a different command".into());
         }
-        self.cancel(job.id, true)?;
+        self.halt(job.id, true, true)?;
         job.goal = goal.into();
-        self.start(job, None, self.context())
+        let parent = job.parent;
+        let result = self.start(job, None, self.context());
+        if let Err(e) = &result
+            && let Some(owner) = parent
+        {
+            self.settle(owner, false, e.to_string())?;
+        }
+        result
     }
     fn context(&self) -> String {
         if !self.profile().memory_on {
@@ -1749,12 +1727,12 @@ impl Harness {
                 self.store.save()?;
             }
             self.dictating = true;
-            self.pending = None;
+            self.dismiss_review()?;
             self.last_dictation.clear();
             return Ok(Reply::silent(Card::Voice, "Dictating"));
         }
         if commands::settings(control) {
-            self.pending = None;
+            self.dismiss_review()?;
             return self
                 .settings("open settings")?
                 .ok_or("Cannot show settings".into());
@@ -1766,7 +1744,7 @@ impl Harness {
                 self.store.save()?;
             }
             self.awake = true;
-            self.pending = None;
+            self.dismiss_review()?;
             return Ok(Reply::new(
                 Card::Voice,
                 if self.last_dictation.is_empty() {
@@ -1788,6 +1766,29 @@ impl Harness {
         }
         if wake.is_some() && !self.awake {
             return Ok(Reply::quiet());
+        }
+        if self.has_pending() {
+            if matches!(line, "cancel" | "never mind" | "nevermind" | "deny" | "no") {
+                self.close_review(
+                    Status::Cancelled,
+                    "Cancelled before approval. Nothing was run.",
+                )?;
+                return Ok(Reply::new(Card::Approval, "Cancelled."));
+            }
+            if line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes") {
+                return self.confirm(line);
+            }
+            if !matches!(
+                line,
+                "stop"
+                    | "stop that"
+                    | "stop all tasks"
+                    | "cancel everything"
+                    | "stop talking"
+                    | "be quiet"
+            ) {
+                self.dismiss_review()?;
+            }
         }
         if self.awaiting_setup {
             self.awaiting_setup = false;
@@ -1869,16 +1870,8 @@ impl Harness {
             self.bump_speech();
             return Ok(Reply::quiet());
         }
-        if matches!(line, "cancel" | "never mind" | "nevermind" | "deny" | "no")
-            && self.pending.take().is_some()
-        {
-            return Ok(Reply::new(Card::Approval, "Cancelled."));
-        }
         if line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes") {
             return self.confirm(line);
-        }
-        if self.pending.is_some() {
-            self.pending = None;
         }
         if matches!(
             line,
@@ -2391,6 +2384,94 @@ mod tests {
     fn approve(h: &mut Harness) -> Reply {
         let words = h.pending.as_ref().unwrap().words.clone();
         h.hear(&words)
+    }
+    #[test]
+    fn cancelling_or_dismissing_a_review_ends_the_old_authority() {
+        let dir = fixture();
+        let mut h = open(&dir, Fake::default());
+        let action = r#"{"tool":"write","path":"draft.md","content":"hi"}"#;
+        for (index, line) in [
+            "cancel",
+            "deny",
+            "no",
+            "stop",
+            "show tasks",
+            "open settings",
+            "confirm wrong words",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            model_review(&mut h, action).unwrap();
+            let old = h.pending.as_ref().unwrap().words.clone();
+            h.hear(line);
+            let task = &h.profile().jobs[index];
+            let expected = if index < 4 {
+                Status::Cancelled
+            } else {
+                Status::Paused
+            };
+            assert_eq!(task.status, expected, "{line}");
+            assert!(!task.result.contains("Awaiting review"), "{line}");
+            assert!(!h.has_pending());
+            h.hear(&old);
+            assert!(!h.workspace.join("draft.md").exists());
+        }
+        model_review(&mut h, action).unwrap();
+        h.pending.as_mut().unwrap().expires = Instant::now() - Duration::from_millis(1);
+        assert!(h.poll().unwrap().text.contains("expired"));
+        assert!(h.profile().jobs.last().unwrap().result.contains("expired"));
+        model_review(&mut h, action).unwrap();
+        drop(h);
+        let mut h = open(&dir, Fake::default());
+        let task = h.profile().jobs.last().unwrap();
+        assert_eq!(task.status, Status::Paused);
+        assert!(!task.result.contains("Awaiting review"));
+        assert_eq!(h.hear("confirm").card, Card::Error);
+        assert!(!h.workspace.join("draft.md").exists());
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_either_side_of_a_delegation_closes_the_pair() {
+        for line in ["stop task one", "cancel task two", "stop everything"] {
+            run(|h, _| {
+                model_review(h, r#"{"tool":"delegate","goal":"count files"}"#).unwrap();
+                approve(h);
+                let r = h.hear("resume task one");
+                assert_eq!(r.card, Card::Error);
+                assert_eq!(h.profile().jobs.len(), 2);
+                h.hear(line);
+                while h.poll().is_some() {}
+                assert!(!h.busy());
+                assert_eq!(h.profile().jobs[0].status, Status::Cancelled, "{line}");
+                assert_eq!(h.profile().jobs[1].status, Status::Cancelled, "{line}");
+                assert!(!h.profile().jobs[0].result.contains("Started task"));
+            });
+        }
+    }
+
+    #[test]
+    fn cancelling_a_child_review_is_visible_on_both_tasks() {
+        run(|h, _| {
+            model_review(h, r#"{"tool":"delegate","goal":"count files"}"#).unwrap();
+            approve(h);
+            let review = Event::Propose {
+                id: 2,
+                run: 1,
+                tool: brain::Tool::parse(r#"{"tool":"write","path":"draft.md","content":"hi"}"#)
+                    .unwrap(),
+                trace: Vec::new(),
+            };
+            assert_eq!(h.apply_event(review).unwrap().unwrap().card, Card::Approval);
+            h.hear("cancel");
+            while h.poll().is_some() {}
+            for task in &h.profile().jobs {
+                assert_eq!(task.status, Status::Cancelled);
+            }
+            assert!(!h.workspace.join("draft.md").exists());
+        });
     }
     #[test]
     fn agent_writes_and_revalidates_patch() {

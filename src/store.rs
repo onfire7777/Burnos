@@ -29,6 +29,9 @@ pub fn home() -> PathBuf {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Running,
+    Review,
+    Applying,
+    Waiting,
     Paused,
     Cancelled,
     Finished,
@@ -357,13 +360,34 @@ impl Store {
         data.pause_ms = data.pause_ms.clamp(300, 3000);
         data.speed = data.speed.clamp(70, 150);
         for j in &mut data.jobs {
-            if j.status == Status::Running {
-                j.status = if j.role == Role::Terminal {
-                    Status::Unconfirmed
-                } else {
-                    Status::Paused
-                };
-                j.progress = "Interrupted during the last session".into();
+            // No live approval survives a relaunch. An already approved
+            // operation may have completed just before an interruption.
+            match j.status {
+                Status::Review => {
+                    j.status = Status::Paused;
+                    j.progress.clear();
+                    j.result =
+                        "Review expired on restart. Resume the task for a new review.".into();
+                }
+                Status::Paused if j.progress == "Review required" => {
+                    j.progress.clear();
+                    j.result = "The prior review closed. Check the outcome before retrying.".into();
+                }
+                Status::Paused if j.progress.starts_with("Waiting for task ") => {
+                    j.status = Status::Unconfirmed;
+                    j.result = "Check the delegated task before starting more work.".into();
+                }
+                Status::Running if j.role != Role::Terminal => {
+                    j.status = Status::Paused;
+                    j.result = "Interrupted during the last session.".into();
+                    j.progress.clear();
+                }
+                Status::Running | Status::Applying | Status::Waiting => {
+                    j.status = Status::Unconfirmed;
+                    j.result = "Interrupted. Check the outcome before starting more work.".into();
+                    j.progress.clear();
+                }
+                _ => {}
             }
         }
         for name in ["workspace", "skills", "models"] {

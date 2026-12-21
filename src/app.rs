@@ -239,6 +239,10 @@ impl App {
                 }
             }
             Gesture::Menu => {
+                if let Err(e) = self.h.dismiss_review() {
+                    self.show(Reply::error(e));
+                    return;
+                }
                 if self.menu_open && self.reply.is_some() {
                     self.h.quit = true
                 } else {
@@ -249,6 +253,9 @@ impl App {
             Gesture::Dismiss => {
                 self.voice.stop();
                 self.reply = None;
+                if let Err(e) = self.h.dismiss_review() {
+                    self.show(Reply::error(e))
+                }
             }
             Gesture::Quit => self.h.quit = true,
         }

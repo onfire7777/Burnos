@@ -32,6 +32,23 @@ fn label(item: &IShellItem, kind: SIGDN) -> Option<String> {
 }
 
 pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
+    match request {
+        Request::Foreground => return Ok(Outcome::Front(foreground()?)),
+        Request::PrepareClose { wanted, reference } => {
+            let front = foreground()?;
+            if !front.is_request_for(&wanted, reference.as_ref()) {
+                return Err(format!(
+                    "{} is in front. Bring the app you want to close to the front first.",
+                    front.label
+                )
+                .into());
+            }
+            front.can_close()?;
+            return Ok(Outcome::ReviewClose(front));
+        }
+        Request::Close(ref target) => return close(target, stop),
+        _ => {}
+    }
     // SAFETY: dedicated worker. All acquired objects are released on this
     // apartment before the guard drops. The iterator writes one owned item.
     let _guard = unsafe {
@@ -121,7 +138,106 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
             if !result {
                 return Err("Windows couldn't open that app.".into());
             }
-            Ok(pid)
+            Ok(pid.map(|id| {
+                foreground()
+                    .ok()
+                    .filter(|front| front.pid == id)
+                    .unwrap_or_else(|| Running::inspection_only(id))
+            }))
         }
     })
+}
+
+// Only the foreground top-level HWND is eligible. Don't ask a slow UIA
+// provider to enumerate the tree to get an executable's name.
+fn foreground() -> Result<Running> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        },
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    let missing = "I couldn't verify the frontmost application.";
+    let mut pid = 0;
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    let mut path = vec![0u16; 32768];
+    let mut size = path.len() as u32;
+    // SAFETY: The two lookups must agree. Open a query-only handle, keep
+    // the UTF-16 buffer alive and release the handle on every path.
+    let window = unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() || GetWindowThreadProcessId(window, &mut pid) == 0 || pid == 0 {
+            return Err(missing.into());
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return Err(missing.into());
+        }
+        let ok = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut size) != 0
+            && GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(handle);
+        let mut owner = 0;
+        if !ok
+            || window != GetForegroundWindow()
+            || GetWindowThreadProcessId(window, &mut owner) == 0
+            || owner != pid
+        {
+            return Err(missing.into());
+        }
+        window
+    };
+    let image = String::from_utf16(path.get(..size as usize).ok_or(missing)?)?;
+    let stem = std::path::Path::new(&image)
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .ok_or(missing)?;
+    let label = match stem.to_ascii_lowercase().as_str() {
+        "chrome" => "Google Chrome",
+        "msedge" => "Microsoft Edge",
+        "code" => "Visual Studio Code",
+        "taskmgr" => "Task Manager",
+        "explorer" => "File Explorer",
+        _ => stem,
+    };
+    if label.len() > 110 || label.chars().any(char::is_control) || crate::harness::sensitive(label)
+    {
+        return Err(missing.into());
+    }
+    let born = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Ok(Running {
+        label: label.to_owned(),
+        pid: i32::try_from(pid)?,
+        image,
+        born,
+        window: window as usize,
+    })
+}
+
+fn close(expected: &Running, stop: &AtomicBool) -> Result<Outcome> {
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, PostMessageW, WM_CLOSE},
+    };
+    let actual = foreground()?;
+    let hwnd = actual.window as HWND;
+    // SAFETY: Only post the ordinary close request to the reviewed HWND,
+    // with no pointers. Check disappearance independently of delivery.
+    running::guarded_close(
+        expected,
+        &actual,
+        stop,
+        || {
+            if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
+                return Err("Windows didn't accept the close request.".into());
+            }
+            Ok(())
+        },
+        || unsafe {
+            let mut pid = 0;
+            IsWindow(hwnd) == 0
+                || (GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid != actual.pid as u32)
+        },
+    )
 }

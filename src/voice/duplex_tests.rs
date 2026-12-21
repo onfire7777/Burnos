@@ -227,7 +227,7 @@ fn interruptions_keep_words_and_stay_marked() -> Result<()> {
                             assert!(!trial.duplicate);
                             let transcript = if let Some(samples) = trial.audio {
                                 assert!(trial.overlap);
-                                speech::recognize(&model, &samples, None, false)?
+                                speech::overlap(&model, &samples)?
                             } else {
                                 String::new()
                             };
@@ -267,6 +267,94 @@ fn interruptions_keep_words_and_stay_marked() -> Result<()> {
     }
     assert!(hits[1][0] >= 66 && hits[1][1] >= 64);
     assert!(hits[1][0] > hits[0][0] && hits[1][1] > hits[0][1]);
+    Ok(())
+}
+
+/// Same words the speaker used over a task question. Measure clipping,
+/// decoder, parser, acknowledgement and the review owner's state together.
+#[test]
+#[ignore = "requires BURNOS_MODELS with Silero, Kokoro and Parakeet"]
+fn spoken_stop_at_task_card() -> Result<()> {
+    use crate::{
+        desktop::{Desktop, Detached},
+        harness::{Harness, View},
+    };
+    let (root, mut buffer, mut synth) = equipment()?;
+    let model = speech::load(&root.join("parakeet.pack"))?;
+    let speaker = Reference::prepare(&synth.render(
+        "Which file? Notes dot M D, or draft dot M D? Choose by name or number or say cancel.",
+        0,
+        100,
+    )?);
+    let dir = crate::store::fixture();
+    let mut h = Harness::open(
+        &dir,
+        dir.join("missing"),
+        None,
+        Desktop::new(Detached, true),
+    )?;
+    let mut detected = Vec::new();
+    let mut accepted = 0;
+    for voice in [1, 6] {
+        let user = Reference::prepare(&synth.render("No, no, no, stop!", voice, 100)?);
+        for onset in [500, 1050, 2400] {
+            for (delay, leak, shift) in
+                [(48, 0.05, 0), (153, 0.2, 3), (270, 0.2, 32), (270, 0.5, 0)]
+            {
+                let prompt = h.hear("Can you make a new folder for me?");
+                assert!(
+                    matches!(prompt.view, View::Question { .. }) && h.has_pending(),
+                    "{prompt:?}"
+                );
+                let before = h.profile().jobs.len();
+                let trial = Scenario {
+                    speaker: &speaker,
+                    user: &user,
+                    onset: onset * 16,
+                    delay: delay * 16,
+                    shift,
+                    leak,
+                    distorted: false,
+                }
+                .run(&mut buffer, true);
+                assert!(!trial.duplicate);
+                let mut ack = false;
+                if let Some(cut) = trial.cut {
+                    assert!(cut > onset * 16);
+                    detected.push(cut / 16 - onset);
+                    if let Some(audio) = trial.audio {
+                        assert!(trial.overlap);
+                        let text = speech::overlap(&model, &audio)?;
+                        let action = Interruption::parse(&text, trial.isolated);
+                        if matches!(action, Some(Interruption::Stop)) {
+                            let r = h.interrupt(action.unwrap());
+                            ack = !h.has_pending()
+                                && r.text.to_lowercase().contains("cancel")
+                                && r.spoken.is_empty();
+                        }
+                    }
+                }
+                assert_eq!(h.profile().jobs.len(), before);
+                if ack {
+                    accepted += 1;
+                } else {
+                    eprintln!("Missed stop voice={voice} onset={onset} delay={delay} gain={leak}");
+                    h.hard_stop();
+                }
+            }
+        }
+    }
+    assert!(std::fs::read_dir(&h.workspace)?.next().is_none());
+    drop(h);
+    std::fs::remove_dir_all(dir)?;
+    detected.sort_unstable();
+    eprintln!(
+        "Task stop accepted {accepted}/24, cuts {}/24, median {:?} ms, worst {:?} ms",
+        detected.len(),
+        detected.get(detected.len() / 2),
+        detected.last()
+    );
+    assert!(accepted >= 20 && detected.len() >= 22);
     Ok(())
 }
 
@@ -407,7 +495,7 @@ fn talk_over_a_reply_and_check_the_memory_boundary() -> Result<()> {
     .run(&mut buffer, true);
     assert!(trial.isolated && trial.overlap && !trial.duplicate);
     let model = speech::load(&root.join("parakeet.pack"))?;
-    let line = speech::recognize(&model, &trial.audio.unwrap(), None, false)?;
+    let line = speech::overlap(&model, &trial.audio.unwrap())?;
     assert_eq!(normal(&line), "what is the capital of japan");
     drop(model);
     let action = Interruption::parse(&line, trial.isolated).unwrap();

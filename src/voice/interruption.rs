@@ -5,19 +5,28 @@ use crate::{commands, tools::normal};
 #[derive(Debug, PartialEq, Eq)]
 pub enum Interruption {
     Stop,
+    Emergency,
     Quiet,
     Mute,
     LocalQuestion(String),
 }
 
 impl Interruption {
+    #[cfg(test)]
     pub(super) fn parse(spoken: &str, isolated: bool) -> Option<Self> {
+        Self::parse_addressed(spoken, isolated, None)
+    }
+
+    pub(super) fn parse_addressed(
+        spoken: &str,
+        isolated: bool,
+        wake: Option<&str>,
+    ) -> Option<Self> {
         let text = normal(spoken);
-        let text = commands::name_prefix(&text, "hey burnos")
-            .or_else(|| commands::name_prefix(&text, "hey burn os"))
-            .unwrap_or(&text);
+        let text = commands::address(&text, wake).unwrap_or(&text);
         match text {
-            "stop" | "stop everything" | "emergency stop" | "force stop" => Some(Self::Stop),
+            "stop everything" | "emergency stop" | "force stop" => Some(Self::Emergency),
+            _ if commands::urgent_stop(text) => Some(Self::Stop),
             "stop talking" | "stop speaking" | "be quiet" | "hold on" | "wait" => Some(Self::Quiet),
             "mute" => Some(Self::Mute),
             _ if isolated && question(text) => Some(Self::LocalQuestion(spoken.trim().to_string())),
@@ -104,6 +113,32 @@ fn question(text: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn urgent_stop_works_even_without_a_clean_isolation() {
+        for s in [
+            "No, no, no, stop!",
+            "No stop",
+            "Stop, stop.",
+            "Please stop!",
+            "Hey Burn OS, cancel that.",
+        ] {
+            assert_eq!(
+                Interruption::parse(s, false),
+                Some(Interruption::Stop),
+                "{s}"
+            );
+        }
+        for s in [
+            "Don't stop",
+            "No need to stop",
+            "Should I stop?",
+            "Stop the clock",
+            "No, open Notes",
+            "Stop and send",
+        ] {
+            assert_eq!(Interruption::parse(s, false), None, "{s}");
+        }
+    }
+    #[test]
     fn only_an_isolated_question_reaches_the_local_answer_path() {
         for s in [
             "What’s two plus two?",
@@ -136,7 +171,7 @@ mod tests {
         );
         assert_eq!(
             Interruption::parse("Emergency stop!", false),
-            Some(Interruption::Stop)
+            Some(Interruption::Emergency)
         );
         assert_eq!(Interruption::parse("mute", false), Some(Interruption::Mute));
     }

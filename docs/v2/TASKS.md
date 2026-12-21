@@ -4,6 +4,14 @@ Say **“Start two local agents, one to count the files and one to list files.�
 
 <p align="center"><img width="388" src="../assets/voice-tasks.png" alt="Two agent tasks and a terminal running under the first agent, above the BurnOS orb"></p>
 
+### What did the task do?
+
+A task starts with its goal. A question shows which task and goal need your answer. A result shows the outcome, and the voice reads the result without reciting the entire request. “Review task two” reads the evidence. When a failure is still the current result, “Why did it fail?” asks the local model about that attempt. A new attempt invalidates the old reference. “Stop” cancels the current question. “Stop talking” only silences speech.
+
+<p align="center"><img width="240" src="../assets/task-question.png" alt="A question tied to a task and its goal"> <img width="240" src="../assets/task-result.png" alt="Successful task with its result"> <img width="240" src="../assets/task-failed.png" alt="Failed task with the cause"></p>
+
+“Can you do that for me?” with no clear objective asks for detail. Old interrupted jobs whose goals are ambiguous or use an unsupported recognition script stay in history. Give the intended request again to start afresh.
+
 ## Make a plan by voice
 
 **“Add to my plan count the files.”** BurnOS adds a line to the current project's plan without starting a task. Say **“Work on item one”** and confirm the title and project. A local agent gets just that title. Say **“Read the result for item one”** when it finishes. You decide when to say **“Complete item one.”**
@@ -12,6 +20,7 @@ Say **“Start two local agents, one to count the files and one to list files.�
 
 | Say | What happens |
 |---|---|
+| “Add reviewing the release notes to my checklist” | Review the proposed title and confirm to add it. |
 | “Show my plan” · “Next plan items” · “Previous page” | Hear four entries at a time. Item numbers stay the same as you sort or page. |
 | “Read item two” · “Rename item two to Review the notes” | Inspect or change a title. “Set description for item two to Check the totals” adds a note. |
 | “Make item two high priority” · “Work on the next item” | Review the highest-priority pending item. Each action that normally needs approval still gets its own review. |

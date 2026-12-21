@@ -3,6 +3,8 @@
 use crate::{Result, tools::normal};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod running;
+pub(crate) use running::Running;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
@@ -15,13 +17,22 @@ pub(crate) struct App {
 }
 
 pub(crate) enum Request {
+    Foreground,
+    PrepareClose {
+        wanted: String,
+        reference: Option<Running>,
+    },
+    Close(Running),
     Visit(crate::web::Site),
     Open(String),
     Select(App),
     Find(String),
 }
 pub(crate) enum Outcome {
-    Opened(String, Option<i32>),
+    Front(Running),
+    ReviewClose(Running),
+    Closed(String),
+    Opened(String, Option<Running>),
     Choices(Vec<App>),
 }
 pub(crate) type Launch = fn(Request, &AtomicBool) -> Result<Outcome>;
@@ -85,7 +96,7 @@ pub(crate) fn resolve<T>(
     request: Request,
     mut list: Vec<(App, T)>,
     cancel: &AtomicBool,
-    launch: impl FnOnce(T) -> Result<Option<i32>>,
+    launch: impl FnOnce(T) -> Result<Option<Running>>,
 ) -> Result<Outcome> {
     list.retain(|(app, _)| safe(&app.label));
     list.sort_by_cached_key(|(app, _)| (name(&app.label), app.key.clone()));
@@ -93,7 +104,7 @@ pub(crate) fn resolve<T>(
     let requested = match &request {
         Request::Find(q) | Request::Open(q) => name(q),
         Request::Select(app) => name(&app.label),
-        Request::Visit(_) => return Err("Web visits cannot select an app.".into()),
+        _ => return Err("This request cannot select an app.".into()),
     };
     let mut exact = None;
     if !matches!(request, Request::Find(_)) {
@@ -113,7 +124,7 @@ pub(crate) fn resolve<T>(
         };
         exact = lookup(&requested)?;
         if exact.is_none() && matches!(request, Request::Select(_)) {
-            return Err("The application list changed. Say show apps again.".into());
+            return Err("The application changed. Please ask for it by name again.".into());
         }
         if exact.is_none()
             && let Some(known) = alias(&requested)
@@ -126,8 +137,8 @@ pub(crate) fn resolve<T>(
     }
     if let Some(i) = exact {
         let (app, target) = list.swap_remove(i);
-        let pid = launch(target)?;
-        return Ok(Outcome::Opened(app.label, pid));
+        let activated = launch(target)?;
+        return Ok(Outcome::Opened(app.label, activated));
     }
     let choices = list
         .into_iter()
@@ -135,9 +146,7 @@ pub(crate) fn resolve<T>(
         .filter(|app| name(&app.label).contains(&requested))
         .collect::<Vec<_>>();
     if choices.is_empty() {
-        return Err(
-            "I couldn't find that installed app. Say show apps or try its full name.".into(),
-        );
+        return Err("I couldn't find that installed app. Try another name.".into());
     }
     Ok(Outcome::Choices(choices))
 }

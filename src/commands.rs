@@ -2,6 +2,117 @@
 //! No fuzzy matching for permissions, actions, or literal dictated words.
 use crate::tools::normal;
 
+/// Consume the whole utterance. A negation, a sentence containing "stop",
+/// a terminal payload or a named task is not a global stop.
+pub(crate) fn urgent_stop(line: &str) -> bool {
+    let line = line.trim_end_matches(['!', '?', '.']);
+    if matches!(line, "cancel that" | "stop that" | "stop it") {
+        return true;
+    }
+    let mut saw_stop = false;
+    for (n, word) in line.split_whitespace().enumerate() {
+        if n >= 12 {
+            return false;
+        }
+        match word.trim_end_matches(['!', '?', '.']) {
+            "no" | "please" | "now" => {}
+            "stop" => saw_stop = true,
+            _ => return false,
+        }
+    }
+    saw_stop
+}
+
+pub(crate) fn address<'a>(line: &'a str, wake: Option<&str>) -> Option<&'a str> {
+    match wake {
+        None | Some("hey burnos" | "hey burn os") => {
+            name_prefix(line, "hey burnos").or_else(|| name_prefix(line, "hey burn os"))
+        }
+        Some(name) => name_prefix(line, name),
+    }
+}
+
+/// Apply before changing the foreground turn, cancelling work or consulting
+/// the intent model. Dictation deliberately accepts unaddressed literal text.
+pub(crate) fn accepts_turn(line: &str, wake: Option<&str>, require_name: bool) -> bool {
+    if address(line, wake).is_some() {
+        return true;
+    }
+    if addressed_elsewhere(line, wake) {
+        return false;
+    }
+    !require_name
+        || urgent_stop(line)
+        || mute(line)
+        || matches!(
+            line,
+            "stop everything"
+                | "emergency stop"
+                | "force stop"
+                | "stop talking"
+                | "stop speaking"
+                | "be quiet"
+                | "turn off microphone"
+                | "turn off the microphone"
+        )
+}
+
+/// A direct address is evidence about whom this turn is for. A discussion
+/// *about* a different assistant remains ordinary conversation.
+pub(crate) fn addressed_elsewhere(line: &str, wake: Option<&str>) -> bool {
+    if wake.is_some_and(|name| name_prefix(line, name).is_some()) {
+        return false;
+    }
+    let direct = line
+        .strip_prefix("hey ")
+        .or_else(|| line.strip_prefix("okay "))
+        .or_else(|| line.strip_prefix("ok "))
+        .unwrap_or(line);
+    if direct == line
+        && ["skydive", "sky dive", "siri", "alexa"].iter().any(|name| {
+            name_prefix(line, name).is_some_and(|rest| {
+                ["is ", "was ", "can ", "has ", "seems ", "does ", "did "]
+                    .iter()
+                    .any(|p| rest.starts_with(p))
+            })
+        })
+    {
+        return false;
+    }
+    [
+        "skydive",
+        "sky dive",
+        "siri",
+        "alexa",
+        "hey google",
+        "hey chatgpt",
+    ]
+    .iter()
+    .any(|name| name_prefix(direct, name).is_some() || name_prefix(line, name).is_some())
+}
+
+/// A deictic request with no action or object cannot ground a new job.
+/// An existing approval or numbered choice is resolved by its owner first.
+pub(crate) fn unspecified_goal(line: &str) -> bool {
+    let plain = polite(line);
+    let plain = plain.strip_suffix(" for me").unwrap_or(plain);
+    matches!(
+        plain,
+        "do it"
+            | "do this"
+            | "do that"
+            | "do that thing"
+            | "handle it"
+            | "handle that"
+            | "take care of that"
+            | "take care of it"
+            | "do so"
+            | "go ahead"
+            | "go ahead with that"
+            | "help me with that"
+    )
+}
+
 pub fn polite(line: &str) -> &str {
     let s = lead(line);
     s.strip_suffix(" please")

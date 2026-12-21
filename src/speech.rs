@@ -113,6 +113,80 @@ fn trailing_request(samples: &[f32]) -> Option<&[f32]> {
     }
     cut.map(|i| &samples[i..])
 }
+/// The shipped control router is trained on English. Parakeet can
+/// switch scripts in short clips. Keep dictation and quoted text intact.
+pub(crate) fn script_mismatch(text: &str) -> bool {
+    text.chars().any(|ch| matches!(ch, '\u{0400}'..='\u{052f}'))
+}
+
+/// A short, mixed “no, no, stop” often ends in a foreign inflection.
+/// Reuse the acoustic encoding, and only accept a second reading if both
+/// the original and the biased result support a stop. Never promote an
+/// alternate decode to an approval, ordinary command, or question.
+pub(crate) fn overlap(model: &Model, samples: &[f32]) -> Result<String> {
+    let Model::Parakeet(m) = model else {
+        return recognize(model, samples, None, false);
+    };
+    if samples.is_empty() || !samples.iter().all(|s| s.is_finite()) {
+        return Err("Invalid audio samples".into());
+    }
+    let mut timings = telmo::parakeet::Timings::default();
+    let features = m.features(samples)?;
+    let encoded = m.encode(
+        &features.data,
+        features.frames,
+        &mut timings,
+        &mut |_, _, _| {},
+    );
+    let text = |tokens: Vec<telmo::parakeet::Token>| {
+        m.tokenizer()
+            .decode(&tokens.iter().map(|t| t.id).collect::<Vec<_>>())
+    };
+    let original = text(m.decode(&encoded, &mut timings, None));
+    if samples.len() <= 16000 * 4 && stop_candidate(&original) {
+        let mut words = telmo::biasing::SpecialWords::new();
+        words.set_boost(telmo::biasing::Boost::new(1.5, 4, 4., 2.)?);
+        for word in ["stop", "no no", "please", "cancel"] {
+            words.add(word)?;
+        }
+        let decoded = text(m.decode_biased(&encoded, &words, &mut timings));
+        if crate::commands::urgent_stop(&crate::tools::normal(&decoded)) {
+            return Ok(decoded);
+        }
+    }
+    Ok(original)
+}
+
+fn stop_candidate(raw: &str) -> bool {
+    let line = crate::tools::normal(raw);
+    if crate::commands::urgent_stop(&line) {
+        return false;
+    }
+    let mut words = line
+        .split_whitespace()
+        .map(|w| w.trim_end_matches(['.', '!', '?']))
+        .peekable();
+    let mut refusals = 0;
+    if words.peek() == Some(&"oh") {
+        words.next();
+    }
+    while words.peek() == Some(&"no") && refusals < 5 {
+        words.next();
+        refusals += 1;
+    }
+    let Some(verb) = words.next() else {
+        return false;
+    };
+    let plausible = verb.starts_with("stop") || verb.starts_with("stap");
+    plausible
+        && verb.len() <= 9
+        && (refusals == 0 || refusals >= 2)
+        && match words.next() {
+            None => true,
+            Some("him") => refusals >= 2 && words.next().is_none(),
+            _ => false,
+        }
+}
 pub fn recognize(
     model: &Model,
     samples: &[f32],
@@ -147,6 +221,27 @@ pub fn recognize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interruption_recheck_cannot_reinterpret_a_normal_request() {
+        for line in [
+            "Don't stop",
+            "No need to stop",
+            "No, start",
+            "Stop the agent",
+            "no no don't stop",
+            "Hey Skydive stop",
+            "No, no, no, stop!",
+            "I bought a staple",
+            "stop talking",
+            "Confirm silver blue",
+        ] {
+            assert!(!stop_candidate(line), "{line}");
+        }
+        for line in ["No no no. Stoppen!", "Oh no no, stapen.", "Stape."] {
+            assert!(stop_candidate(line), "{line}");
+        }
+    }
+
     #[test]
     fn invalid_levels_are_never_a_boundary() {
         assert_eq!(trailing_request(&[f32::NAN; 320]), None);

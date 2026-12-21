@@ -27,7 +27,7 @@ impl Harness {
                 if p.score < 0.42 {
                     return Ok(None);
                 }
-                self.launch(AppRequest::Find(String::new()))?
+                self.ask_app_name()
             }
             I::Launch => {
                 if line.contains(" and ")
@@ -59,7 +59,10 @@ impl Harness {
                 if let Some(r) = self.browser_command(line, raw)? {
                     return Ok(Some(r));
                 }
-                let Some(name) = target.as_deref().filter(|s| !s.is_empty()) else {
+                let Some(name) = applications::open_request(line)
+                    .or(target.as_deref())
+                    .filter(|s| !s.is_empty())
+                else {
                     if p.score > 0.58
                         && !line.contains("browser")
                         && !line.contains("back")

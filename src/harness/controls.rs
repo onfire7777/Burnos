@@ -114,7 +114,6 @@ impl Harness {
                 | "what is on my screen"
                 | "whats on my screen"
                 | "read the screen"
-                | "what app is open"
         ) {
             self.stop_chat()?;
             return Ok(Some(Reply::new(Card::Desktop, self.desktop.describe()?)));

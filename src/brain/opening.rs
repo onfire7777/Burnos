@@ -80,7 +80,8 @@ pub(super) fn claims_action(text: &str) -> bool {
         regex::Regex::new(concat!(
         r"(?i)(?:^|[.!?,]\s+)(?:(?:sure|okay|done|yes|absolutely|certainly|of course)[,! .]+)?",
         r"(?:(?:i(?:['’]ve| have)?|we(?:['’]ve| have)?)\s+(?:(?:already|successfully|just|now)\s+)*(?:opened|launched|clicked|pressed|started|ran|executed|installed|deleted|sent|submitted|saved|updated|edited|created|scheduled|booked|purchased|closed|switched|typed|uploaded|downloaded|delegated|restarted)\b",
-        r"|(?:let me|i['’]ll|i will|i['’]m going to)\s+(?:open|launch|click|press|execute|run|send|submit|install|delete|pull up|pull .{1,50} up|upload|download|restart)\b)"
+        r"|(?:let me|i['’]ll|i will|i['’]m going to)\s+(?:open|close|quit|switch|launch|click|press|execute|run|send|submit|install|delete|pull up|pull .{1,50} up|upload|download|restart)\b",
+        r"|(?:i['’]m|i am|we['’]re|we are)\s+(?:(?:now|currently|just)\s+)?(?:opening|closing|quitting|switching|launching|clicking|pressing|executing|running|sending|submitting|installing|deleting|uploading|downloading|restarting|saving|updating|delegating|learning from (?:our|the past|your))\b)"
     )).expect("action assertion")
     });
     CLAIM.is_match(text.trim_start())
@@ -154,6 +155,12 @@ mod tests {
     fn generated_text_cannot_announce_a_successful_dispatch() {
         for t in [
             "I opened Discord.",
+            "I'm closing the Activity Monitor.",
+            "Sure. I’ll close it.",
+            "I am now switching the model.",
+            "I'm learning from your past conversations.",
+            "I'm learning from the past.",
+            "I'm opening the app now.",
             "I've just clicked send.",
             "Sure! Let me pull Discord up right away.",
             "Done, I successfully ran the tests.",
@@ -167,6 +174,8 @@ mod tests {
             "I haven't run the tests.",
             "They sent the report.",
             "I would open it in the browser.",
+            "I'm learning how telescopes work.",
+            "I can explain how to close the window.",
         ] {
             assert!(!claims_action(t), "{t}");
         }

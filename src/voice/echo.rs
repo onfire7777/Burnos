@@ -188,28 +188,46 @@ impl Stream {
 
     /// Verify an apparent onset against *unfiltered* audio. AEC can leak
     /// speech while adapting to a shift in delay or speaker distortion.
-    /// Compare the four loudest 20 ms frames from the last 120 ms. Reject
-    /// a match in three of four, even if their estimated delays differ.
+    /// The four loudest frames in 120 ms may share a pitch by chance.
+    /// Weak matches must agree on delay. Strong matches also protect
+    /// against distortion and a changing playback clock.
     fn returned_speech(&self) -> bool {
         let mut order: [_; 6] = std::array::from_fn(|i| {
             let mic = &self.microphone[i * FRAME..(i + 1) * FRAME];
             (i, mic, energy(mic))
         });
         order.sort_unstable_by(|a, b| b.2.total_cmp(&a.2));
-        let minimum = if self.loudest < QUIET { 0.85 } else { 0.70 };
-        let mut matches = 0;
+        let surge = crate::speech::rms(&self.microphone) > 1.2 * self.loudest;
+        let minimum = if self.loudest < QUIET {
+            0.85
+        } else if surge {
+            0.70
+        } else {
+            0.55
+        };
+        let (tolerance, strong_threshold) = if surge { (40, 0.94) } else { (8, 0.75) };
+        let mut lags = [0; 4];
+        let (mut matches, mut strong, mut coherent) = (0, 0, false);
         for (i, mic, power) in order.into_iter().take(4) {
             let start = i * FRAME;
-            if matches_output(
+            if let Some((lag, correlation)) = matches_output(
                 mic,
                 power,
                 &self.rendered[start..start + FRAME + LAG],
                 minimum,
             ) {
+                coherent |= lags[..matches]
+                    .iter()
+                    .any(|previous| lag.abs_diff(*previous) <= tolerance);
+                strong += usize::from(correlation > strong_threshold);
+                lags[matches] = lag;
                 matches += 1;
+                if matches >= 3 && (coherent || strong >= 3) {
+                    return true;
+                }
             }
         }
-        matches >= 3
+        false
     }
 }
 
@@ -219,10 +237,17 @@ fn energy(x: &[f32]) -> f32 {
 
 /// Absolute normalized cross-correlation allows phase inversion and volume
 /// changes. Run this search only on a candidate onset, never in a callback.
-fn matches_output(mic: &[f32], power: f32, reference: &[f32], minimum: f32) -> bool {
+fn matches_output(
+    mic: &[f32],
+    power: f32,
+    reference: &[f32],
+    minimum: f32,
+) -> Option<(usize, f32)> {
     if power < 1e-8 {
-        return false;
+        return None;
     }
+    let mut match_at = None;
+    let mut best = minimum * minimum;
     let mut level = energy(&reference[..FRAME]);
     for (i, window) in reference.windows(FRAME).enumerate() {
         if i > 0 {
@@ -238,9 +263,10 @@ fn matches_output(mic: &[f32], power: f32, reference: &[f32], minimum: f32) -> b
             }
         }
         let dot = sums.iter().sum::<f32>();
-        if dot * dot >= minimum * minimum * power * level {
-            return true;
+        if dot * dot >= best * power * level {
+            best = dot * dot / (power * level);
+            match_at = Some((LAG - i, best.sqrt()));
         }
     }
-    false
+    match_at
 }

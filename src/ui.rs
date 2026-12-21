@@ -597,6 +597,16 @@ pub fn preview(dir: &Path) -> Result<()> {
         ("cloud", Card::Cloud, "Cloud models"),
         ("skills", Card::Skill, "Saved skills"),
         ("question", Card::Task, "Which files should I review first?"),
+        (
+            "success",
+            Card::Task,
+            "Task 3 finished. Count the project files\nI found 18 files in the project folder.",
+        ),
+        (
+            "failure",
+            Card::Task,
+            "Task 4 failed. Review the test output\nI couldn’t find the test output in this folder.",
+        ),
         ("plan", Card::Task, "Project plan"),
         ("skill-input", Card::Skill, "Which file should I read?"),
         ("voices", Card::Voice, "Voices"),
@@ -722,8 +732,21 @@ pub fn preview(dir: &Path) -> Result<()> {
                     filter: None,
                 }
             }
+            Card::Task if matches!(name, "success" | "failure") => View::Outcome {
+                task: if name == "success" { 3 } else { 4 },
+                run: 1,
+                success: name == "success",
+                more: false,
+                goal: if name == "success" {
+                    "Count the project files"
+                } else {
+                    "Review the test output"
+                }
+                .into(),
+            },
             Card::Task if name == "question" => View::Question {
                 label: "Task 3".into(),
+                goal: Some("Review the project before release".into()),
                 text: "Which files should I review first?".into(),
                 choices: vec!["Recent changes".into(), "All files in this project".into()],
                 hint: "Say “Option two”, “Answer with …” or “Cancel”",

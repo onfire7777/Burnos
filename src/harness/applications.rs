@@ -1,13 +1,17 @@
 //! Direct foreground requests only. A model never receives the installed
 //! app list or a way to call the native launcher.
 use super::*;
-use crate::platform::applications::{App, Outcome, Request as AppRequest};
+use crate::platform::applications::{App, Outcome, Request as AppRequest, Running};
 
 const LIMIT: usize = 4;
-const CHANGED: &str = "Say show apps, then open app and its number.";
+const CHANGED: &str = "Please ask for an app by name.";
 
 #[derive(Default)]
 pub(super) struct Menu {
+    names: std::collections::BTreeSet<String>,
+    scan: Option<Receiver<std::collections::BTreeSet<String>>>,
+    asking: Option<(Instant, u64)>,
+    focus: Option<(Instant, u64, Running)>,
     pending: Option<PendingApp>,
     page: Option<Page>,
 }
@@ -38,7 +42,13 @@ impl Menu {
         self.pending = None;
     }
     pub fn clear(&mut self) {
-        *self = Self::default();
+        self.dismiss_page();
+        self.asking = None;
+        self.focus = None;
+    }
+    pub fn dismiss_page(&mut self) {
+        self.cancel();
+        self.page = None;
     }
     fn choices(&mut self) -> Result<&mut Page> {
         self.page
@@ -140,7 +150,196 @@ pub(super) fn open_request(line: &str) -> Option<&str> {
     Some(name.strip_suffix(" app").unwrap_or(name))
 }
 
+/// App identity is a narrow OS query. It never opens the window tree
+/// or reads a document title, selected text or the clipboard.
+fn foreground_query(plain: &str) -> bool {
+    let plain = plain.strip_prefix("tell me ").unwrap_or(plain);
+    let plain = plain
+        .strip_suffix(" right now")
+        .or_else(|| plain.strip_suffix(" at the moment"))
+        .unwrap_or(plain);
+    let normalized = plain
+        .replace("application", "app")
+        .replace("program", "app")
+        .replace("front most", "frontmost");
+    let line = normalized
+        .strip_prefix("which ")
+        .or_else(|| normalized.strip_prefix("what "))
+        .or_else(|| normalized.strip_prefix("whats "))
+        .unwrap_or(&normalized);
+    let line = line.strip_prefix("is ").unwrap_or(line);
+    let line = line
+        .strip_prefix("the ")
+        .or_else(|| line.strip_prefix("my "))
+        .unwrap_or(line);
+    matches!(
+        line,
+        "app is frontmost"
+            | "app is open"
+            | "app is active"
+            | "app is currently active"
+            | "app is in front"
+            | "app is in focus"
+            | "app is in the foreground"
+            | "app am i in"
+            | "app am i using"
+            | "app do i have open"
+            | "current app"
+            | "active app"
+            | "foreground app"
+            | "frontmost app"
+            | "app in front"
+            | "app is focused"
+            | "in the foreground"
+    )
+}
+
 impl Harness {
+    /// Names only, scoped to this process. Never use a stale index to
+    /// launch an application or place its contents in a model prompt.
+    pub(crate) fn index_applications(&mut self) {
+        if self.desktop.preview_only || self.applications.scan.is_some() {
+            return;
+        }
+        let Some(launcher) = self.desktop.launcher else {
+            return;
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        if std::thread::Builder::new()
+            .name("BurnOS local app names".into())
+            .spawn(move || {
+                if let Ok(Outcome::Choices(items)) =
+                    launcher(AppRequest::Find(String::new()), &AtomicBool::new(false))
+                {
+                    let _ = tx.send(items.into_iter().map(|item| normal(&item.label)).collect());
+                }
+            })
+            .is_ok()
+        {
+            self.applications.scan = Some(rx);
+        }
+    }
+
+    pub(super) fn ask_app_name(&mut self) -> Reply {
+        self.applications.clear();
+        self.applications.asking = Some((Instant::now(), self.memory.turn));
+        if self.applications.names.is_empty() {
+            self.index_applications();
+        }
+        Reply::new(
+            Card::Desktop,
+            "Which app would you like to open? Say its name.",
+        )
+    }
+
+    fn remember_app(&mut self, front: Running) {
+        if front.born != 0 && !front.image.is_empty() {
+            self.applications.focus = Some((Instant::now(), self.memory.turn, front));
+        }
+    }
+
+    pub(super) fn app_scope(&mut self, line: &str) -> Result<Option<Reply>> {
+        let plain = commands::polite(line);
+        if let Some(rx) = self.applications.scan.as_ref() {
+            match rx.try_recv() {
+                Ok(items) => {
+                    self.applications.names = items;
+                    self.applications.scan = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.applications.scan = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let known = |name: &str| self.applications.names.contains(name);
+        if matches!(
+            plain,
+            "show apps"
+                | "show my apps"
+                | "show installed apps"
+                | "list apps"
+                | "list applications"
+                | "show applications"
+                | "what apps can you open"
+        ) {
+            return Ok(Some(self.ask_app_name()));
+        }
+        if let Some((start, turn)) = self.applications.asking.take()
+            && start.elapsed() < Duration::from_secs(25)
+            && turn + 1 == self.memory.turn
+            && known(plain)
+            && valid_name(plain).is_ok()
+        {
+            return self.launch(AppRequest::Open(plain.to_owned())).map(Some);
+        }
+        if let Some(app) = open_request(plain)
+            && known(app)
+            && !matches!(
+                app,
+                "terminal" | "settings" | "a terminal" | "another terminal" | "new terminal"
+            )
+            && valid_name(app).is_ok()
+        {
+            return self.launch(AppRequest::Open(app.to_owned())).map(Some);
+        }
+        if foreground_query(plain) {
+            return self.launch(AppRequest::Foreground).map(Some);
+        }
+        let Some(query) = suffix(plain, &["close ", "quit ", "exit ", "shut down "]) else {
+            return Ok(None);
+        };
+        let query = query.strip_suffix(" for me").unwrap_or(query);
+        let query = query.strip_prefix("the ").unwrap_or(query);
+        if matches!(
+            query,
+            "terminal"
+                | "reader"
+                | "web reader"
+                | "live page"
+                | "live browser"
+                | "this page"
+                | "page"
+                | "project"
+                | "input"
+                | "terminal input"
+                | "browser tab"
+                | "tab"
+                | "window"
+                | "microphone"
+                | "settings"
+                | "burnos"
+                | "burn os"
+        ) || query.starts_with("terminal ")
+            || query.starts_with("input to ")
+            || query.starts_with("input for ")
+        {
+            return Ok(None);
+        }
+        let query = query
+            .strip_prefix("app ")
+            .or_else(|| query.strip_prefix("application "))
+            .unwrap_or(query);
+        let query = query.strip_suffix(" app").unwrap_or(query);
+        let (wanted, reference) =
+            if matches!(query, "it" | "this" | "that" | "that one" | "this one") {
+                let Some((_, _, prior)) =
+                    self.applications.focus.take().filter(|(start, turn, ..)| {
+                        start.elapsed() < Duration::from_secs(90) && *turn + 1 == self.memory.turn
+                    })
+                else {
+                    return Ok(Some(Reply::new(
+                        Card::Desktop,
+                        "Which app do you want me to close?",
+                    )));
+                };
+                (prior.label.clone(), Some(prior))
+            } else {
+                valid_name(query)?;
+                (query.to_owned(), None)
+            };
+        self.launch(AppRequest::PrepareClose { wanted, reference })
+            .map(Some)
+    }
+
     pub(super) fn application_command(&mut self, line: &str) -> Result<Option<Reply>> {
         let plain = commands::polite(line);
         let (plain, inspect) = controls::split(plain);
@@ -154,7 +353,7 @@ impl Harness {
                 | "show applications"
                 | "what apps can you open"
         ) {
-            AppRequest::Find(String::new())
+            return Ok(Some(self.ask_app_name()));
         } else if matches!(plain, "more apps" | "next apps" | "previous apps") {
             return self
                 .applications
@@ -205,10 +404,13 @@ impl Harness {
     }
 
     pub(super) fn launch(&mut self, request: AppRequest) -> Result<Reply> {
-        let message = if matches!(&request, AppRequest::Visit(_)) {
-            "Opening in your browser…"
-        } else {
-            "Checking installed apps…"
+        let message = match &request {
+            AppRequest::Visit(_) => "Opening in your browser…",
+            AppRequest::Foreground => "Checking the active app…",
+            AppRequest::PrepareClose { .. } | AppRequest::Close(_) => {
+                "Checking the app before closing…"
+            }
+            _ => "Checking installed apps…",
         };
         self.stop_chat()?;
         self.desktop.clear();
@@ -254,7 +456,27 @@ impl Harness {
         let inspect = pending.inspect.clone();
         self.applications.clear();
         match result? {
-            Outcome::Opened(label, pid) => {
+            Outcome::Front(front) => {
+                let message = format!("{} is in front.", front.label);
+                self.remember_app(front);
+                Ok(Some(Reply::new(Card::Desktop, message)))
+            }
+            Outcome::ReviewClose(front) => {
+                let message = front.review();
+                Ok(Some(self.review(Action::CloseApp(front), message)))
+            }
+            Outcome::Closed(name) => {
+                let suffix = if cfg!(windows) { " window" } else { "" };
+                Ok(Some(Reply::new(
+                    Card::Desktop,
+                    format!("Closed {name}{suffix}."),
+                )))
+            }
+            Outcome::Opened(label, activated) => {
+                let pid = activated.as_ref().map(|front| front.pid);
+                if let Some(front) = activated.filter(|front| front.matches(&label)) {
+                    self.remember_app(front);
+                }
                 if let Some(check) = inspect {
                     if let Some(pid) = pid {
                         return Ok(Some(self.inspect_later(pid, check, true)));
@@ -270,6 +492,9 @@ impl Harness {
                 Ok(Some(Reply::new(Card::Desktop, format!("Opening {label}."))))
             }
             Outcome::Choices(items) => {
+                if items.len() > LIMIT {
+                    return Ok(Some(self.ask_app_name()));
+                }
                 self.applications.page = Some(Page {
                     shown: Instant::now(),
                     items,
@@ -310,7 +535,7 @@ mod tests {
         .collect();
         resolve(request, list, stop, |target| {
             assert!(matches!(target, "Discord" | "Visual Studio Code"));
-            Ok(Some(42))
+            Ok(Some(Running::inspection_only(42)))
         })
     }
     fn hear(h: &mut Harness, line: &str) -> Reply {
@@ -429,6 +654,96 @@ mod tests {
     }
 
     #[test]
+    fn direct_close_and_it_keep_the_application_identity_through_approval() -> Result<()> {
+        fn activity(request: AppRequest, _: &AtomicBool) -> Result<Outcome> {
+            let running = Running {
+                label: "Activity Monitor".into(),
+                pid: 751,
+                born: 321,
+                image: "test-utility".into(),
+                #[cfg(windows)]
+                window: 5,
+            };
+            Ok(match request {
+                AppRequest::Open(name) => {
+                    assert!(running.matches(&name));
+                    Outcome::Opened(running.label.clone(), Some(running))
+                }
+                AppRequest::Foreground => Outcome::Front(running),
+                AppRequest::PrepareClose { wanted, reference } => {
+                    assert!(running.matches(&wanted));
+                    if let Some(prior) = reference {
+                        assert_eq!(prior, running);
+                    }
+                    Outcome::ReviewClose(running)
+                }
+                AppRequest::Close(expected) => {
+                    assert_eq!(expected, running);
+                    Outcome::Closed(running.label)
+                }
+                _ => panic!("unexpected app action"),
+            })
+        }
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false).with_launcher(activity),
+        )?;
+        assert!(hear(&mut h, "Close it.").text.contains("Which app"));
+        for (state, operation) in [
+            ("Open Activity Monitor.", "Close it."),
+            ("What app is open?", "Close Activity Monitor."),
+            ("What app is frontmost?", "Close it."),
+        ] {
+            let seen = hear(&mut h, state);
+            assert!(
+                seen.card == Card::Desktop && seen.text.contains("Activity Monitor"),
+                "{state} {seen:?}"
+            );
+            let review = hear(&mut h, operation);
+            assert!(
+                review.card == Card::Approval && review.text.contains("Activity Monitor"),
+                "{operation} {review:?}"
+            );
+            let token = h.pending.as_ref().unwrap().words.clone();
+            let outcome = hear(&mut h, &token);
+            assert!(
+                outcome.card == Card::Desktop
+                    && outcome.text.starts_with("Closed Activity Monitor"),
+                "{outcome:?}"
+            );
+            assert!(h.profile().jobs.is_empty());
+            assert!(hear(&mut h, "Close it.").text.contains("Which app"));
+        }
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_does_not_broadcast_the_app_inventory() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false).with_launcher(fake),
+        )?;
+        let r = hear(&mut h, "Show apps");
+        assert!(
+            !r.text.contains("Discord") && !matches!(r.view, View::Apps(_)),
+            "{r:?}"
+        );
+        assert!(!h.has_pending() && h.profile().jobs.is_empty());
+        assert_eq!(hear(&mut h, "Open app one").card, Card::Error);
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn open_discord_bypasses_chat_and_partial_matches_require_a_choice() -> Result<()> {
         let dir = crate::store::fixture();
         let mut h = Harness::open(
@@ -453,17 +768,9 @@ mod tests {
             hear(&mut h, "Open VS Code").spoken,
             "Opening Visual Studio Code."
         );
-        assert!(matches!(hear(&mut h, "Show apps").view, View::Apps(_)));
-        assert!(
-            hear(&mut h, "More apps")
-                .text
-                .contains("Visual Studio Code")
-        );
-        assert_eq!(hear(&mut h, "Open app one").card, Card::Error);
-        assert_eq!(
-            hear(&mut h, "Open app six").spoken,
-            "Opening Visual Studio Code."
-        );
+        assert_eq!(hear(&mut h, "Show apps").card, Card::Desktop);
+        assert_eq!(hear(&mut h, "More apps").card, Card::Error);
+        assert_eq!(hear(&mut h, "Open app six").card, Card::Error);
         for unsupported in [
             "Open Discord and send a message",
             "Open ../Discord",

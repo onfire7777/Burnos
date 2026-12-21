@@ -13,6 +13,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod manifest;
+pub(crate) use manifest::Manifest;
 mod output;
 mod program;
 pub(crate) use output::{ConsoleFrame, Monitor};
@@ -206,60 +208,117 @@ pub fn list(root: &Path, path: &Path) -> Result<String> {
     })
 }
 pub fn search(root: &Path, dir: &Path, needle: &str, stop: &AtomicBool) -> Result<String> {
+    search_local(root, dir, needle, stop, false)
+}
+
+/// Count all non-overlapping text occurrences within the same search
+/// boundary. A path match is not a text hit. Do not retain matching lines.
+pub(crate) fn count_matches(
+    root: &Path,
+    dir: &Path,
+    needle: &str,
+    stop: &AtomicBool,
+) -> Result<String> {
+    search_local(root, dir, needle, stop, true)
+}
+
+fn search_local(
+    root: &Path,
+    dir: &Path,
+    needle: &str,
+    stop: &AtomicBool,
+    counts: bool,
+) -> Result<String> {
     if needle.trim().is_empty() {
         return Err("Say what to search for".into());
     }
     let lower = needle.to_lowercase();
     let mut todo = vec![dir.to_owned()];
     let mut hits = vec![];
+    let (mut matches, mut files) = (0, 0);
     let mut count = 0;
-    let mut bytes = 0;
-    while let Some(rel) = todo.pop() {
+    let mut remaining = 8 * 1024 * 1024;
+    let mut limited = false;
+    'scan: while let Some(rel) = todo.pop() {
         for entry in fs::read_dir(resolve(root, &rel)?)? {
             if stop.load(Ordering::Relaxed) {
                 return Err("Search cancelled".into());
             }
             count += 1;
-            if count > 1000 || bytes > 8 * 1024 * 1024 || hits.len() >= 40 {
-                hits.push("Search truncated.".to_string());
-                return Ok(clip(&hits.join("\n"), OUTPUT));
+            if count > 1000 || remaining == 0 || hits.len() >= 40 {
+                limited = true;
+                break 'scan;
             }
             let e = entry?;
             let name = e.file_name();
+            let kind = e.file_type()?;
             if check_component(&name).is_err()
-                || e.file_type()?.is_symlink()
+                || kind.is_symlink()
                 || name == "target"
                 || name == "node_modules"
             {
                 continue;
             }
             let p = rel.join(name);
-            if e.file_type()?.is_dir() {
+            if kind.is_dir() {
                 if p.components().count() <= 10 {
                     todo.push(p)
+                } else {
+                    limited = true;
                 }
                 continue;
             }
-            if p.to_string_lossy().to_lowercase().contains(&lower) {
-                hits.push(p.display().to_string())
-            }
-            if e.metadata()?.len() > 256 * 1024 {
+            if !kind.is_file() {
                 continue;
             }
-            if let Ok(content) = read_limited(&resolve(root, &p)?, 256 * 1024) {
-                bytes += content.len();
-                if let Ok(text) = std::str::from_utf8(&content) {
-                    for (i, line) in text.lines().enumerate() {
-                        if line.to_lowercase().contains(&lower) {
-                            hits.push(format!("{}:{} {}", p.display(), i + 1, clip(line, 180)));
-                            if hits.len() >= 40 {
-                                break;
-                            }
+            if !counts && p.to_string_lossy().to_lowercase().contains(&lower) {
+                hits.push(p.display().to_string())
+            }
+            let limit = remaining.min(256 * 1024);
+            if e.metadata()?.len() > limit as u64 {
+                limited = true;
+                continue;
+            }
+            let Ok(content) = read_limited(&resolve(root, &p)?, limit) else {
+                limited = true;
+                continue;
+            };
+            remaining -= content.len();
+            if content.contains(&0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&content) else {
+                continue;
+            };
+            if counts {
+                let n = text.to_lowercase().matches(lower.as_str()).count();
+                matches += n;
+                files += usize::from(n > 0);
+            } else {
+                for (i, line) in text.lines().enumerate() {
+                    if line.to_lowercase().contains(&lower) {
+                        hits.push(format!("{}:{} {}", p.display(), i + 1, clip(line, 180)));
+                        if hits.len() >= 40 {
+                            limited = true;
+                            break 'scan;
                         }
                     }
                 }
             }
         }
+    }
+    if counts {
+        let found = if matches == 1 { "match" } else { "matches" };
+        let unit = if files == 1 { "file" } else { "files" };
+        let summary = format!("{matches} {found} in {files} {unit}.");
+        return Ok(if limited {
+            format!("Partial count. {summary} I couldn't check every file.")
+        } else {
+            summary
+        });
+    }
+    if limited {
+        hits.push("Search truncated.".into());
     }
     Ok(if hits.is_empty() {
         "No matches in readable text.".into()

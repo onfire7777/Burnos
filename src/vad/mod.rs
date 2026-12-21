@@ -73,6 +73,14 @@ impl VoiceDetector {
         self.ready.clear();
     }
 
+    /// A rejected speaker return invalidates the candidate and recurrent
+    /// speech state. Keep the current room calibration for the next onset.
+    pub(crate) fn reject_return(&mut self) {
+        let echo = std::mem::take(&mut self.segment.echo);
+        self.reset();
+        self.segment.echo = echo;
+    }
+
     pub fn active(&self) -> bool {
         !self.segment.phrase.is_empty()
     }
@@ -345,12 +353,19 @@ struct Echo {
 
 impl Echo {
     fn minimum(&self) -> f32 {
-        (self.peak * 8.).max(NEAR_FLOOR)
+        let limit = (self.peak * 8.).max(NEAR_FLOOR);
+        // With a synchronized raw playback check, a transient AEC leak
+        // during calibration must not gate out the user's entire phrase.
+        if self.filtered {
+            limit.min(0.015)
+        } else {
+            limit
+        }
     }
 
     fn near(&mut self, score: f32, rms: f32, open: f32, close: f32) -> bool {
         self.elapsed = self.elapsed.saturating_add(STEP_MS);
-        let warm = self.elapsed > 250;
+        let warm = self.elapsed > if self.filtered { 100 } else { 250 };
         let calibrated = self.learned == 10;
         if warm && calibrated && score >= open && rms >= self.minimum() {
             return true;

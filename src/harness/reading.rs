@@ -7,6 +7,7 @@ pub(super) struct Pages {
     source: Reply,
     starts: Vec<usize>,
     current: usize,
+    shown: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -36,11 +37,37 @@ impl Pages {
             source,
             starts: vec![0],
             current: 0,
+            shown: Instant::now(),
+        }
+    }
+
+    pub(super) fn result_attempt(&self) -> Option<(u64, u64)> {
+        match self.source.view {
+            View::Outcome { task, run, .. } if self.shown.elapsed() < Duration::from_secs(90) => {
+                Some((task, run))
+            }
+            _ => None,
         }
     }
 
     fn render(&self) -> Reply {
-        if !matches!(self.source.view, View::Standard) {
+        if self.current == 0
+            && let View::Outcome { task, success, .. } = self.source.view
+            && let Some((heading, body)) = self.source.text.split_once('\n')
+        {
+            // Preserve the entire objective as a separate label. Page the
+            // actual result and read only the visible portion aloud.
+            let n = crate::ui::page_bytes(Card::Task, body, 185);
+            let state = if success { "finished" } else { "failed" };
+            let mut r = Reply::new(Card::Task, format!("{heading}\n{}", &body[..n]));
+            r.spoken = format!("Task {task} {state}. {}", body[..n].trim());
+            r.view = self.source.view.clone();
+            if let View::Outcome { more, .. } = &mut r.view {
+                *more = n < body.len();
+            }
+            return r;
+        }
+        if !matches!(self.source.view, View::Standard | View::Outcome { .. }) {
             return self.source.clone();
         }
         let at = self.starts[self.current];
@@ -92,7 +119,11 @@ impl Pages {
 
     fn response(&self) -> Reply {
         let mut r = self.render();
-        if matches!(r.view, View::Page { more: true, .. }) && !r.spoken.is_empty() {
+        if matches!(
+            r.view,
+            View::Page { more: true, .. } | View::Outcome { more: true, .. }
+        ) && !r.spoken.is_empty()
+        {
             r.spoken.push_str(" Say read more.");
         }
         r

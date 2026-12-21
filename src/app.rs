@@ -50,6 +50,7 @@ struct App {
     overlay: Overlay,
     overlay_changed: bool,
     until: Instant,
+    hold_result: Instant,
     refresh_output: Instant,
     recently_stopped: Instant,
     boot: Instant,
@@ -104,7 +105,15 @@ impl App {
         } else {
             seconds
         };
-        self.until = Instant::now() + Duration::from_secs(seconds as u64);
+        let now = Instant::now();
+        self.until = now + Duration::from_secs(seconds as u64);
+        // Sequential completions must be readable even with silent playback.
+        // Explicit user turns still replace the display immediately.
+        self.hold_result = if matches!(r.view, crate::harness::View::Outcome { .. }) {
+            now + Duration::from_secs((r.text.chars().count() as u64 / 24).clamp(3, 9))
+        } else {
+            now
+        };
         self.reply = (!r.text.is_empty()).then_some(r);
     }
     fn welcome(&mut self) {
@@ -115,7 +124,14 @@ impl App {
         if self.h.muted {
             self.show(Reply::silent(
                 Card::Microphone,
-                "Muted. Say “unmute” or click the orb.",
+                if self.h.profile().require_name {
+                    format!(
+                        "Muted. Say “{}, unmute” or click the orb.",
+                        self.h.profile().wake.as_deref().unwrap_or("Hey BurnOS")
+                    )
+                } else {
+                    "Muted. Say “unmute” or click the orb.".to_owned()
+                },
             ));
             return;
         }
@@ -129,6 +145,12 @@ impl App {
                 text: "You’re set up on this computer. Ask a question or tell me what you’d like to do.".into(),
                 spoken: speaker::HELLO.into(),
             });
+        } else if self.h.profile().require_name {
+            let name = self.h.profile().wake.as_deref().unwrap_or("Hey BurnOS");
+            self.show(Reply::silent(
+                Card::Voice,
+                format!("Start each request with “{name}”."),
+            ));
         } else {
             self.show(Reply::silent(Card::Caption, "Ready"));
         }
@@ -404,7 +426,13 @@ impl App {
                 .reply
                 .as_ref()
                 .is_some_and(|r| matches!(r.delivery, speaker::Delivery::Finish(..)));
-        if let Some(r) = self.h.poll_voice(self.voice.occupied() || reading) {
+        let now = Instant::now();
+        let showing_result =
+            self.reply.is_some() && (now < self.hold_result || now < self.recently_stopped);
+        if let Some(r) = self
+            .h
+            .poll_voice(self.voice.occupied() || reading || showing_result)
+        {
             self.show(r)
         }
         if Instant::now() >= self.refresh_output
@@ -459,7 +487,7 @@ impl App {
         State {
             speaking,
             muted,
-            waiting: !self.h.awake,
+            waiting: !self.h.awake || (self.h.profile().require_name && !self.h.dictating),
             dictating: self.h.dictating,
             stopped: Instant::now() < self.recently_stopped,
             working: self.h.busy(),
@@ -509,6 +537,9 @@ pub fn run(options: Launch) -> Result<()> {
     }
     let mut window = Window::open(h.profile().location)?;
     let voice = Voice::start(assets, h.profile(), !testing);
+    if !testing {
+        h.index_applications();
+    }
     let mut painter = Painter::new()?;
     let mut app = App {
         h,
@@ -517,6 +548,7 @@ pub fn run(options: Launch) -> Result<()> {
         overlay: Overlay::Hidden,
         overlay_changed: false,
         until: boot,
+        hold_result: boot,
         refresh_output: boot,
         recently_stopped: boot,
         active: boot,

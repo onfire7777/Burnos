@@ -6,6 +6,7 @@ mod assignment;
 pub(super) use assignment::{Team, literal_read};
 mod desktop;
 mod project;
+mod requests;
 #[derive(Clone, Debug)]
 pub(super) enum Missing {
     Program {
@@ -189,7 +190,7 @@ impl Harness {
             | I::Read
             | I::Terminal
             | I::Output
-            | I::Watch => return self.project_goal(p, plain),
+            | I::Watch => return self.project_goal(p.intent, p.target.as_deref(), plain),
             I::Tasks | I::Explain | I::Result | I::Usage => {
                 let id = target.and_then(number);
                 if p.intent == I::Usage

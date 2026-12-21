@@ -51,6 +51,85 @@ fn subject(statement: &str) -> Option<String> {
 }
 
 impl Harness {
+    /// Resolve scoped retrospective questions only from visible user turns.
+    /// An assistant's first-person wording is never evidence about the user.
+    pub(in crate::harness) fn topic_follow_up(&mut self, line: &str) -> Option<Reply> {
+        let line = commands::polite(line);
+        let line = line
+            .strip_suffix(" lately")
+            .or_else(|| line.strip_suffix(" recently"))
+            .unwrap_or(line);
+        let predicates: &[&str] = match line {
+            "what have i been thinking about"
+            | "what was i thinking about"
+            | "what did i say i was thinking about"
+            | "what did i tell you i was thinking about" => &[
+                "ive been thinking about ",
+                "i have been thinking about ",
+                "i was thinking about ",
+                "im thinking about ",
+                "i am thinking about ",
+            ],
+            "what have i been reading about" | "what was i reading about" => &[
+                "ive been reading about ",
+                "i have been reading about ",
+                "i was reading about ",
+                "im reading about ",
+            ],
+            "what have i been working on" | "what was i working on" => &[
+                "ive been working on ",
+                "i have been working on ",
+                "i was working on ",
+                "im working on ",
+            ],
+            _ => return None,
+        };
+        let answer = self.profile().recent_chat().iter().rev().find_map(|turn| {
+            if !declarative(&turn.request)
+                || turn.request.len() > 340
+                || turn.request.ends_with('…')
+            {
+                return None;
+            }
+            let request = normal(&turn.request);
+            let request = request.strip_prefix("actually ").unwrap_or(&request);
+            let prefix = predicates
+                .iter()
+                .find(|prefix| request.starts_with(**prefix))?;
+            let tail = request.strip_prefix(prefix)?;
+            let tail = tail
+                .strip_suffix(" lately")
+                .or_else(|| tail.strip_suffix(" recently"))
+                .unwrap_or(tail);
+            if tail.is_empty()
+                || tail.contains(['.', '!', '?', ':', '"'])
+                || tail.split_whitespace().any(|w| {
+                    matches!(
+                        w,
+                        "i" | "we"
+                            | "my"
+                            | "im"
+                            | "ive"
+                            | "you"
+                            | "your"
+                            | "not"
+                            | "instead"
+                            | "but"
+                    )
+                })
+            {
+                return None;
+            }
+            Some(format!("You mentioned {tail}."))
+        });
+        if let Some(answer) = answer {
+            self.memory.sources = vec!["You said this in our current conversation.".into()];
+            Some(Reply::new(Card::Memory, answer))
+        } else {
+            None
+        }
+    }
+
     pub(in crate::harness) fn name_follow_up(&mut self, line: &str) -> Result<Option<Reply>> {
         if !follow_up(line) {
             return Ok(None);
@@ -128,6 +207,43 @@ mod tests {
             answer: answer.into(),
             ..Default::default()
         });
+    }
+
+    #[test]
+    fn topic_recall_answers_the_speaker_instead_of_impersonating_them() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(&dir, dir.join("none"), None, Desktop::new(Detached, true))?;
+        h.data().memory_on = false;
+        add(
+            &mut h,
+            "I've been thinking about telescopes lately.",
+            "What would you like to see?",
+        );
+        add(&mut h, "Give me a second.", "All right.");
+        add(
+            &mut h,
+            "Are you following?",
+            "I've been thinking about sailing.",
+        );
+        let r = h.hear("What have I been thinking about?");
+        assert!(
+            r.spoken.contains("telescopes")
+                && r.spoken.starts_with("You")
+                && !r.spoken.contains("I've"),
+            "{r:?}"
+        );
+        assert!(
+            h.hear("Show sources.")
+                .text
+                .contains("current conversation")
+        );
+        assert!(h.profile().jobs.is_empty());
+        h.hear("New conversation.");
+        let r = h.hear("What was I thinking about?");
+        assert!(!r.text.contains("telescopes") && !r.text.contains("sailing"));
+        drop(h);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

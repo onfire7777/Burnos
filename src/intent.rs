@@ -221,13 +221,10 @@ impl Router {
     pub(crate) fn speech(&self, raw: &str, wake: Option<&str>, awake: bool) -> Option<Prediction> {
         use crate::commands;
         let normalized = crate::tools::normal(raw);
-        let bare = commands::name_prefix(&normalized, wake.unwrap_or("hey burnos")).or_else(|| {
-            (wake.is_none() || wake == Some("hey burnos"))
-                .then(|| commands::name_prefix(&normalized, "hey burn os"))
-                .flatten()
-        });
+        let bare = commands::address(&normalized, wake);
         let line = bare.unwrap_or(&normalized);
         if line.is_empty()
+            || commands::urgent_stop(line)
             || !awake && wake.is_some() && bare.is_none()
             || commands::mute(line)
             || commands::unmute(line)

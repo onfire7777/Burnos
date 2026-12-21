@@ -160,6 +160,7 @@ enum Action {
     },
     UseCloud(providers::Choice),
     MemoryBrief(crate::memory::Hit, String),
+    CloseApp(crate::platform::applications::Running),
     FocusApp(String, Option<controls::Inspect>),
     FillField(crate::desktop::Proposal, String),
     Team(Box<decision::Team>),
@@ -448,9 +449,19 @@ impl Harness {
         }
     }
 
+    // A saved attempt may predate today's validation. Keep its history,
+    // but never invite or start a replay of an unsupported voice goal.
+    fn needs_clear_goal(job: &Job) -> bool {
+        job.role == Role::Agent
+            && job.goal_driven
+            && (crate::speech::script_mismatch(&job.goal)
+                || commands::unspecified_goal(&normal(&job.goal)))
+    }
+
     fn job_state(job: &Job) -> &str {
         match job.status {
             Status::Running | Status::Review | Status::Waiting | Status::Applying => &job.progress,
+            Status::Paused if Self::needs_clear_goal(job) => "Needs a clear goal",
             Status::Paused => "Paused",
             Status::Cancelled => "Stopped",
             Status::Finished => "Finished",
@@ -577,6 +588,9 @@ impl Harness {
         self.start(job, program, context)
     }
     fn start(&mut self, mut job: Job, program: Option<Program>, context: String) -> Result<Reply> {
+        if Self::needs_clear_goal(&job) {
+            return Err("I need a clear goal. Please say what you want me to do.".into());
+        }
         if sensitive(&job.goal) || self.providers.contains_key(&job.goal) {
             return Err("That task may contain a credential. Please ask again without it.".into());
         }
@@ -783,17 +797,19 @@ impl Harness {
         if let Some(provider) = &job.provider {
             return Ok(match job.role {
                 Role::Talk => Reply::silent(Card::Caption, format!("Thinking · {provider}")),
-                _ => Reply::new(
-                    Card::Task,
-                    format!("Started cloud task {id} with {provider}."),
-                ),
+                _ => Self::started(&job, format!("Started cloud task {id} with {provider}.")),
             });
         }
         Ok(match job.role {
             Role::Talk => Reply::silent(Card::Caption, "Thinking"),
             Role::Terminal => self.watched(&job)?,
-            Role::Agent => Reply::new(Card::Task, format!("Started task {id}.")),
+            Role::Agent => Self::started(&job, format!("Started task {id}.")),
         })
+    }
+    fn started(job: &Job, message: String) -> Reply {
+        let mut r = Reply::new(Card::Task, message);
+        r.text.push_str(&format!("\n{}", clip(&job.goal, 120)));
+        r
     }
     fn record_evidence(job: &mut Job, mut trace: Vec<String>) {
         if let Some(skill) = &job.skill {
@@ -1300,6 +1316,9 @@ impl Harness {
             Action::PageSnapshot(rev) => self.reader.approved_snapshot(rev),
             Action::ReadPage(page) => self.reader.start(page, owner),
             Action::UsePage(action) => self.reader.act(action, owner),
+            Action::CloseApp(target) => {
+                self.launch(crate::platform::applications::Request::Close(target))
+            }
             Action::Visit(site) => self.launch(crate::platform::applications::Request::Visit(site)),
             Action::Clarify(_) => Err("A question cannot approve an action.".into()),
             Action::Directory(name) => self.make_directory(&name),
@@ -1707,8 +1726,35 @@ impl Harness {
             }
             "always on top" | "keep on top" => self.data().topmost = true,
             "disable always on top" => self.data().topmost = false,
+            "only respond when i say your name"
+            | "only listen when i say your name"
+            | "only respond when i say hey burnos"
+            | "only respond when i say hey burn os"
+            | "require your name every time"
+            | "require wake word every turn"
+            | "require my wake word every time"
+            | "require the wake word every time" => {
+                self.data().require_name = true;
+                self.store.save()?;
+                let name = self.profile().wake.as_deref().unwrap_or("Hey BurnOS");
+                return Ok(settings(format!(
+                    "Start each request with “{name}”. To switch back, say “{name}, listen normally”."
+                )));
+            }
+            "listen normally" | "resume open conversation" | "stop requiring my name"
+                if self.profile().require_name =>
+            {
+                self.data().require_name = false;
+                self.store.save()?;
+                return Ok(settings(if let Some(name) = &self.profile().wake {
+                    format!("Back to conversation. Say “{name}” after a pause.")
+                } else {
+                    "Open conversation is on.".into()
+                }));
+            }
             "disable wake word" | "turn off wake word" => {
                 self.data().wake = None;
+                self.data().require_name = false;
                 self.awake = true;
             }
             "turn off the microphone" | "turn off microphone" | "close microphone" => {
@@ -1974,6 +2020,15 @@ impl Harness {
         Ok(None)
     }
     pub fn hear(&mut self, raw: &str) -> Reply {
+        if !self.dictating
+            && !commands::accepts_turn(
+                &normal(raw),
+                self.profile().wake.as_deref(),
+                self.profile().require_name,
+            )
+        {
+            return Reply::quiet();
+        }
         let decision = self
             .replay_router
             .get_or_init(|| crate::intent::Router::installed(&self.replay_models))
@@ -1988,6 +2043,15 @@ impl Harness {
         decision: Option<&crate::intent::Prediction>,
     ) -> Reply {
         let line = normal(raw);
+        if !self.dictating
+            && !commands::accepts_turn(
+                &line,
+                self.profile().wake.as_deref(),
+                self.profile().require_name,
+            )
+        {
+            return Reply::quiet();
+        }
         if !line.is_empty() {
             self.question.take();
         }
@@ -2036,7 +2100,7 @@ impl Harness {
             && reply.card != Card::Error
             && !self.applications.busy()
         {
-            self.applications.clear();
+            self.applications.dismiss_page();
         }
         if !line.is_empty()
             && !matches!(reply.view, View::Controls(_))
@@ -2079,15 +2143,12 @@ impl Harness {
             return Ok(self.hard_stop());
         }
         let wake = self.profile().wake.clone();
-        let prefix =
-            commands::name_prefix(line, wake.as_deref().unwrap_or("hey burnos")).or_else(|| {
-                if wake.is_none() || wake.as_deref() == Some("hey burnos") {
-                    commands::name_prefix(line, "hey burn os")
-                } else {
-                    None
-                }
-            });
+        let prefix = commands::address(line, wake.as_deref());
         let control = prefix.unwrap_or(line);
+        if matches!(control, "emergency stop" | "stop everything" | "force stop") && !self.dictating
+        {
+            return Ok(self.hard_stop());
+        }
         if prefix.is_some() && !self.dictating && !self.muted {
             self.awake = true;
         }
@@ -2166,7 +2227,14 @@ impl Harness {
         if prefix.is_some() {
             self.awake = true;
             if control.is_empty() {
-                return Ok(Reply::new(Card::Voice, "Listening."));
+                return Ok(Reply::new(
+                    Card::Voice,
+                    if self.profile().require_name {
+                        "Say my name and your request together."
+                    } else {
+                        "Listening."
+                    },
+                ));
             }
             line = control;
         }
@@ -2178,6 +2246,9 @@ impl Harness {
                 Card::Credential,
                 "Please keep credentials out of speech.",
             ));
+        }
+        if commands::urgent_stop(line) {
+            return Ok(self.stop_focus());
         }
         if let Some(reply) = self.navigate(line)? {
             self.replaying = true;
@@ -2293,10 +2364,7 @@ impl Harness {
         ) {
             return Ok(Reply::new(Card::Voice, "I can hear you."));
         }
-        if matches!(
-            line,
-            "stop" | "stop that" | "cancel everything" | "stop all tasks"
-        ) {
+        if matches!(line, "cancel everything" | "stop all tasks") {
             return Ok(self.hard_stop());
         }
         if matches!(line, "cancel" | "never mind" | "nevermind") {
@@ -2371,6 +2439,9 @@ impl Harness {
         if let Some(reply) = self.voice_preference(line, raw)? {
             return Ok(reply);
         }
+        if let Some(answer) = self.topic_follow_up(line) {
+            return Ok(answer);
+        }
         if let Some(answer) = self.name_follow_up(line)? {
             return Ok(answer);
         }
@@ -2405,6 +2476,15 @@ impl Harness {
         }
         if let Some(r) = self.model_command(line)? {
             return Ok(r);
+        }
+        if crate::speech::script_mismatch(line) {
+            return Ok(Reply::new(
+                Card::Voice,
+                "I didn't catch that. Could you say it again in English?",
+            ));
+        }
+        if commands::unspecified_goal(line) {
+            return Ok(Reply::new(Card::Caption, "What would you like me to do?"));
         }
         if let Some(r) = self.past_command(line)? {
             return Ok(r);
@@ -2442,6 +2522,12 @@ impl Harness {
             return Ok(r);
         }
         if let Some(r) = self.tasks(task_line, raw)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.app_scope(line)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.project_request(line, question, decision)? {
             return Ok(r);
         }
         // Names, secrets, choices, task references and named parameters
@@ -2893,6 +2979,197 @@ mod tests {
         let words = h.pending.as_ref().unwrap().words.clone();
         h.hear(&words)
     }
+    #[test]
+    fn another_assistant_cannot_start_a_task_or_dismiss_a_real_review() {
+        run(|h, _| {
+            model_review(h,r#"{"name":"clarify","arguments":{"question":"Which file?","choices":["notes.md","report.txt"]}}"#).unwrap();
+            let words = h.pending.as_ref().unwrap().words.clone();
+            for line in [
+                "Hey Skydive, open Discord.",
+                "Skydive, I'm talking to you.",
+                "Hey Siri, read my messages.",
+            ] {
+                let r = h.hear(line);
+                assert!(r.spoken.is_empty() && r.text.is_empty(), "{r:?}");
+                assert!(
+                    h.has_pending()
+                        && h.pending.as_ref().unwrap().words == words
+                        && h.profile().jobs.len() == 1
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn require_a_name_for_each_turn_preserves_an_active_review_and_persists() {
+        let dir = fixture();
+        let fake = Fake::default();
+        {
+            let mut h = open(&dir, fake.clone());
+            let ack = h.hear("Only respond when I say your name.");
+            assert!(
+                ack.card == Card::Settings && ack.spoken.contains("Hey BurnOS"),
+                "{ack:?}"
+            );
+            assert!(h.profile().jobs.is_empty());
+        }
+        let mut h = open(&dir, fake.clone());
+        for s in [
+            "Hey what's up?",
+            "Show models",
+            "start an agent to organize this",
+            "open settings",
+            "unmute",
+            "type hello",
+        ] {
+            let r = h.hear(s);
+            assert!(
+                r.text.is_empty() && h.profile().jobs.is_empty(),
+                "{s} {r:?}"
+            );
+        }
+        let r = h.hear("Hey Burn OS, set volume to fifty.");
+        assert_eq!(r.card, Card::Volume);
+        h.hear("Set volume to thirty");
+        assert_eq!(h.profile().volume, 50);
+        let r = h.hear("Hey BurnOS, type hello");
+        assert_eq!(r.card, Card::Approval, "{r:?}");
+        let token = h.pending.as_ref().unwrap().words.clone();
+        for s in [
+            token.as_str(),
+            "which file",
+            "how's it going?",
+            "okay, Skydive, stop.",
+        ] {
+            assert!(h.hear(s).text.is_empty() && h.has_pending() && fake.0.borrow().is_empty());
+        }
+        let r = h.hear("No, no, no, stop!");
+        assert!(!h.has_pending() && !r.text.is_empty());
+        h.hear("Hey BurnOS, listen normally");
+        h.hear("Set volume to thirty.");
+        assert_eq!(h.profile().volume, 30);
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn custom_name_survives_turn_gating() {
+        run(|h, _| {
+            h.hear("set wake word to Aurora");
+            let ack = h.hear("Require the wake word every time");
+            assert!(
+                ack.card == Card::Settings && ack.spoken.to_lowercase().contains("aurora"),
+                "{ack:?}"
+            );
+            assert!(h.hear("Hey BurnOS, show settings").text.is_empty());
+            assert_eq!(h.hear("Aurora, show settings").card, Card::Settings);
+            assert!(h.hear("show settings").text.is_empty());
+            assert_eq!(h.hear("Aurora, disable wake word").card, Card::Settings);
+            assert_eq!(h.hear("show settings").card, Card::Settings);
+        });
+    }
+
+    #[test]
+    fn unclear_speech_never_commissions_a_worker() {
+        for utterance in [
+            "Can you do that for me?",
+            "Could you do it?",
+            "Хей, гуд морнинг.",
+            "Use agent модель ту.",
+        ] {
+            run(|h, _| {
+                let reply = h.hear(utterance);
+                assert!(
+                    h.profile().jobs.is_empty() && !h.has_pending(),
+                    "{utterance} {reply:?}"
+                );
+                assert!(
+                    !reply.spoken.is_empty() && reply.card != Card::Error,
+                    "{reply:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn a_question_explains_which_goal_is_waiting() {
+        run(|h, _| {
+            let r=model_review(h,r#"{"name":"clarify","arguments":{"question":"Which file?","choices":["notes.md","report.txt"]}}"#).unwrap();
+            assert!(r.text.contains("model request"), "{r:?}");
+            assert!(
+                matches!(r.view, View::Question{goal:Some(goal),..} if goal.contains("model request"))
+            );
+        });
+    }
+
+    #[test]
+    fn older_paused_tasks_without_a_supported_goal_are_never_replayed() {
+        run(|h, _| {
+            for (id, goal) in [
+                (11, "Can you do that for me?"),
+                (12, "Use agent модель ту."),
+                (13, "Хей, гуд морнинг."),
+            ] {
+                let mut task = Job::new(id, Role::Agent, goal);
+                task.goal_driven = true;
+                task.run = 1;
+                task.result = "Review closed. Resume the task for a fresh review.".into();
+                h.data().jobs.push(task);
+                for command in [
+                    format!("Show task {id}"),
+                    format!("Resume task {id}"),
+                    "Retry task".into(),
+                ] {
+                    let r = h.hear(&command);
+                    assert!(
+                        r.text.contains("clear goal") && !r.text.contains("fresh review"),
+                        "{command}: {r:?}"
+                    );
+                    assert!(!h.busy() && !h.has_pending());
+                    let saved = h.profile().jobs.last().unwrap();
+                    assert!(saved.status == Status::Paused && saved.run == 1 && saved.goal == goal);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn urgent_stop_during_review_is_not_a_new_goal_or_an_answer() {
+        run(|h, _| {
+            model_review(h,r#"{"name":"clarify","arguments":{"question":"Which file?","choices":["notes.md","report.txt"]}}"#).unwrap();
+            let r = h.hear("No, no, no, stop!");
+            assert!(
+                !h.has_pending()
+                    && h.profile().jobs.len() == 1
+                    && h.profile().jobs[0].status == Status::Cancelled,
+                "{r:?}"
+            );
+            assert!(
+                r.text.to_lowercase().contains("stop") || r.text.to_lowercase().contains("cancel")
+            );
+            assert!(h.profile().jobs[0].answers.is_empty());
+        });
+    }
+
+    #[test]
+    fn app_lifecycle_requests_never_turn_into_a_chat_confirmation() {
+        for utterance in [
+            "Close Activity Monitor.",
+            "Close it.",
+            "What app is frontmost?",
+            "What's the active app?",
+            "Which application is in front?",
+        ] {
+            run(|h, _| {
+                let r = h.hear(utterance);
+                assert!(
+                    h.profile().jobs.is_empty() && !h.talking(),
+                    "{utterance} {r:?}"
+                );
+            });
+        }
+    }
+
     #[test]
     fn clarify_is_one_attempt_of_one_job_and_a_choice_is_never_approval() {
         run(|h, _| {

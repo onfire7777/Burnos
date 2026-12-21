@@ -15,15 +15,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 // Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
 // accept a new manifest automatically. The tool has no update or bypass switch.
-const LOCK: &str = "37c14b1f5f1196eefb7dad6b3b274f9cf96e7acbd84ec33b12c3a768401cd7ce";
+const LOCK: &str = "4b0e8c38e416812e079376576ef71e1d733413a94c77afb938e563a71166aea9";
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
-        "8da79012801aa1f59aa6f2e1015010164434fac8f4d85b5ea87256032da44b0e",
+        "6ca933255ced59308445ee14d75bec1951bcc35868609744e1ccf832b9a1a31e",
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "fccc0807ddb8e1425712111d5b5b64fb96aec0bcdb4cc35d9242e6f87d71b8d1",
+        "9507912eb8d99fcc585dfaa6e3c9608c55e80679cac159e533f034218de93dca",
     ),
 ];
 

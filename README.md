@@ -31,7 +31,7 @@ Allow microphone access and tell the orb what you want to do. [Local intent pred
 | “Open settings” · “Set volume to fifty” | Change the local voice or orb and see the result. |
 | “Show text fields” · “Focus field two” · “Type blue sky” | [Choose an editor by voice](docs/v2/DESKTOP.md#choose-a-field). Review the field and the text separately. |
 | “Show controls” · “Click control two” | [Choose a button by voice](docs/v2/DESKTOP.md). Review the exact match in the current window. |
-| “Open Discord” · “Show apps” | [Open an installed app](docs/v2/DESKTOP.md#open-an-app) by name or choose from the orb. |
+| “Open Safari for me” · “What app is frontmost?” · “Close it” | [Use an app by name](docs/v2/DESKTOP.md#open-an-app) and check which app is in front. |
 | “Add to my plan count the files” · “Work on item one” | [Organize a project by voice](docs/v2/TASKS.md#make-a-plan-by-voice), review the local agent launch, then ask for the result. |
 | “Open a new tab” · “Find on this page” | Use [browser shortcuts](docs/v2/DESKTOP.md#browser-shortcuts) in the foreground browser. |
 | “Show page controls on www dot iana dot org” · “Read page control one” | [Inspect the static page](docs/v2/DESKTOP.md#page-controls) and follow an enabled link after reviewing the address. |

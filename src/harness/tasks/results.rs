@@ -6,6 +6,38 @@ impl Harness {
     pub(super) fn result_command(&mut self, line: &str) -> Result<Option<Reply>> {
         if matches!(
             line,
+            "why did it fail"
+                | "why did that fail"
+                | "what went wrong"
+                | "explain that result"
+                | "what does that result mean"
+        ) && !self.has_pending()
+            && let Some((id, run)) = self.readback.as_ref().and_then(|p| p.result_attempt())
+        {
+            let Some(job) = self.profile().jobs.iter().find(|j| {
+                j.id == id
+                    && j.run == run
+                    && j.role == Role::Agent
+                    && matches!(j.status, Status::Finished | Status::Failed)
+            }) else {
+                return Ok(Some(Reply::new(
+                    Card::Task,
+                    "That task has changed. Which task should I explain?",
+                )));
+            };
+            let question = if line.contains("fail") || line == "what went wrong" {
+                if job.status == Status::Failed {
+                    "Why did this task fail? Use the reason in its output."
+                } else {
+                    "Did the result report a failure? Explain only what the output says went wrong."
+                }
+            } else {
+                "What does the task result mean?"
+            };
+            return self.explain_results(&[id], question).map(Some);
+        }
+        if matches!(
+            line,
             "summarize both results"
                 | "summarise both results"
                 | "summarize their results"

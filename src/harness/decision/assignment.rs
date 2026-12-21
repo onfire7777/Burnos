@@ -20,6 +20,8 @@ impl LocalRead {
     ) -> Result<String> {
         let answer = match self {
             Self::List => tools::list(root, cwd)?,
+            Self::CountMatches(text) => tools::count_matches(root, cwd, text, cancel)?,
+            Self::PackageVersion(manifest) => manifest.read_version(root, cwd)?,
             Self::Find(text) => tools::search(root, cwd, text, cancel)?,
             Self::Read(file) => tools::read(root, &cwd.join(tools::file_name(file)))?,
             Self::Count => {

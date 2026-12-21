@@ -24,9 +24,15 @@ The first Rust build ended phrases after 300 ms of low amplitude. With Silero, 3
 
 Simulated playback uncovered a second problem. An abrupt cutoff could reopen the detector on the speaker’s own tail. After a 120 ms playback guard, the detector now checks up to five additional 32 ms steps for residual echo. The test admitted 180 immediate replies and rejected 576 simulated cutoffs. In that first detector, loud echoes could obscure an interruption, especially at a return of 20% or more.
 
+## Sharing the room
+
+Open conversation is the default. “Only respond when I say your name” requires “Hey BurnOS” or your chosen wake phrase on each request. Include the phrase on a confirmation too. Say “Hey BurnOS, listen normally” to switch back. Safety controls like stopping or muting remain available. Dictation continues to accept literal text. Speech addressed directly to a different assistant such as “Hey Skydive” is ignored during normal conversation. Without a name or other cue, BurnOS cannot reliably tell whom you intended to address. Use microphone off for privacy.
+
 ## Talk over a reply
 
 While BurnOS is explaining something, say **“What is the capital of Japan?”** The speaker should stop and you should hear a new answer. The temporary answer uses your local chat model even if you selected cloud chat for ordinary turns. The indicator reads **Answering locally · Unsaved**. This is a single general question. For a follow-up about your conversation or memory, say **“Stop talking”**, wait for silence, then ask. This also works when checking a review card. **“Stop everything”** cancels work.
+
+**“No, no, no, stop”** interrupts a question and cancels that review when recognized. Watch for the acknowledgment. Cutting the sound takes less evidence than cancelling the review. A restricted second decode can recover a stop from an ambiguous short overlap. An alternate decode can never approve, answer a question or start work.
 
 [The player](../../src/voice/playback.rs) gives the input worker the actual volume-adjusted speaker samples. The callback only reads a generation number. [Rust echo cancellation](../../src/voice/echo.rs) runs [Sonora AEC3](https://github.com/dignifiedquire/sonora/tree/1632d47c1e77d0857f9145bd175134b348541e11/crates/sonora-aec3) on 4 ms blocks. It keeps the last 120 ms of raw input and searches up to 440 ms back in the render stream when the detector sees a possible interruption. A strong match on three of the four loudest frames suppresses the onset. When almost no speaker audio reaches the microphone, keep the original waveform after calibration. After the 120 ms playback guard, retain linear echo subtraction alone for up to 280 ms to avoid losing quiet words. With no reference the original detector and restricted stop vocabulary still work. Audio gaps and device changes discard the filter state.
 
@@ -38,13 +44,15 @@ A detected interruption can silence the player before transcription. Only a [rec
 
 | Measurement | Original | With reference |
 |---|---:|---:|
-| Interruptions detected | 36/144 | 142/144 |
+| Interruptions detected | 36/144 | 144/144 |
 | “Stop talking” exact | 18/72 | 69/72 |
-| “What is the capital of Japan?” exact | 12/72 | 68/72 |
+| “What is the capital of Japan?” exact | 12/72 | 69/72 |
 | Median detected cut from injected waveform start | 300 ms | 240 ms |
 | p95 / worst detected cut | 310 / 310 ms | 360 / 880 ms |
 
 The latency rows include only detected interruptions. The original missed 108 cases. The slowest cuts were late enough to lose words. These timings exclude physical sound output and browser or provider traffic.
+
+A separate 24-case replay mixed “No, no, no, stop” over a spoken task question. The earlier path accepted 6/24. The updated path cut 23/24 and recognized 21/24 cancellations. The median detected cut was 260 ms and the worst was 1,560 ms. The misses all involved a 270 ms playback return. These timings measure audio offsets in a simulation. Recognition and UI acknowledgment take additional time.
 
 Four synthetic voices reading command and confirmation text produced zero interruptions or fresh turns in 480 speaker-only trials with delays up to 400 ms, including distorted returns. A separate set of 576 abrupt clip cutoffs produced zero new turns. The first full filter dropped two of 180 quiet short replies just after playback. Switching to linear subtraction for the tail restored both. A separate end-to-end replay mixed the Japan question over a spoken review example. BurnOS transcribed it, answered “The capital of Japan is Tokyo.” and synthesized the response. The profile serialized identically before and after, and a dry-run check with Mnemosyne 1.7.0 found no matching memory. These are simulated rooms. Physical microphones, human voices, headphones, device drift, Bluetooth and Windows playback need separate runs.
 

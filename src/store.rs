@@ -60,6 +60,8 @@ pub enum FollowUp {
 /// original utterance are stored. A retry remains tied to this project.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) enum LocalRead {
+    CountMatches(String),
+    PackageVersion(crate::tools::Manifest),
     List,
     Count,
     Read(String),
@@ -263,6 +265,8 @@ pub struct Profile {
     pub pause_ms: u32,
     pub threshold: f32,
     pub wake: Option<String>,
+    /// Require an explicit address on every ordinary turn, even mid-review.
+    pub require_name: bool,
     pub size: u32,
     pub topmost: bool,
     pub presentation: Presentation,
@@ -305,6 +309,7 @@ impl Default for Profile {
             record_turns: true,
             suggest_skills: true,
             wake: None,
+            require_name: false,
             location: None,
             device: None,
             input_off: false,
@@ -343,22 +348,11 @@ impl Profile {
         self.context_offset = 0;
         Ok(())
     }
-    fn usable_start(&self) -> usize {
-        let turns = self.active_chat();
-        // Older builds sometimes got stuck repeating one answer to different
-        // questions. Leave the transcript intact but do not prime a new loop.
-        turns
-            .windows(2)
-            .rposition(|pair| same_answer(&pair[0].answer, &pair[1].answer))
-            .map_or(0, |i| i + 2)
-    }
     // Older local material eligible for a transient recap. Never reintroduce
     // an echo loop, anything outside the selected retention, or retired data.
     pub(crate) fn earlier_chat(&self) -> Vec<Dialogue> {
         let turns = self.active_chat();
-        let start = self
-            .usable_start()
-            .max(turns.len().saturating_sub(self.context_turns));
+        let start = turns.len().saturating_sub(self.context_turns);
         let end = self.context_offset.min(turns.len());
         if start >= end {
             return vec![];
@@ -370,17 +364,17 @@ impl Profile {
         let from = self
             .context_offset
             .min(turns.len())
-            .max(self.usable_start())
             .max(turns.len().saturating_sub(self.context_turns));
         self.model_dialogue(from, turns.len())
     }
     fn model_dialogue(&self, from: usize, to: usize) -> Vec<Dialogue> {
         use crate::tools::clip;
         let turns = self.active_chat();
+        let looped = mirror::looped(turns);
         turns[from..to]
             .iter()
             .enumerate()
-            .filter(|(i, d)| mirror::usable(d, &turns[..from + *i]))
+            .filter(|(i, d)| !looped[from + *i] && mirror::usable(d, &turns[..from + *i]))
             .map(|(_, d)| d)
             .map(|d| Dialogue {
                 request: clip(&d.request, 180),
@@ -673,6 +667,38 @@ mod tests {
         fs::remove_dir_all(dir)?;
         Ok(())
     }
+    #[test]
+    fn recurring_answers_do_not_erase_surrounding_facts_or_pollute_recap() {
+        let mut p = Profile::default();
+        for (q, a) in [
+            ("I like comet hunting.", "What equipment do you use?"),
+            ("Is Jupiter a planet?", "Yes."),
+            ("Is Saturn a planet?", "Yes."),
+            ("What am I holding?", "I can't see that."),
+            ("Where are we?", "Tell me a little more."),
+            ("Where is Pluto?", "I can't see that."),
+            ("Can you hear me?", "Tell me a little more."),
+            ("What size is Earth?", "I would need to look that up first."),
+            (
+                "What size is Mars?",
+                "I would need to look that up first now.",
+            ),
+            ("My telescope is named Lumi.", "What do you use it for?"),
+        ] {
+            p.remember_turn(Dialogue {
+                request: q.into(),
+                answer: a.into(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(p.history.len(), 10);
+        assert_eq!(p.recent_chat().len(), 4);
+        p.context_offset = 5;
+        assert_eq!(p.earlier_chat().len(), 3);
+        assert_eq!(p.recent_chat()[0].request, "My telescope is named Lumi.");
+        assert_eq!(p.history.len(), 10);
+    }
+
     #[test]
     fn context_rollover_preserves_archives_and_adjacent_windows() {
         let mut p = Profile::default();

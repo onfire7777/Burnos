@@ -15,6 +15,8 @@ Start with the included Qwen3 0.6B model for a quick local reply. If you already
 
 Use the numbers on the current page. Repeat “Show models” if the list is older than three minutes. A new utterance supersedes a pending selection. The orb remains available during a scan or model check. BurnOS holds one local decoder at a time to keep memory use bounded. Switching between larger weights can add latency. An already submitted task keeps its selection. Commands such as “List files” can bypass generation entirely.
 
+“Use agent model one” after “Show models” selects the built-in model for agent work. The card confirms that role even if it was already selected. A garbled response to the picker can leave the choices on screen and ask for the number again. It cannot supply a file choice on your behalf. Check the chat and agent labels separately when changing a single role.
+
 ## Bring a model
 
 BurnOS recognizes trusted, single-file **dense Qwen3 GGUF** weights in the `models` folder inside your [private profile](../GETTING_STARTED.md#local-model-data). On macOS the default is `~/Library/Application Support/BurnOS 2/models`. On Windows use `%LOCALAPPDATA%\BurnOS 2\models`. Use a plain name like `Qwen3-1.7B.gguf` with an ASCII letter or digit first. Spaces, hyphens, underscores and single periods are supported. Finish copying before requesting a scan. Keep weights immutable while BurnOS is using them.

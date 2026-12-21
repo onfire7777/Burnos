@@ -98,6 +98,49 @@ impl Painter {
 
     pub(super) fn panel(&self, reply: &Reply, scale: f32) -> Option<Surface> {
         match &reply.view {
+            View::Outcome {
+                task,
+                goal,
+                success,
+                more,
+                ..
+            } => {
+                let message = reply.text.split_once('\n')?.1;
+                let (label, accent) = if *success {
+                    ("Finished", MINT)
+                } else {
+                    ("Failed", AMBER)
+                };
+                let footer = if *more {
+                    "Say “Read more” or “Explain that result”"
+                } else if *success {
+                    "Say “Explain that result” or “Show tasks”"
+                } else {
+                    "Say “Why did it fail?” or “Show tasks”"
+                };
+                let available = W - EDGE * 2.;
+                let objective = wrap(self.face, goal, 15., available);
+                let rows = wrap(self.face, message, 16., available);
+                let mut s = self.sheet(
+                    scale,
+                    label,
+                    &format!("Task {task}"),
+                    accent,
+                    22. * objective.len() as f32 + 23. * rows.len() as f32 + 15.,
+                    footer,
+                );
+                let mut y = 68.;
+                for row in objective {
+                    draw(self.face, &mut s, &row, [EDGE, y], 15., ICE);
+                    y += 22.;
+                }
+                y += 9.;
+                for row in rows {
+                    draw(self.face, &mut s, &row, [EDGE, y], 16., WHITE);
+                    y += 23.;
+                }
+                Some(s)
+            }
             View::Context {
                 active,
                 usage,
@@ -342,12 +385,14 @@ impl Painter {
             }
             View::Question {
                 label,
+                goal,
                 text,
                 choices,
                 hint,
             } => {
                 let lines = wrap(self.face, text, 17., W - 2. * EDGE);
-                let y0 = lines.len() as f32 * 22. + 4.;
+                let lead = if goal.is_some() { 29. } else { 0. };
+                let y0 = lead + lines.len() as f32 * 22. + 4.;
                 let mut s = self.sheet(
                     scale,
                     "Question",
@@ -356,12 +401,16 @@ impl Painter {
                     y0 + choices.len() as f32 * 36. + 4.,
                     hint,
                 );
+                if let Some(goal) = goal {
+                    let summary = fit(self.face, goal, 15., W - 2. * EDGE);
+                    draw(self.face, &mut s, &summary, [EDGE, 64.], 15., ICE);
+                }
                 for (i, line) in lines.iter().enumerate() {
                     draw(
                         self.face,
                         &mut s,
                         line,
-                        [EDGE, 65. + 22. * i as f32],
+                        [EDGE, lead + 65. + 22. * i as f32],
                         17.,
                         WHITE,
                     );

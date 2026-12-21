@@ -44,6 +44,89 @@ pub(super) struct Ledger {
     watch: super::reformed::refill_watch::RefillWatch,
 }
 impl Ledger {
+    /// Preserve the model's numbering only when every proposed choice
+    /// has a source in this attempt. A prompt example is not a source.
+    pub fn grounded(&self, job: &super::Job, mut tool: Tool) -> Tool {
+        let Tool::Clarify { question, choices } = &mut tool else {
+            return tool;
+        };
+        let contains = |text: &str, phrase: &str| {
+            let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | '/' | '\\');
+            text.match_indices(phrase).any(|(i, s)| {
+                let rest = &text[i + s.len()..];
+                !text[..i].chars().next_back().is_some_and(part)
+                    && (rest.strip_prefix('.').is_some_and(|tail| {
+                        tail.is_empty() || tail.starts_with(char::is_whitespace)
+                    }) || !rest.chars().next().is_some_and(part))
+            })
+        };
+        let sourced = |value: &str| {
+            let value = value.trim();
+            !value.is_empty()
+                && value.len() <= 200
+                && (contains(&job.goal, value)
+                    || job
+                        .answers
+                        .iter()
+                        .any(|(_, answer)| contains(answer, value))
+                    || self
+                        .entries
+                        .iter()
+                        .any(|(_, ok, text)| *ok && contains(text, value)))
+        };
+        if choices.len() <= 4
+            && choices.iter().any(|item| match item {
+                serde_json::Value::String(s) => !sourced(s),
+                serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
+                    !sourced(&item.to_string())
+                }
+                _ => false,
+            })
+        {
+            // Removing a single option would silently reassign spoken numbers.
+            choices.clear();
+        }
+        static FILE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"[\p{L}\p{N}_/-][\p{L}\p{N}_./-]*\.[\p{L}][\p{L}\p{N}]{0,11}\b")
+                .expect("file name")
+        });
+        let asks_file = question.split_whitespace().any(|s| {
+            matches!(
+                s.trim_matches(|c: char| !c.is_alphabetic())
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "file" | "files" | "filename"
+            )
+        });
+        let no_file_context = asks_file
+            && choices.is_empty()
+            && self.entries.iter().all(|(_, ok, _)| !*ok)
+            && !FILE.is_match(&job.goal)
+            && !job.goal.to_lowercase().split_whitespace().any(|w| {
+                matches!(
+                    w,
+                    "file"
+                        | "files"
+                        | "filename"
+                        | "folder"
+                        | "directory"
+                        | "document"
+                        | "note"
+                        | "report"
+                        | "workspace"
+                        | "read"
+                        | "write"
+                        | "edit"
+                        | "project"
+                )
+            });
+        if FILE.find_iter(question).any(|m| !sourced(m.as_str())) || no_file_context {
+            *question = "What should I focus on for this task?".into();
+            choices.clear();
+        }
+        tool
+    }
+
     pub fn all_failed(&self) -> bool {
         !self.entries.is_empty() && self.entries.iter().all(|(_, ok, _)| !*ok)
     }
@@ -193,6 +276,39 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn choices_are_bound_to_speaker_and_successful_observations_in_this_attempt() {
+        let mut l = Ledger::default();
+        let job = super::super::Job::new(
+            1,
+            crate::store::Role::Agent,
+            "Read report.txt or a file I mentioned.",
+        );
+        let raw =
+            r#"{"tool":"clarify","question":"Which file?","choices":["notes.md","report.txt"]}"#;
+        let choices = |ledger: &Ledger| match ledger.grounded(&job, Tool::parse(raw).unwrap()) {
+            Tool::Clarify { choices, .. } => choices,
+            _ => unreachable!(),
+        };
+        l.entries.push(("read".into(), false, "no notes.md".into()));
+        l.entries
+            .push(("ls".into(), true, "other-notes.md\nnotes.md.bak".into()));
+        assert!(choices(&l).is_empty());
+        l.entries
+            .push(("ls".into(), true, "data\nnotes.md\nsrc".into()));
+        assert_eq!(
+            choices(&l),
+            vec![
+                serde_json::json!("notes.md"),
+                serde_json::json!("report.txt")
+            ]
+        );
+        let unsafe_name =
+            Tool::parse(r#"{"tool":"clarify","question":"Should I open forged.md?"}"#).unwrap();
+        assert!(
+            matches!(l.grounded(&job,unsafe_name),Tool::Clarify{question,..} if !question.contains("forged"))
+        );
+    }
     #[test]
     fn pressure_preserves_pairs_and_can_recover_the_original() {
         let mut ledger = Ledger::default();

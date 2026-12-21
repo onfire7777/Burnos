@@ -214,6 +214,9 @@ impl Harness {
             self.stop_chat()?;
             self.session.clear();
         }
+        let unchanged = (target == UseFor::Agents || old.0 == choice)
+            && (target == UseFor::Chat || old.1 == choice)
+            && !self.providers.active();
         let p = self.data();
         if target != UseFor::Agents {
             p.chat_model = choice.clone()
@@ -232,7 +235,34 @@ impl Harness {
         } else {
             format!("model {number}")
         };
-        status.spoken = format!("I'll use {name} for {}.", target.label());
+        let state = if unchanged {
+            "Already selected"
+        } else {
+            "Selected"
+        };
+        let notice = format!(
+            "{state} · {number}. {} for {}",
+            choice.label(),
+            target.label()
+        );
+        if let View::Facts { rows, .. } = &mut status.view {
+            rows.insert(
+                0,
+                (
+                    state,
+                    format!("{}. {} · {}", number, choice.label(), target.label()),
+                ),
+            );
+        }
+        status.text = format!("{notice}\n{}", status.text);
+        status.spoken = if unchanged {
+            format!(
+                "Model {number} is already selected for {}. That's {name}.",
+                target.label()
+            )
+        } else {
+            format!("I'll use {name} for {}.", target.label())
+        };
         Ok(status)
     }
 
@@ -282,6 +312,14 @@ impl Harness {
             | "list local models"
             | "show my models"
             | "change model"
+            | "change the model"
+            | "switch model"
+            | "switch the model"
+            | "switch models"
+            | "switch agent model"
+            | "switch the agent model"
+            | "switch chat model"
+            | "switch the chat model"
             | "change models"
             | "which models are available"
             | "what models are available" => {
@@ -329,6 +367,18 @@ impl Harness {
                     .map(Some);
             }
             _ => {}
+        }
+        // Keep malformed picker replies local. Never dispatch a model
+        // selection to an agent, or guess a file from garbled speech.
+        if self.picker.require_list().is_ok()
+            && ["use agent ", "use chat ", "set agent ", "switch to agent "]
+                .iter()
+                .any(|p| line.starts_with(p))
+            && crate::speech::script_mismatch(line)
+        {
+            let mut choices = self.picker.page(&self.store.data);
+            choices.spoken = "I didn't catch the model number. Say use agent model, or use chat model, then the number.".into();
+            return Ok(Some(choices));
         }
         let Some((target, word)) = parse_choice(line) else {
             return Ok(None);
@@ -398,6 +448,27 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         r
+    }
+
+    #[test]
+    fn model_followups_stay_in_the_picker_and_acknowledge_an_unchanged_choice() -> Result<()> {
+        let dir = fixture();
+        let mut h = open(&dir);
+        assert_eq!(say(&mut h, "Switch the model").card, Card::Models);
+        let r = h.hear("Use agent модель ту.");
+        assert_eq!(r.card, Card::Models, "{r:?}");
+        assert!(h.profile().jobs.is_empty());
+        assert!(h.profile().agent_model == Selection::BuiltIn);
+        let r = h.hear("Use agent model one.");
+        assert_eq!(r.card, Card::Models, "{r:?}");
+        assert!(
+            r.text.contains("1") && r.text.contains("Built-in") && r.spoken.contains("already"),
+            "{r:?}"
+        );
+        assert!(matches!(r.view, View::Facts { .. }));
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

@@ -4,6 +4,8 @@ use super::*;
 use std::collections::VecDeque;
 
 const HOLD: Duration = Duration::from_secs(30);
+// A clarification alone can last 60 s. No authority is retained by a result.
+const RESULT_HOLD: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub(super) struct Waiting {
@@ -45,14 +47,26 @@ impl Harness {
                 self.apply_event(event)?;
                 return Ok(None);
             }
-            Event::Done { id, run, .. } if occupied || self.has_pending() => {
+            Event::Done { id, run, .. }
+                if (occupied || self.has_pending())
+                    && self.available_for_review()
+                    && self.profile().jobs.iter().any(|j| {
+                        (j.id, j.run) == (*id, *run)
+                            && j.status == Status::Running
+                            && j.role != Role::Talk
+                    }) =>
+            {
                 notice = Some((*id, *run));
             }
             _ => {}
         }
         let response = self.apply_event(event)?;
-        if let (Some((id, run)), Some(r)) = (notice, &response)
-            && matches!(r.card, Card::Task | Card::Terminal)
+        // apply_event suppresses immediate delivery during an approval.
+        // Keep the completed attempt even when it returned no visible card.
+        if let Some((id, run)) = notice
+            && response
+                .as_ref()
+                .is_none_or(|r| matches!(r.card, Card::Task | Card::Terminal))
         {
             // Keep only identifiers, never a second copy of the output.
             let q = &mut self.waiting.finished;
@@ -105,7 +119,7 @@ impl Harness {
         }
         while let Some((at, epoch, id, run)) = self.waiting.finished.pop_front() {
             if epoch == self.speech_epoch
-                && at.elapsed() < HOLD
+                && at.elapsed() < RESULT_HOLD
                 && let Some(j) = self.profile().jobs.iter().find(|j| {
                     (j.id, j.run) == (id, run)
                         && matches!(j.status, Status::Finished | Status::Failed)
@@ -130,6 +144,20 @@ impl Harness {
         };
         let mut r = Reply::new(card, format!("Task {} {}. {}", job.id, state, job.result));
         r.spoken = clip(&r.text, 185);
+        if job.role == Role::Agent {
+            let goal = clip(
+                &job.goal.split_whitespace().collect::<Vec<_>>().join(" "),
+                88,
+            );
+            r.text = format!("Task {} {state}. {goal}\n{}", job.id, job.result);
+            r.view = View::Outcome {
+                task: job.id,
+                run: job.run,
+                goal,
+                success: job.status == Status::Finished,
+                more: false,
+            };
+        }
         r
     }
 }
@@ -232,6 +260,127 @@ mod tests {
             assert!(h.poll().unwrap().text.contains("Inspection complete."));
             assert!(h.poll().is_none());
         })
+    }
+
+    #[test]
+    fn pending_review_cannot_hide_a_completed_or_failed_task() {
+        fixture(|h| {
+            h.hear("Start an agent to draft a note");
+            h.hear("Start an agent to inspect the project");
+            h.hear("Start an agent to compare the versions");
+            h.tx.send(review(1)).unwrap();
+            assert_eq!(h.poll().unwrap().card, Card::Approval);
+            h.tx.send(done(2, "Two files checked.")).unwrap();
+            let mut failed = done(3, "No version file.");
+            if let Event::Done { success, .. } = &mut failed {
+                *success = false;
+            }
+            h.tx.send(failed).unwrap();
+            assert!(h.poll().is_none() && h.has_pending());
+            assert!(h.poll().is_none() && h.has_pending());
+            h.hear("Cancel");
+            let ok = h.poll().expect("report the successful task");
+            assert!(
+                ok.text.contains("Task 2 finished")
+                    && ok.text.contains("inspect the project")
+                    && ok.text.contains("Two files checked."),
+                "{ok:?}"
+            );
+            let failed = h.poll().expect("report the failed task");
+            assert!(
+                failed.text.contains("Task 3 failed")
+                    && failed.text.contains("compare the versions")
+                    && failed.text.contains("No version file."),
+                "{failed:?}"
+            );
+            assert!(h.poll().is_none());
+        });
+    }
+
+    #[test]
+    fn stopping_a_review_preserves_an_unrelated_waiting_result() {
+        fixture(|h| {
+            h.hear("Start an agent to draft a note");
+            h.hear("Start an agent to inspect a project");
+            h.tx.send(review(1)).unwrap();
+            assert_eq!(h.poll().unwrap().card, Card::Approval);
+            h.tx.send(done(2, "Two files.")).unwrap();
+            assert!(h.poll().is_none());
+            let r = h.interrupt(crate::voice::Interruption::Stop);
+            assert_eq!(r.text, "Task 1 cancelled.");
+            assert!(r.spoken.is_empty() && !h.has_pending());
+            assert!(matches!(
+                h.poll().unwrap().view,
+                View::Outcome {
+                    task: 2,
+                    success: true,
+                    ..
+                }
+            ));
+            assert!(!h.workspace.join("draft.txt").exists());
+        });
+    }
+
+    #[test]
+    fn why_it_failed_follows_only_the_displayed_attempt() {
+        fixture(|h| {
+            h.hear("Start an agent to inspect a project");
+            let mut event = done(1, "The tests failed because the file was missing.");
+            if let Event::Done { success, .. } = &mut event {
+                *success = false;
+            }
+            h.tx.send(event).unwrap();
+            let r = h.poll().unwrap();
+            assert!(
+                matches!(
+                    r.view,
+                    View::Outcome {
+                        task: 1,
+                        run: 1,
+                        success: false,
+                        ..
+                    }
+                ),
+                "{r:?}"
+            );
+            let follow = h.hear("Why did it fail?");
+            assert_eq!(follow.card, Card::Task, "{follow:?}");
+            let j = h.profile().jobs.last().unwrap();
+            assert_eq!(j.result_inputs, [(1, 1)]);
+            assert!(j.provider.is_none() && !j.goal_driven);
+            h.hard_stop();
+            h.hear("Show models");
+            assert_ne!(h.hear("Why did it fail?").card, Card::Task);
+        });
+    }
+
+    #[test]
+    fn long_task_notice_speaks_the_result_without_parroting_the_goal() {
+        fixture(|h| {
+            h.hear(
+                "Start an agent to inspect the project for unexpected dependencies and review it",
+            );
+            h.tx.send(done(
+                1,
+                &format!(
+                    "No unexpected dependencies. {}",
+                    "A version is pinned. ".repeat(50)
+                ),
+            ))
+            .unwrap();
+            let r = h.poll().unwrap();
+            assert!(
+                r.text.contains("inspect the project")
+                    && r.text.contains("No unexpected dependencies."),
+                "{r:?}"
+            );
+            assert!(
+                !r.spoken.contains("inspect the project")
+                    && r.spoken.contains("No unexpected dependencies."),
+                "{r:?}"
+            );
+            assert!(h.hear("Read more").text.contains("A version is pinned"));
+        });
     }
 
     #[test]

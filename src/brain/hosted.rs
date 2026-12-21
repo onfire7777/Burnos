@@ -91,5 +91,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
         trace.push(format!("Local result only. {tool:?}"));
         return Ok(Outcome::Reply(result));
     }
-    Ok(Outcome::Review(tool))
+    Ok(Outcome::Review(
+        evidence::Ledger::default().grounded(&req.job, tool),
+    ))
 }

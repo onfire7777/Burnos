@@ -10,6 +10,8 @@ Start talking as soon as the orb is listening. Local speech, intent prediction a
 | “I need to adjust some preferences.” | The settings card above the orb. |
 | “Let me know what branch we're currently on.” | A review of `git branch --show-current` with the project and terminal. |
 | “Can you run through the tests to see if anything breaks?” | A project-specific command to review. In an empty or mixed folder BurnOS can ask which tools to use. Answer with a language or “the first one”. |
+| “Search my files for TODO and count them” | A local worker counts case-insensitive, non-overlapping text matches and files in the selected folder. It skips hidden paths, links, binary files, `node_modules` and `target`. A depth, entry or byte limit produces a partial count. |
+| “Look inside Cargo.toml and tell me the package version” | A local worker checks that file's own package version. It also understands `package.json` and `pyproject.toml`. It never follows an inherited version outside the selected manifest. |
 | “Can you get another agent to list the files?” | A separate worker in the selected workspace. Its answer comes from the actual directory listing. |
 | “Have one agent list the files and another count the files.” | Check both inferred assignments. Approval starts two local jobs. Each has its own result. |
 | “Can you get cat up in an interactive terminal for me?” | On a Mac, review the resolved executable and folder. Ask what is on its screen or send a reviewed reply. |

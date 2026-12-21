@@ -246,7 +246,12 @@ impl Harness {
                         self.watched(job)
                     };
                 }
-                let data = if action == "review" {
+                let data = if job.status == Status::Paused
+                    && Self::needs_clear_goal(job)
+                    && action != "review"
+                {
+                    "Please say what you want me to do.".into()
+                } else if action == "review" {
                     if job.evidence.is_empty() {
                         "No evidence recorded yet.".to_owned()
                     } else {
@@ -269,6 +274,14 @@ impl Harness {
                         "The previous outcome is uncertain. Check it before starting a new task."
                             .into(),
                     );
+                }
+                if Self::needs_clear_goal(job) {
+                    return Ok(Reply::new(
+                        Card::Task,
+                        format!(
+                            "I didn't restart task {id}. I need a clear goal. What would you like me to do?"
+                        ),
+                    ));
                 }
                 if let Some(skill) = job.skill.clone() {
                     return self.review_saved_skill(skill, &job.goal.clone());

@@ -73,6 +73,7 @@ struct Ears {
     threshold: f32,
     pause: u32,
     wake: Option<String>,
+    require_name: bool,
     dictating: bool,
     muted: bool,
     awake: bool,
@@ -83,6 +84,7 @@ impl Ears {
             threshold: profile.threshold,
             pause: profile.pause_ms,
             wake: profile.wake.clone(),
+            require_name: profile.require_name,
             muted: profile.muted || profile.input_off,
             awake: profile.wake.is_none(),
             dictating,
@@ -218,6 +220,8 @@ impl Voice {
                 let reused = ready.is_some();
                 let result = if let Some(p) = ready {
                     Ok(p.text)
+                } else if audio.overlap && !audio.options.dictating {
+                    speech::overlap(&model, &audio.samples)
                 } else {
                     speech::recognize(
                         &model,
@@ -231,10 +235,22 @@ impl Voice {
                     continue;
                 }
                 let event = match result {
+                    Ok(line)
+                        if !audio.options.dictating
+                            && !crate::commands::accepts_turn(
+                                &crate::tools::normal(&line),
+                                audio.options.wake.as_deref(),
+                                audio.options.require_name,
+                            ) =>
+                    {
+                        continue;
+                    }
                     Ok(line) if audio.overlap => {
-                        let Some(action) =
-                            Interruption::parse(&line, audio.isolated && !audio.options.dictating)
-                        else {
+                        let Some(action) = Interruption::parse_addressed(
+                            &line,
+                            audio.isolated && !audio.options.dictating,
+                            audio.options.wake.as_deref(),
+                        ) else {
                             continue;
                         };
                         Event::Interrupted { epoch, action }
@@ -571,7 +587,7 @@ impl Buffer {
         let samples = self.vad.push(&frame, options.threshold, options.pause);
         let interruption = self.vad.take_interruption();
         if !active && self.vad.active() && self.filter.returned_speech() {
-            self.vad.reset();
+            self.vad.reject_return();
             self.overlap = false;
             return None;
         }

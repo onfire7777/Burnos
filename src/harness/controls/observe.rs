@@ -385,8 +385,12 @@ mod tests {
                 &dir,
                 dir.join("absent"),
                 None,
-                Desktop::new(win.clone(), false)
-                    .with_launcher(|_, _| Ok(Outcome::Opened("Discord".into(), Some(42)))),
+                Desktop::new(win.clone(), false).with_launcher(|_, _| {
+                    Ok(Outcome::Opened(
+                        "Discord".into(),
+                        Some(crate::platform::applications::Running::inspection_only(42)),
+                    ))
+                }),
             )?,
             win,
         ))

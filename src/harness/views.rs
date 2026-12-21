@@ -10,6 +10,13 @@ pub enum View {
         number: usize,
         more: bool,
     },
+    Outcome {
+        task: u64,
+        run: u64,
+        goal: String,
+        success: bool,
+        more: bool,
+    },
     Facts {
         rows: Vec<(&'static str, String)>,
         hint: &'static str,
@@ -22,6 +29,7 @@ pub enum View {
     Grid(crate::desktop::Grid),
     Question {
         label: String,
+        goal: Option<String>,
         text: String,
         choices: Vec<String>,
         hint: &'static str,
@@ -128,8 +136,22 @@ impl View {
                 ("Speed", format!("{}%", p.speed)),
                 ("Pause", format!("{} ms", p.pause_ms)),
                 ("Orb size", format!("{} px", p.size)),
+                (
+                    "Listen",
+                    if p.require_name {
+                        format!("“{}” each turn", p.wake.as_deref().unwrap_or("Hey BurnOS"))
+                    } else if let Some(name) = &p.wake {
+                        format!("Wake with “{name}”")
+                    } else {
+                        "Open conversation".into()
+                    },
+                ),
             ],
-            hint: "Say “Show voices” or “Show models”",
+            hint: if p.require_name {
+                "Use your wake phrase, then “Listen normally”"
+            } else {
+                "Try “Require my wake word every time”"
+            },
         }
     }
 

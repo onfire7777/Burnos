@@ -57,6 +57,31 @@ impl Harness {
         self.question.is_some() || self.talking()
     }
 
+    pub(crate) fn stop_focus(&mut self) -> Reply {
+        // A review is the voice focus. Cancelling its owner must not kill
+        // unrelated work. "Stop everything" is always the global path.
+        if let Some(pending) = &self.pending {
+            let owner = pending.owner.map(|(id, _)| id);
+            self.question.take();
+            // Discard the interrupted audio without invalidating the
+            // independent results waiting behind this question.
+            self.epoch += 1;
+            if let Err(e) = self.close_review(
+                Status::Cancelled,
+                "Cancelled. The pending operation did not run.",
+            ) {
+                return Reply::error(e);
+            }
+            return Reply::silent(
+                Card::Caption,
+                owner.map_or_else(
+                    || "Cancelled.".to_string(),
+                    |id| format!("Task {id} cancelled."),
+                ),
+            );
+        }
+        self.hard_stop()
+    }
     pub(super) fn quiet(&mut self) -> Result<Reply> {
         self.stop_chat()?;
         self.memory.interrupt();
@@ -77,7 +102,8 @@ impl Harness {
             return Reply::quiet();
         }
         match action {
-            Interruption::Stop => self.hard_stop(),
+            Interruption::Stop => self.stop_focus(),
+            Interruption::Emergency => self.hard_stop(),
             Interruption::Mute if !self.muted => {
                 self.dictating = false;
                 self.toggle()

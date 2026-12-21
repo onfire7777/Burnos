@@ -497,7 +497,7 @@ fn repeating(tokens: &[u32]) -> bool {
     tokens
         .last_chunk::<4>()
         .is_some_and(|v| v.iter().all(|x| *x == v[0]))
-        || (2..=10.min(tokens.len() / 3)).any(|size| {
+        || (2..=tokens.len() / 3).any(|size| {
             let tail = &tokens[tokens.len() - 3 * size..];
             tail[size..] == tail[..2 * size]
         })
@@ -861,15 +861,35 @@ fn attribute(goal: &str, history: &[Dialogue], answer: String) -> String {
 // explicit quotations, dictation, and the outputs of actual tools.
 fn without_echo(goal: &str, answer: String) -> String {
     let mut words = answer.trim();
+    // A lead-in can have its own punctuation (“Sure!”). Test a bounded
+    // sequence of prefixes and remove only a verified quotation or echo.
     for _ in 0..3 {
-        let Some(boundary) = words.find(['.', '!', '?', '\n']) else {
-            break;
-        };
-        let (first, rest) = words.split_at(boundary + 1);
-        if rest.trim().is_empty() || !crate::store::copied_request(goal, first) {
-            break;
+        let mut next = None;
+        for (at, ch) in words.match_indices(['.', '!', '?', '\n']).take(4) {
+            let end = at + ch.len();
+            let (first, rest) = words.split_at(end);
+            if ch == "." && rest.starts_with(char::is_alphanumeric) {
+                continue;
+            }
+            let rest = rest
+                .trim_start_matches(['”', '’', '"', '\'', '!', '?', '.'])
+                .trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            if crate::store::copied_request(goal, first) {
+                next = Some(rest);
+                break;
+            }
+            if !matches!(
+                tools::normal(first).as_str(),
+                "ok" | "okay" | "sure" | "of course" | "got it"
+            ) {
+                break;
+            }
         }
-        words = rest.trim_start();
+        let Some(rest) = next else { break };
+        words = rest;
     }
     if words.len() == answer.len() {
         answer
@@ -1195,7 +1215,7 @@ fn work(
         }
         let action = Tool::parse(&answer)?;
         if !action.read_only() {
-            return Ok(Outcome::Review(action));
+            return Ok(Outcome::Review(ledger.grounded(&req.job, action)));
         }
         if let Some(known) = ledger.previous(&action) {
             trace.push("Used the previous result without repeating a read".into());
@@ -1281,6 +1301,22 @@ mod tests {
     #[test]
     fn copies_are_neither_a_response_nor_future_examples() {
         assert!(reliable_reply("Open Discord.", "Open discord!".into()).is_err());
+        assert_eq!(
+            without_echo(
+                "Open Discord",
+                "Sure! You said, “Open Discord.” Discord is available.".into()
+            ),
+            "Discord is available."
+        );
+        assert_eq!(
+            without_echo("Open Discord", "Sure! Discord is available.".into()),
+            "Sure! Discord is available."
+        );
+        for n in [12, 24, 43] {
+            let sequence = (0..n).collect::<Vec<u32>>();
+            assert!(!repeating(&sequence.repeat(2)));
+            assert!(repeating(&sequence.repeat(3)));
+        }
         assert!(reliable_reply("Make a list.", "You said, “make a list”".into()).is_err());
         assert_eq!(
             reliable_reply("How are you?", "How are you? I'm well.".into()).unwrap(),

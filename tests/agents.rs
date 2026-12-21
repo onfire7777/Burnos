@@ -237,3 +237,99 @@ fn spoken_request_launches_an_installed_app() -> Result<()> {
     assert!(h.profile().jobs.is_empty());
     Ok(())
 }
+
+// The same request must still deliver a bounded local result when chat
+// inference is unavailable. Check effects and evidence, not just card names.
+fn project_questions(model: Option<std::path::PathBuf>) -> Result<()> {
+    let dir = ProfileDir::fresh("project-questions")?;
+    let mut h = Harness::open(
+        &dir.0,
+        model.unwrap_or_else(|| dir.0.join("no-chat-model")),
+        None,
+        Desktop::new(Detached, true),
+    )?;
+    let manifest = h.workspace.join("Cargo.toml");
+    std::fs::write(
+        &manifest,
+        "[package]\nname = 'catalogue'\nversion = '1.7.2-beta.1'\n[dependencies]\nexample = {version = '5.0.1'}\n",
+    )?;
+    std::fs::write(
+        h.workspace.join("one.md"),
+        "TODO: yes\nAnother todo and TODO.\n",
+    )?;
+    std::fs::write(h.workspace.join(".hidden"), "TODO\n")?;
+    for (line, expected) in [
+        (
+            "Could you search my files for TODO and count them?",
+            "3 matches in 1 file",
+        ),
+        (
+            "Can you look inside Cargo.toml and tell me the package version?",
+            "1.7.2-beta.1",
+        ),
+        (
+            "Have a helper count the files in this workspace.",
+            "2 visible files",
+        ),
+    ] {
+        let r = hear(&mut h, line);
+        assert_eq!(r.card, Card::Task, "{r:?}");
+        let start = Instant::now();
+        let mut result = None;
+        while h.busy() {
+            if let Some(r) = h.poll() {
+                result = Some(r);
+            }
+            assert!(start.elapsed() < Duration::from_secs(6));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let r = result.expect("show the outcome");
+        eprintln!("Result {} | {}", r.text, r.spoken);
+        assert!(
+            matches!(r.view, View::Outcome { success: true, .. })
+                && r.text.contains(expected)
+                && r.spoken.contains(expected),
+            "{r:?}"
+        );
+        let job = h.profile().jobs.last().unwrap();
+        assert!(
+            job.provider.is_none() && job.status == Status::Finished && !job.evidence.is_empty()
+        );
+    }
+    let tests = hear(
+        &mut h,
+        "Can you check why the tests are failing in this repo?",
+    );
+    assert_eq!(tests.card, Card::Approval, "{tests:?}");
+    assert!(tests.text.contains("cargo test --locked"), "{tests:?}");
+    h.hear("Cancel");
+    let add = hear(&mut h, "Add reviewing the release notes to my checklist.");
+    assert_eq!(add.card, Card::Approval, "{add:?}");
+    assert!(
+        add.text.contains("reviewing the release notes") && !add.text.contains("to my checklist"),
+        "{add:?}"
+    );
+    h.hear(&approval(&add));
+    assert!(
+        h.hear("Show my plan")
+            .text
+            .contains("reviewing the release notes")
+    );
+    assert_eq!(h.hear("Can you open a shell for me?").card, Card::Terminal);
+    assert!(!h.workspace.join("target").exists());
+    assert_eq!(h.profile().jobs.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn project_questions_work_without_any_models() -> Result<()> {
+    project_questions(None)
+}
+
+#[test]
+#[ignore = "requires packaged BURNOS_MODELS intent model"]
+fn project_questions_work_with_the_installed_router() -> Result<()> {
+    project_questions(Some(
+        std::path::PathBuf::from(std::env::var("BURNOS_MODELS")?).join("missing-chat"),
+    ))
+}

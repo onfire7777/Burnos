@@ -183,7 +183,12 @@ impl Harness {
         let (action, summary) = self.terminal_action(program, id, self.cwd(), follow)?;
         Ok(self.review(action, summary))
     }
-    pub(super) fn project_goal(&mut self, p: &Prediction, line: &str) -> Result<Option<Reply>> {
+    pub(super) fn project_goal(
+        &mut self,
+        intent: I,
+        target: Option<&str>,
+        line: &str,
+    ) -> Result<Option<Reply>> {
         self.projects.check()?;
         let cwd = self.cwd();
         let current = self.profile().current;
@@ -195,7 +200,7 @@ impl Harness {
         {
             return Ok(None);
         }
-        match p.intent {
+        match intent {
             I::Terminal => {
                 if line.contains(" and ")
                     || line.contains(" then ")
@@ -218,15 +223,13 @@ impl Harness {
                 if let Some(r) = self.terminal_follow_up(line)? {
                     return Ok(Some(r));
                 }
-                let id = p
-                    .target
-                    .as_deref()
+                let id = target
                     .and_then(number)
                     .or_else(|| line.split_whitespace().find_map(number))
                     .or(current)
                     .ok_or("There isn't an active terminal.")?;
                 if let Some(job) = self.active_terminal_job(id)? {
-                    return if p.intent == I::Watch {
+                    return if intent == I::Watch {
                         self.watched(job)
                     } else {
                         self.running_output(job, true)
@@ -257,7 +260,7 @@ impl Harness {
                 {
                     return Ok(None);
                 }
-                let text = match p.intent {
+                let text = match intent {
                     I::Files => tools::list(&self.workspace, &cwd)?,
                     I::Count => {
                         return self
@@ -265,13 +268,13 @@ impl Harness {
                             .map(Some);
                     }
                     I::Read => {
-                        let Some(file) = p.target.as_deref() else {
+                        let Some(file) = target else {
                             return Ok(None);
                         };
                         tools::read(&self.workspace, &cwd.join(tools::file_name(file)))?
                     }
                     _ => {
-                        let Some(query) = p.target.as_deref() else {
+                        let Some(query) = target else {
                             return Ok(None);
                         };
                         return self
@@ -299,12 +302,12 @@ impl Harness {
                 {
                     return Ok(None);
                 }
-                let tool = if matches!(p.intent, I::Test | I::Build | I::Check) {
+                let tool = if matches!(intent, I::Test | I::Build | I::Check) {
                     let mut options = toolchains(&self.workspace, &cwd, line)?;
                     let detected = options.first().copied();
                     options.retain(|kind| {
                         !matches!(
-                            (kind, p.intent),
+                            (kind, intent),
                             (Project::Python, I::Build | I::Check) | (Project::Dotnet, I::Check)
                         )
                     });
@@ -322,7 +325,7 @@ impl Harness {
                         let (prompt, choices) = if options.is_empty() {
                             (
                                 "I couldn't identify the project in this folder. Which tools should I use?",
-                                match p.intent {
+                                match intent {
                                     I::Test => vec![
                                         Project::Rust,
                                         Project::Node,
@@ -348,7 +351,7 @@ impl Harness {
                             prompt,
                             choices.into_iter().map(|t| t.name().to_string()).collect(),
                             Missing::Program {
-                                intent: p.intent,
+                                intent,
                                 request: line.into(),
                                 cwd,
                                 terminal: current,
@@ -358,10 +361,10 @@ impl Harness {
                 } else {
                     None
                 };
-                let Some(program) = program(tool, p.intent, p.target.as_deref(), line)? else {
+                let Some(program) = program(tool, intent, target, line)? else {
                     return Ok(None);
                 };
-                self.review_program(program, p.intent).map(Some)
+                self.review_program(program, intent).map(Some)
             }
         }
     }

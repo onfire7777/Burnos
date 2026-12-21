@@ -77,23 +77,28 @@ fn peeled(mut s: &str) -> &str {
 }
 
 fn mirrored(goal: &str, answer: &str) -> bool {
-    for (subject, reflection) in [
-        ("my ", "your "),
-        ("i am ", "you are "),
-        ("i am ", "youre "),
-        ("im ", "youre "),
-        ("im ", "you are "),
-        ("i ", "you "),
-        ("our ", "your "),
-    ] {
-        if let Some(a) = goal.strip_prefix(subject)
-            && let Some(b) = answer.strip_prefix(reflection)
-            && a == b
-        {
-            return true;
-        }
+    // Compare every token, not just the first pronoun. A different verb,
+    // qualifier, number or negation may be a real answer.
+    fn reflected(s: &str) -> impl Iterator<Item = &str> {
+        s.split_whitespace()
+            .flat_map(|w| match w {
+                "i" | "me" | "we" | "us" => ["you", ""],
+                "am" => ["are", ""],
+                "my" | "our" => ["your", ""],
+                "mine" | "ours" => ["yours", ""],
+                "im" | "youre" => ["you", "are"],
+                "ive" | "youve" => ["you", "have"],
+                "ill" | "youll" => ["you", "will"],
+                _ => [w, ""],
+            })
+            .filter(|s| !s.is_empty())
     }
-    false
+    goal.split_whitespace().any(|t| {
+        matches!(
+            t,
+            "i" | "im" | "ive" | "ill" | "my" | "me" | "our" | "we" | "mine" | "ours"
+        )
+    }) && reflected(goal).eq(reflected(answer))
 }
 
 // A recognizer and a decoder may render the same number differently.
@@ -147,6 +152,14 @@ fn matches_copy(goal: &str, answer: &str, older: bool) -> bool {
             ))
     {
         return false;
+    }
+    if count >= 3
+        && [" right now", " please", " nice", " got it", " okay"]
+            .iter()
+            .filter_map(|suffix| b.strip_suffix(suffix))
+            .any(|core| a == core || mirrored(a, core))
+    {
+        return true;
     }
     if a == b || same_answer(a, b) || mirrored(a, b) || (count >= 3 && spoken_numbers(a, b)) {
         return true;
@@ -291,6 +304,31 @@ pub(crate) fn recycled(previous: &str, next: &str) -> bool {
     numbers(&a) == numbers(&b) && similarity::sequence_similarity_at_least(&a, &b, 0.90)
 }
 
+/// Short answers such as “yes” or a number often legitimately recur.
+/// Do not prime a new completion with two recycled sentences, including
+/// when two different replies alternate. Keep all unrelated turns.
+pub(super) fn looped(turns: &[Dialogue]) -> Vec<bool> {
+    fn repeated(a: &Dialogue, b: &Dialogue) -> bool {
+        a.reusable()
+            && b.reusable()
+            && a.hosted == b.hosted
+            && a.answer.split_whitespace().take(3).count() == 3
+            && b.answer.split_whitespace().take(3).count() == 3
+            && !same_answer(&a.request, &b.request)
+            && recycled(&a.answer, &b.answer)
+    }
+    let mut mask = vec![false; turns.len()];
+    for i in 1..turns.len() {
+        if repeated(&turns[i - 1], &turns[i]) {
+            mask[i - 1..=i].fill(true);
+        }
+        if i >= 3 && repeated(&turns[i - 3], &turns[i - 1]) && repeated(&turns[i - 2], &turns[i]) {
+            mask[i - 3..=i].fill(true);
+        }
+    }
+    mask
+}
+
 pub(crate) fn usable(turn: &Dialogue, earlier: &[Dialogue]) -> bool {
     turn.reusable()
         && !copied_request(&turn.request, &turn.answer)
@@ -317,6 +355,15 @@ mod tests {
                 "The workshop is called Cedar Circle and starts at 9.",
             ),
             ("okay, open discord", "Open Discord."),
+            ("Open Discord", "Okay, open Discord right now."),
+            (
+                "My observatory is where I test my lens.",
+                "Your observatory is where you test your lens. Nice!",
+            ),
+            (
+                "I've been reading about quasars.",
+                "You’ve been reading about quasars.",
+            ),
             (
                 "I am testing microphone quality.",
                 "You're testing microphone quality!",
@@ -340,6 +387,11 @@ mod tests {
         for (q, a) in [
             ("How are you?", "I'm well."),
             ("What color is the blue whale?", "Blue."),
+            (
+                "My train arrives at 7 and I leave at 9.",
+                "Your train arrives at 7 and you leave at 10.",
+            ),
+            ("I test my lens.", "You should not test your lens."),
             (
                 "Is Paris in the United States?",
                 "Paris is not in the United States.",

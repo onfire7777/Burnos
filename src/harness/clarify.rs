@@ -16,7 +16,10 @@ pub(super) struct Question {
 }
 #[derive(Debug, Clone)]
 enum Next {
-    Task { provider: Option<String> },
+    Task {
+        provider: Option<String>,
+        goal: String,
+    },
     Directory,
     Tool(decision::Missing),
 }
@@ -86,6 +89,7 @@ impl Question {
             choices: normalized,
             next: Next::Task {
                 provider: job.provider.clone(),
+                goal: clip(&job.goal, 100),
             },
         })
     }
@@ -105,19 +109,39 @@ impl Question {
     }
     pub(super) fn reply(&self, owner: Option<(u64, u64)>) -> Reply {
         let label = match &self.next {
-            Next::Task { provider: Some(p) } => format!("Task {} on {p}", owner.map_or(0, |x| x.0)),
+            Next::Task {
+                provider: Some(p), ..
+            } => format!("Task {} on {p}", owner.map_or(0, |x| x.0)),
             Next::Task { .. } => format!("Task {}", owner.map_or(0, |x| x.0)),
             Next::Directory => "New folder".to_owned(),
             Next::Tool(action) => action.label().into(),
         };
-        let hint = if matches!(self.next, Next::Task { provider: Some(_) }) {
-            "Choose one, or say “Answer with” to share your reply"
+        let hint = if matches!(
+            self.next,
+            Next::Task {
+                provider: Some(_),
+                ..
+            }
+        ) {
+            if self.choices.is_empty() {
+                "Say “Answer with” to share a reply, or “Cancel”"
+            } else {
+                "Choose one, or say “Answer with” to share your reply"
+            }
         } else if self.choices.is_empty() {
             "Answer naturally or cancel"
         } else {
             "Choose by name or number, or cancel"
         };
-        let mut text = format!("{label}. {}", self.text);
+        let goal = if let Next::Task { goal, .. } = &self.next {
+            Some(goal.clone())
+        } else {
+            None
+        };
+        let mut text = match &goal {
+            Some(goal) => format!("{label} · {goal}\n{}", self.text),
+            None => format!("{label}. {}", self.text),
+        };
         for (i, c) in self.choices.iter().enumerate() {
             text.push_str(&format!(" {}. {c}.", i + 1))
         }
@@ -135,7 +159,13 @@ impl Question {
         if !self.choices.is_empty() {
             spoken.push('?');
         }
-        if matches!(self.next, Next::Task { provider: Some(_) }) {
+        if matches!(
+            self.next,
+            Next::Task {
+                provider: Some(_),
+                ..
+            }
+        ) {
             spoken = format!("{label}. {spoken} {hint}.");
         }
         text.push(' ');
@@ -144,6 +174,7 @@ impl Question {
         r.spoken = spoken;
         r.view = View::Question {
             label,
+            goal,
             text: self.text.clone(),
             choices: self.choices.clone(),
             hint,
@@ -213,7 +244,13 @@ impl Question {
         };
         let value = if let Some(words) = suffix(line, prefixes) {
             recall::spoken_tail(raw, words)
-        } else if matches!(self.next, Next::Task { provider: Some(_) }) || !self.choices.is_empty()
+        } else if matches!(
+            self.next,
+            Next::Task {
+                provider: Some(_),
+                ..
+            }
+        ) || !self.choices.is_empty()
         {
             // A cloud follow-up accepts only explicit input or a choice that
             // was already displayed. Don't send an incidental interruption.

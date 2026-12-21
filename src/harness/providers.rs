@@ -732,6 +732,48 @@ mod tests {
     }
 
     #[test]
+    fn a_model_cannot_introduce_phantom_file_choices() {
+        let mut n = 0;
+        let (c, t) = fixture(
+            Provider::OpenAI,
+            move |mut s| {
+                n += 1;
+                match n {
+                    1 => catalog(&mut s),
+                    2 => post(
+                        &mut s,
+                        json!([{"role":"user","content":"inspect the example"}]),
+                        r#"{"tool":"clarify","question":"Which file?","choices":["notes.md","draft.md"]}"#,
+                    ),
+                    _ => unreachable!(),
+                }
+            },
+            2,
+        );
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        connect(&mut h, c);
+        assert_eq!(h.hear("Use cloud agent model one").card, Card::Approval);
+        approve(&mut h);
+        h.hear("Start a subagent to inspect the example");
+        let r = wait(&mut h);
+        assert!(
+            r.text.contains("inspect the example")
+                && !r.text.contains(".md")
+                && !r.spoken.contains(".md"),
+            "{r:?}"
+        );
+        assert!(matches!(r.view,View::Question{choices,..} if choices.is_empty()));
+        assert!(h.has_pending());
+        assert_eq!(h.profile().jobs[0].status, Status::Review);
+        h.hear("No, no, no, stop.");
+        assert_eq!(h.profile().jobs[0].status, Status::Cancelled);
+        assert!(!h.has_pending() && fs::read_dir(&h.workspace).unwrap().next().is_none());
+        t.join().unwrap();
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn hosted_agent_returns_for_local_review_and_keeps_local_results_private() {
         let mut n = 0;
         let (c, t) = fixture(

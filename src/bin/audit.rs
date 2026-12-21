@@ -15,11 +15,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 // Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
 // accept a new manifest automatically. The tool has no update or bypass switch.
-const LOCK: &str = "e8a9645c111b84e9f013a85ca452d669fd3a39072ed6ff91e214a5fec09df3da";
+const LOCK: &str = "2c7e5db005bc23d71e6f9873817380fbf5325123cccb153ebf7421ee9eae50e3";
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
-        "0b22e0d759d90257d58dd213ed76ee1b4ca354bb4e70d28f1b8cbe111de50966",
+        "e426753bb7db4033977e191433718078339d72c82818d43c5b69a746a0683b69",
     ),
     (
         "x86_64-pc-windows-gnullvm",
@@ -572,7 +572,7 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
     fs::write(
         out.join("objc2-MIT.txt"),
         format!(
-            "MIT License\n\nobjc2, objc2-encode, objc2-foundation and objc2-core-foundation\nMads Marquart and the objc2 contributors\nhttps://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md\n\nPermission is hereby granted{terms}"
+            "MIT License\n\nobjc2, block2, objc2-encode, objc2-foundation and objc2-core-foundation\nMads Marquart and the objc2 contributors\nhttps://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md\n\nPermission is hereby granted{terms}"
         ),
     )?;
     for (id, (p, _)) in &audit.packages {
@@ -611,7 +611,7 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
                 "BurnOS-LICENSE.txt"
             } else if matches!(
                 p.name.as_str(),
-                "objc2" | "objc2-encode" | "objc2-foundation" | "objc2-core-foundation"
+                "objc2" | "block2" | "objc2-encode" | "objc2-foundation" | "objc2-core-foundation"
             ) && license.split(" OR ").any(|choice| choice == "MIT")
             {
                 "objc2-MIT.txt"

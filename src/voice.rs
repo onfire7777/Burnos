@@ -21,7 +21,7 @@ pub enum Event {
     Loaded(Duration),
     Ready(u64),
     Problem(String),
-    StreamClosed(u64, String),
+    StreamClosed(u64, capta::Error),
     AudioDrop,
     Heard {
         epoch: u64,
@@ -268,10 +268,7 @@ impl Voice {
                                         &cfg,
                                         move |data, rate| push(&out, &m, input_id, data, rate),
                                         move |err| {
-                                            let _ = errors.send(Event::StreamClosed(
-                                                input_id,
-                                                err.to_string(),
-                                            ));
+                                            let _ = errors.send(Event::StreamClosed(input_id, err));
                                         },
                                     ) {
                                         Ok(capture) => {
@@ -279,10 +276,7 @@ impl Voice {
                                             stream = Some(capture);
                                         }
                                         Err(err) => {
-                                            let _ = tx.send(Event::StreamClosed(
-                                                input_id,
-                                                err.to_string(),
-                                            ));
+                                            let _ = tx.send(Event::StreamClosed(input_id, err));
                                         }
                                     }
                                 }

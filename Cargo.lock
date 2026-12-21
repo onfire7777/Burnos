@@ -66,10 +66,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "block2"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
+dependencies = [
+ "objc2",
+]
+
+[[package]]
 name = "burnos"
 version = "2.0.0-alpha.1"
 dependencies = [
  "base64",
+ "block2",
  "capta",
  "flite-rs",
  "fontdue",

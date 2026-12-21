@@ -12,6 +12,12 @@ This branch builds both desktop apps from the same Rust source. A previous Windo
 
 For a safe first run, use fictional data and an empty workspace. See [privacy](PRIVACY.md) before granting additional permissions.
 
+### If the microphone needs attention
+
+- On Mac, answer the [microphone permission prompt](https://developer.apple.com/documentation/avfoundation/requesting-authorization-to-capture-and-save-media) whenever you're ready. BurnOS waits before opening the device. Click the orb during a pending request to keep input off even if permission arrives later. If access was denied, review System Settings → Privacy & Security → Microphone and click the orb to retry. A locally rebuilt app can prompt again because [macOS tracks privacy permissions using code identity](https://developer.apple.com/documentation/xcode/creating-distribution-signed-code-for-the-mac).
+- On Windows, review Settings → Privacy & security → Microphone and check access for desktop apps.
+- A startup stall gets one automatic retry. If your selected input disconnected, click the orb when prompted to use the system device. A retry preserves mute. Say “Unmute” or click once more to resume conversation. A previous dictation session stays stopped.
+
 ## Build and test without a microphone
 
 Install a Rust toolchain with edition 2024 support and the native platform SDK. The development build was checked with Rust 1.100.1 on Apple silicon. Run these commands from the repository root.

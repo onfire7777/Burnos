@@ -1,5 +1,6 @@
 //! Thin operating system bindings. Application behavior and UI are shared.
 pub mod audio;
+pub(crate) mod microphone;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Gesture {

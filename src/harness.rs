@@ -258,6 +258,39 @@ impl Harness {
         }
         Reply::silent(Card::Caption, "Stopped")
     }
+    pub(crate) fn close_input(&mut self, persist: bool) -> Result<()> {
+        self.input_off = true;
+        self.muted = true;
+        self.dictating = false;
+        self.desktop.clear();
+        self.pending = None;
+        self.bump_speech();
+        if persist {
+            self.data().input_off = true;
+            self.store.save()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_input(&mut self, system_device: bool) -> Result<()> {
+        let was_off = self.profile().input_off;
+        let old_device = self.profile().device.clone();
+        if was_off || system_device {
+            self.data().input_off = false;
+            if system_device {
+                self.data().device = None;
+            }
+            if let Err(err) = self.store.save() {
+                self.data().input_off = was_off;
+                self.data().device = old_device;
+                return Err(err);
+            }
+        }
+        self.input_off = false;
+        self.muted = self.profile().muted;
+        Ok(())
+    }
+
     pub fn toggle(&mut self) -> Reply {
         self.bump_speech();
         self.pending = None;
@@ -1295,10 +1328,7 @@ impl Harness {
             }
             "turn off the microphone" | "turn off microphone" | "close microphone" => {
                 self.hard_stop();
-                self.input_off = true;
-                self.muted = true;
-                self.data().input_off = true;
-                self.store.save()?;
+                self.close_input(true)?;
                 return Ok(Some(Reply::silent(
                     Card::Privacy,
                     "Microphone off. Click the orb to restart.",
@@ -2379,6 +2409,29 @@ mod tests {
             assert_eq!(f.0.borrow().len(), 1);
         })
     }
+    #[test]
+    fn retrying_input_keeps_user_mute_and_abandons_dictation() {
+        run(|h, _| {
+            h.hear("Mute.");
+            h.store.data.device = Some("usb".into());
+            h.close_input(false).unwrap();
+            assert!(!h.profile().input_off);
+            h.restore_input(false).unwrap();
+            assert!(h.muted && !h.input_off);
+            assert_eq!(h.profile().device.as_deref(), Some("usb"));
+            h.close_input(true).unwrap();
+            assert!(h.profile().input_off);
+            h.restore_input(true).unwrap();
+            assert!(h.muted && !h.input_off && !h.profile().input_off);
+            assert_eq!(h.profile().device, None);
+            h.hear("Unmute.");
+            h.dictating = true;
+            h.close_input(false).unwrap();
+            h.restore_input(false).unwrap();
+            assert!(!h.muted && !h.dictating);
+        });
+    }
+
     #[test]
     fn mute_survives_a_restart_and_unmute_reopens_conversation() {
         let dir = fixture();

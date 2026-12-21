@@ -3,7 +3,10 @@ use crate::{
     Result,
     harness::{Card, Harness, Reply},
     orb::State,
-    platform::{Gesture, Window},
+    platform::{
+        Gesture, Window,
+        microphone::{Decision, Microphone},
+    },
     speaker,
     store::{self, Role, Status},
     ui::Painter,
@@ -47,6 +50,7 @@ struct App {
     menu_open: bool,
     greeted: bool,
     device_failed: bool,
+    microphone: Microphone,
 }
 impl App {
     fn show(&mut self, r: Reply) {
@@ -100,6 +104,55 @@ impl App {
         self.reply = None;
         self.voice.configure(self.h.profile(), false);
     }
+    fn start_microphone(&mut self) {
+        if self.testing || self.h.input_off || self.microphone.waiting() {
+            return;
+        }
+        self.stream = false;
+        self.greeted = false;
+        self.microphone.request();
+        self.check_access();
+        if self.microphone.waiting() {
+            eprintln!("Waiting for microphone permission");
+            self.show(Reply::silent(Card::Privacy,
+                "Choose Allow in the microphone prompt to use voice. Click the orb to keep the microphone off."));
+        }
+    }
+
+    fn open_device(&mut self) {
+        self.voice.configure(self.h.profile(), self.h.dictating);
+        self.voice
+            .connect(Source::Mic(self.h.profile().device.clone()));
+    }
+
+    fn check_access(&mut self) {
+        if self.h.input_off {
+            self.microphone.cancel();
+            return;
+        }
+        match self.microphone.poll() {
+            Some(Decision::Allow) => {
+                self.open_device();
+                self.show(Reply::silent(Card::Voice, "Starting microphone…"));
+            }
+            Some(Decision::Deny) => self.access_denied(),
+            None => {}
+        }
+    }
+
+    fn access_denied(&mut self) {
+        eprintln!("Microphone access unavailable");
+        self.device_failed = false;
+        self.stream = false;
+        self.voice.close();
+        let _ = self.h.close_input(false);
+        #[cfg(target_os = "macos")]
+        let help = "Enable BurnOS in System Settings → Privacy & Security → Microphone. Click the orb to retry.";
+        #[cfg(windows)]
+        let help = "Allow desktop apps in Settings → Privacy & security → Microphone. Click the orb to retry.";
+        self.show(Reply::silent(Card::Privacy, help));
+    }
+
     fn heard(&mut self, line: &str) {
         let (epoch, was, device) = (
             self.h.epoch,
@@ -119,9 +172,7 @@ impl App {
             self.stream = false;
         }
         if device != self.h.profile().device && !self.testing && !self.h.input_off {
-            self.stream = false;
-            self.voice
-                .connect(Source::Mic(self.h.profile().device.clone()));
+            self.start_microphone();
         }
         if !r.text.is_empty()
             || matches!(
@@ -141,23 +192,24 @@ impl App {
     fn gesture(&mut self, g: Gesture) {
         match g {
             Gesture::Click => {
-                if self.h.input_off && !self.testing {
-                    if self.device_failed {
-                        self.h.store.data.device = None;
-                        self.device_failed = false;
-                    }
-                    self.h.store.data.input_off = false;
-                    self.h.store.data.muted = false;
-                    if let Err(e) = self.h.store.save() {
-                        self.h.store.data.input_off = true;
+                if self.microphone.waiting() {
+                    self.microphone.cancel();
+                    self.voice.close();
+                    let r = match self.h.close_input(true) {
+                        Ok(()) => Reply::silent(
+                            Card::Privacy,
+                            "Microphone off. Click the orb to restart.",
+                        ),
+                        Err(err) => Reply::error(err),
+                    };
+                    self.show(r);
+                } else if self.h.input_off && !self.testing {
+                    if let Err(e) = self.h.restore_input(self.device_failed) {
                         self.show(Reply::error(e));
                         return;
                     }
-                    self.h.input_off = false;
-                    self.h.muted = false;
-                    self.voice
-                        .connect(Source::Mic(self.h.profile().device.clone()));
-                    self.show(Reply::silent(Card::Voice, "Starting microphone…"));
+                    self.device_failed = false;
+                    self.start_microphone();
                 } else {
                     self.after_click = Some((Instant::now(), self.h.muted));
                     self.voice.stop();
@@ -197,6 +249,9 @@ impl App {
         }
     }
     fn update(&mut self) {
+        if self.microphone.waiting() {
+            self.check_access();
+        }
         while let Some(event) = self.voice.poll() {
             match event {
                 Event::Loaded(duration) => {
@@ -216,15 +271,27 @@ impl App {
                 }
                 Event::Problem(message) => self.show(Reply::silent(Card::Error, message)),
                 Event::StreamClosed(_, err) => {
+                    if err.kind() == capta::ErrorKind::PermissionDenied {
+                        self.access_denied();
+                        continue;
+                    }
+                    if !self.h.input_off
+                        && !self.testing
+                        && self.microphone.retry_open(err.kind(), self.stream)
+                    {
+                        eprintln!("Retrying microphone startup");
+                        self.open_device();
+                        continue;
+                    }
+                    eprintln!("Microphone stopped ({:?})", err.kind());
                     self.device_failed = self.h.profile().device.is_some();
-                    self.h.input_off = true;
-                    self.h.muted = true;
+                    let _ = self.h.close_input(false);
                     self.stream = false;
                     self.voice.close();
                     let help = if self.device_failed {
                         "Click the orb to use the system microphone."
                     } else {
-                        "Check microphone permission, then click the orb to retry."
+                        "Check your input device and click the orb to retry."
                     };
                     self.show(Reply::silent(
                         Card::Error,
@@ -255,7 +322,11 @@ impl App {
         {
             self.h.awake = false
         }
-        if Instant::now() >= self.until && !self.voice.speaking() && !self.h.has_pending() {
+        if Instant::now() >= self.until
+            && !self.voice.speaking()
+            && !self.h.has_pending()
+            && (!self.microphone.waiting() || self.menu_open)
+        {
             self.reply = None;
         }
     }
@@ -344,6 +415,7 @@ pub fn run(options: Launch) -> Result<()> {
         menu_open: false,
         greeted: false,
         device_failed: false,
+        microphone: Microphone::default(),
     };
     app.show(Reply::silent(Card::Welcome, "Starting local voice…"));
     let mut last = boot;
@@ -381,7 +453,7 @@ pub fn run(options: Launch) -> Result<()> {
                         "Microphone off. Click the orb to restart.",
                     ));
                 } else if !testing {
-                    app.voice.connect(Source::Mic(p.device.clone()))
+                    app.start_microphone()
                 } else {
                     app.stream = true
                 }

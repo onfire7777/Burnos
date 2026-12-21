@@ -44,3 +44,4 @@ pub mod tools;
 pub mod ui;
 pub mod vad;
 pub mod voice;
+mod web;

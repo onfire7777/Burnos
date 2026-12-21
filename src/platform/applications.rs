@@ -1,5 +1,5 @@
-//! Only names from the system's installed applications can become targets.
-//! No shell command, URL, path or argument is ever built from a transcript.
+//! System-owned application identities and typed HTTPS visits are separate
+//! requests. Neither accepts a shell command or a command-line argument.
 use crate::{Result, tools::normal};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,6 +15,7 @@ pub(crate) struct App {
 }
 
 pub(crate) enum Request {
+    Visit(crate::web::Site),
     Open(String),
     Select(App),
     Find(String),
@@ -92,6 +93,7 @@ pub(crate) fn resolve<T>(
     let requested = match &request {
         Request::Find(q) | Request::Open(q) => name(q),
         Request::Select(app) => name(&app.label),
+        Request::Visit(_) => return Err("Web visits cannot select an app.".into()),
     };
     let mut exact = None;
     if !matches!(request, Request::Find(_)) {

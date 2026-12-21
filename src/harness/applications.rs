@@ -180,6 +180,15 @@ impl Harness {
         } else {
             return Ok(None);
         };
+        self.launch(request).map(Some)
+    }
+
+    pub(super) fn launch(&mut self, request: AppRequest) -> Result<Reply> {
+        let message = if matches!(&request, AppRequest::Visit(_)) {
+            "Opening in your browser…"
+        } else {
+            "Checking installed apps…"
+        };
         self.stop_chat()?;
         self.desktop.clear();
         self.applications.clear();
@@ -187,7 +196,7 @@ impl Harness {
             .desktop
             .launcher
             .filter(|_| !self.desktop.preview_only)
-            .ok_or("Preview only. No app opened.")?;
+            .ok_or("Preview only. Nothing opened.")?;
         let stop = Cancel::default();
         let cancel = stop.clone();
         let (tx, results) = mpsc::sync_channel(1);
@@ -202,10 +211,7 @@ impl Harness {
             sent: Instant::now(),
             results,
         });
-        Ok(Some(Reply::silent(
-            Card::Desktop,
-            "Checking installed apps…",
-        )))
+        Ok(Reply::silent(Card::Desktop, message))
     }
 
     pub(super) fn poll_applications(&mut self) -> Result<Option<Reply>> {

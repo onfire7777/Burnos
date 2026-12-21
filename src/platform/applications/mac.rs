@@ -66,6 +66,26 @@ fn catalog(stop: &AtomicBool) -> Vec<(App, PathBuf)> {
 }
 
 pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
+    if let Request::Visit(site) = request {
+        return autoreleasepool(|_| {
+            let url = NSURL::URLWithString(&NSString::from_str(site.url()))
+                .ok_or("Invalid website address.")?;
+            // SAFETY: The validated absolute HTTPS URL and the workspace
+            // remain retained for the duration of synchronous dispatch.
+            let accepted: Bool = unsafe {
+                let workspace: Retained<AnyObject> =
+                    msg_send![class!(NSWorkspace), sharedWorkspace];
+                if stop.load(Ordering::Acquire) {
+                    return Err("Cancelled.".into());
+                }
+                msg_send![&*workspace, openURL:&*url]
+            };
+            if !accepted.as_bool() {
+                return Err("Check your default browser.".into());
+            }
+            Ok(Outcome::Opened(site.label().into()))
+        });
+    }
     let all = catalog(stop)
         .into_iter()
         .map(|(app, path)| (app.clone(), (app, path)))

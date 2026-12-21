@@ -1,5 +1,6 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
 mod applications;
+mod browser;
 mod controls;
 mod conversation;
 mod foreground;
@@ -125,6 +126,8 @@ impl Reply {
 enum Action {
     Edit(Edit),
     Project(projects::Change),
+    Visit(crate::web::Site),
+    QuickSearch(crate::web::Engine),
     Delegate(String),
     Remember(String),
     Execute(Program, u64, PathBuf),
@@ -1043,6 +1046,8 @@ impl Harness {
     }
     fn perform(&mut self, action: Action) -> Result<Reply> {
         match action {
+            Action::Visit(site) => self.launch(crate::platform::applications::Request::Visit(site)),
+            Action::QuickSearch(engine) => self.set_quick_search(Some(engine)),
             Action::Project(action) => self.apply_project(action),
             Action::Remember(text) => {
                 if self.profile().facts.len() >= 500 {
@@ -2191,6 +2196,9 @@ impl Harness {
             return self.terminal(line);
         }
         if let Some(reply) = self.control_command(line, raw)? {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.browser_command(line, raw)? {
             return Ok(reply);
         }
         if let Some(reply) = self.application_command(line)? {

@@ -40,6 +40,24 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
             .map_err(|_| "Windows couldn't start app discovery.")?;
         Apartment
     };
+    if let Request::Visit(site) = request {
+        let url: Vec<u16> = site.url().encode_utf16().chain([0]).collect();
+        let mut call = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: ::windows::core::w!("open"),
+            lpFile: ::windows::core::PCWSTR(url.as_ptr()),
+            nShow: 1,
+            ..Default::default()
+        };
+        if stop.load(Ordering::Acquire) {
+            return Err("Cancelled.".into());
+        }
+        // SAFETY: Validated HTTPS is the sole file target. Both terminated
+        // strings remain live for the call. No program or arguments supplied.
+        unsafe { ShellExecuteExW(&mut call) }.map_err(|_| "Check your default browser.")?;
+        return Ok(Outcome::Opened(site.label().into()));
+    }
     let unavailable = "Windows couldn't read the installed app list.";
     let mut apps = Vec::new();
     unsafe {

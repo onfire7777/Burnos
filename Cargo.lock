@@ -267,11 +267,9 @@ dependencies = [
 [[package]]
 name = "frink-cuda"
 version = "0.80.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8981bbb0d8ad3acc9ee39f849dfc85f532efab8e9dff4e7e3348b4a76f75459"
 dependencies = [
- "frink-quant",
- "thiserror",
+ "libc",
+ "windows-sys",
 ]
 
 [[package]]
@@ -306,14 +304,6 @@ dependencies = [
 [[package]]
 name = "frink-metal"
 version = "0.80.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70d6a4c2e8ed1de5f411da2c821457e2b6db03ff6fd8f77734037eab80224122"
-dependencies = [
- "frink-quant",
- "half",
- "memmap2",
- "thiserror",
-]
 
 [[package]]
 name = "frink-models"
@@ -382,12 +372,6 @@ dependencies = [
 [[package]]
 name = "frink-vulkan"
 version = "0.80.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e3433f530ebd9b4cf0b1b41d21f719b488e07c3df8376dbef3d9ac7e049ba18"
-dependencies = [
- "frink-quant",
- "thiserror",
-]
 
 [[package]]
 name = "half"

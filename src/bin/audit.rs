@@ -1,0 +1,716 @@
+//! Audit the exact release dependency set, and optionally inspect built executables.
+//! Run from the repository root. See docs/v2/DEPENDENCIES.md for the review process.
+#![forbid(unsafe_code)]
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+// Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
+// accept a new manifest automatically. The tool has no update or bypass switch.
+const LOCK: &str = "a86532bd35ff1b1d4054a8cd48bfce1088d718dc45dff9ae4439fbe4b985a1f1";
+const TARGETS: [(&str, &str); 2] = [
+    (
+        "aarch64-apple-darwin",
+        "c5f5c6b29e19b74a7deaaf43b41beb734ef8e48490b17272d67644099e197023",
+    ),
+    (
+        "x86_64-pc-windows-gnullvm",
+        "3663c21da965888be22ae6528f5f019f02149d5a61a111f509bb5fbd37a822ab",
+    ),
+];
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<Package>,
+    workspace_root: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    version: String,
+    source: Option<String>,
+    manifest_path: PathBuf,
+    targets: Vec<Target>,
+    license: Option<String>,
+    repository: Option<String>,
+    links: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    kind: Vec<String>,
+    src_path: PathBuf,
+}
+
+impl Package {
+    fn id(&self) -> String {
+        format!("{} v{}", self.name, self.version)
+    }
+    fn dir(&self) -> Result<&Path> {
+        self.manifest_path
+            .parent()
+            .ok_or_else(|| "No manifest directory".into())
+    }
+
+    fn check(&self, root: &Path) -> Result<()> {
+        let id = self.id();
+        if let Some(links) = &self.links
+            && !(links == "rayon-core" && id == "rayon-core v1.13.0")
+        {
+            return Err(format!("{id} declares an unreviewed native link to {links}").into());
+        }
+        if self.license.is_none() {
+            return Err(format!("Missing license for {id}").into());
+        }
+        let local = match self.name.as_str() {
+            "burnos" => Some(root.to_owned()),
+            "frink-cuda" => Some(root.join("cpu/cuda")),
+            "frink-metal" => Some(root.join("cpu/metal")),
+            "frink-vulkan" => Some(root.join("cpu/vulkan")),
+            _ => None,
+        };
+        match (local, self.source.as_deref()) {
+            (Some(path), None) if path == self.dir()? => {}
+            (None, Some(CRATES_IO)) => {}
+            _ => return Err(format!("Unexpected source of {id}").into()),
+        }
+        for target in &self.targets {
+            if target.src_path.extension().is_none_or(|s| s != "rs") {
+                return Err(format!("Non-Rust source target declared by {id}").into());
+            }
+            if self.source.is_none() && target.kind.iter().any(|s| s == "custom-build") {
+                return Err(format!("Unexpected build script in {id}").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn cargo(args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args(args)
+        .args(["--locked", "--offline", "--color", "never"])
+        .output()?;
+    if !out.status.success() {
+        return Err(format!(
+            "cargo {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(out.stdout)
+}
+
+// tree selects actual normal and build edges. Metadata alone can include
+// platform- or feature-inactive optional packages.
+fn release_tree(target: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let output = cargo(&[
+        "tree",
+        "-p",
+        "burnos",
+        "--target",
+        target,
+        "-e",
+        "normal,build",
+        "--prefix",
+        "none",
+        "--no-dedupe",
+        "--format",
+        "{p}|{f}",
+    ])?;
+    let mut tree: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for row in std::str::from_utf8(&output)?.lines() {
+        let (label, features) = row.rsplit_once('|').ok_or("Unexpected cargo tree output")?;
+        // Drop display-only path and proc-macro labels. Source identity and
+        // crate type come from metadata, and duplicate name/version IDs fail.
+        let (id, _) = label.split_once(" (").unwrap_or((label, ""));
+        let features = features
+            .split(',')
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(",");
+        tree.entry(id.to_owned()).or_default().insert(features);
+    }
+    Ok(tree)
+}
+
+fn hash_part(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn digest_files(root: &Path, path: &Path, hash: &mut Sha256, local: bool) -> Result<()> {
+    if path.is_symlink() {
+        return Err(format!("Unexpected dependency link at {}", path.display()).into());
+    }
+    if path.is_dir() {
+        let mut entries = fs::read_dir(path)?
+            .map(|r| r.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|p| p.to_string_lossy().replace('\\', "/"));
+        for child in entries {
+            // Cargo's own cache marker is generated after unpacking.
+            if path == root && !local && child.file_name().is_some_and(|s| s == ".cargo-ok") {
+                continue;
+            }
+            digest_files(root, &child, hash, local)?;
+        }
+    } else if path.is_file() {
+        let relative = path
+            .strip_prefix(root)?
+            .to_str()
+            .ok_or("Non-Unicode dependency path")?
+            .replace('\\', "/");
+        hash_part(hash, relative.as_bytes());
+        let bytes = if local {
+            // Local source checkouts may be CRLF on Windows.
+            fs::read_to_string(path)?.replace("\r\n", "\n").into_bytes()
+        } else {
+            fs::read(path)?
+        };
+        hash_part(hash, &bytes);
+    } else {
+        return Err(format!("Irregular dependency file at {}", path.display()).into());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Audit {
+    packages: BTreeMap<String, (Package, String)>,
+}
+
+impl Audit {
+    fn graph(&mut self, target: &str, list: bool) -> Result<String> {
+        let metadata: Metadata = serde_json::from_slice(&cargo(&[
+            "metadata",
+            "--filter-platform",
+            target,
+            "--format-version",
+            "1",
+        ])?)?;
+        let tree = release_tree(target)?;
+        let mut packages = BTreeMap::new();
+        for package in metadata.packages {
+            let id = package.id();
+            if tree.contains_key(&id) && packages.insert(id.clone(), package).is_some() {
+                return Err(format!("Duplicate source for {id}").into());
+            }
+        }
+        let mut scripts = 0;
+        let mut macros = 0;
+        let mut graph = Sha256::new();
+        for (id, features) in &tree {
+            let p = packages
+                .remove(id)
+                .ok_or_else(|| format!("{id} missing in Cargo metadata"))?;
+            p.check(&metadata.workspace_root)?;
+            if p.name == "burnos" {
+                continue;
+            }
+            for target in &p.targets {
+                scripts += usize::from(target.kind.iter().any(|k| k == "custom-build"));
+                macros += usize::from(target.kind.iter().any(|k| k == "proc-macro"));
+            }
+            let (known, digest) = match self.packages.entry(id.clone()) {
+                std::collections::btree_map::Entry::Occupied(e) => {
+                    if e.get().0.manifest_path != p.manifest_path {
+                        return Err(format!("Different source across targets for {id}").into());
+                    }
+                    e.into_mut()
+                }
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let mut h = Sha256::new();
+                    digest_files(p.dir()?, p.dir()?, &mut h, p.source.is_none())?;
+                    e.insert((p, hex(&h.finalize())))
+                }
+            };
+            let line = format!("{id} {digest} {features:?}");
+            if list {
+                println!(
+                    "{target} {line} {}",
+                    known.repository.as_deref().unwrap_or("local")
+                );
+            }
+            hash_part(&mut graph, line.as_bytes());
+        }
+        let digest = hex(&graph.finalize());
+        println!(
+            "{target} • {} dependencies • {scripts} build scripts • {macros} macro crates • {digest}",
+            tree.len() - 1
+        );
+        Ok(digest)
+    }
+}
+
+fn main() -> Result<()> {
+    let mut list = false;
+    let mut output = None;
+    let mut binaries = Vec::new();
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--list") => list = true,
+            Some("--notices") if output.is_none() => {
+                output = Some(PathBuf::from(
+                    args.next().ok_or("Name a new notices folder")?,
+                ))
+            }
+            Some("--binary") => binaries.push(PathBuf::from(
+                args.next().ok_or("Name the executable to check")?,
+            )),
+            _ => return Err("Use audit [--list] [--notices NEW_DIR] [--binary FILE]...".into()),
+        }
+    }
+    let mut audit = Audit::default();
+    let lock = fs::read_to_string("Cargo.lock")?.replace("\r\n", "\n");
+    let lock = hex(&Sha256::digest(lock.as_bytes()));
+    let mut verified = lock == LOCK;
+    println!("Cargo.lock • {lock}");
+    for (target, expected) in TARGETS {
+        verified &= audit.graph(target, list)? == expected;
+    }
+    if !verified {
+        return Err("Unreviewed lockfile, features, or source changes".into());
+    }
+    for path in binaries {
+        audit_binary(&path)?;
+    }
+    if let Some(dir) = output {
+        notices(&audit, &dir)?;
+    }
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// Read load commands and import directories directly, without external tools.
+// Only the two executable formats we produce are supported.
+fn word(data: &[u8], offset: usize) -> Result<usize> {
+    let bytes = data.get(offset..offset + 4).ok_or("Truncated executable")?;
+    Ok(u32::from_le_bytes(bytes.try_into()?) as usize)
+}
+
+fn c_string(data: &[u8], offset: usize) -> Result<&str> {
+    let rest = data.get(offset..).ok_or("Bad import offset")?;
+    let end = rest
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or("Unterminated import name")?;
+    Ok(std::str::from_utf8(&rest[..end])?)
+}
+
+fn mach_imports(data: &[u8]) -> Result<Vec<&str>> {
+    if word(data, 0)? != 0xfeedfacf
+        || !matches!(word(data, 4)?, 0x0100000c | 0x01000007)
+        || word(data, 12)? != 2
+    {
+        return Err("Expected a thin Apple Silicon or Intel Mach-O executable".into());
+    }
+    let mut commands = data
+        .get(32..32 + word(data, 20)?)
+        .ok_or("Truncated load commands")?;
+    let mut imports = Vec::new();
+    for _ in 0..word(data, 16)? {
+        let opcode = word(commands, 0)? & 0x7fffffff;
+        let len = word(commands, 4)?;
+        if len < 8 || len > commands.len() {
+            return Err("Invalid load command length".into());
+        }
+        let (cmd, rest) = commands.split_at(len);
+        match opcode {
+            0x0c | 0x18 | 0x1f | 0x20 | 0x23 => imports.push(c_string(cmd, word(cmd, 8)?)?),
+            0x3a => return Err("Unreviewed lazy dylib information".into()),
+            _ => {}
+        }
+        commands = rest;
+    }
+    if !commands.is_empty() {
+        return Err("Inconsistent Mach-O header".into());
+    }
+    Ok(imports)
+}
+
+fn pe_imports(data: &[u8]) -> Result<Vec<&str>> {
+    let pe = word(data, 0x3c)?;
+    let file = pe + 4;
+    let opt = file + 20;
+    let short = |i| word(data, i).map(|n| n & 0xffff);
+    if word(data, pe)? != 0x4550 || short(file)? != 0x8664 || short(opt)? != 0x20b {
+        return Err("Expected a Windows x64 PE32+ executable".into());
+    }
+    let n_sections = short(file + 2)?;
+    let opt_len = short(file + 16)?;
+    if opt_len < 224 || word(data, opt + 108)? < 14 || word(data, opt + 216)? != 0 {
+        return Err("Unsupported optional header or delayed DLL imports".into());
+    }
+    // Map a virtual address to a raw, file-backed region of its section.
+    let sections = opt + opt_len;
+    let resolve = |rva: usize| -> Result<&[u8]> {
+        for n in 0..n_sections {
+            let section = sections + 40 * n;
+            let start = word(data, section + 12)?;
+            let size = word(data, section + 16)?;
+            if rva >= start && rva - start < size {
+                let file_at = word(data, section + 20)?;
+                return data
+                    .get(file_at + (rva - start)..file_at + size)
+                    .ok_or_else(|| "Bad executable section".into());
+            }
+        }
+        Err("Missing PE import address".into())
+    };
+    let dir = resolve(word(data, opt + 120)?)?;
+    let len = word(data, opt + 124)?;
+    let mut imports = Vec::new();
+    for desc in dir
+        .get(..len)
+        .ok_or("Truncated PE imports")?
+        .as_chunks::<20>()
+        .0
+    {
+        if desc.iter().all(|&v| v == 0) {
+            return Ok(imports);
+        }
+        imports.push(c_string(resolve(word(desc, 12)?)?, 0)?);
+    }
+    Err("No import terminator".into())
+}
+
+fn os_import(name: &str) -> bool {
+    if let Some(fw) = name.strip_prefix("/System/Library/Frameworks/") {
+        let Some((framework, rest)) = fw.split_once(".framework/Versions/") else {
+            return false;
+        };
+        return matches!(
+            framework,
+            "Accelerate"
+                | "ApplicationServices"
+                | "AppKit"
+                | "AudioToolbox"
+                | "CoreAudio"
+                | "CoreFoundation"
+                | "CoreGraphics"
+                | "Foundation"
+                | "Security"
+                | "AVFoundation"
+                | "AVFAudio"
+                | "QuartzCore"
+                | "Carbon"
+        ) && rest
+            .split_once('/')
+            .is_some_and(|(rev, n)| matches!(rev, "A" | "B" | "C" | "Current") && n == framework);
+    }
+    matches!(
+        name,
+        "/usr/lib/libSystem.B.dylib" | "/usr/lib/libiconv.2.dylib" | "/usr/lib/libobjc.A.dylib"
+    ) || matches!(
+        name.to_ascii_lowercase().as_str(),
+        "bcryptprimitives.dll"
+            | "kernel32.dll"
+            | "ntdll.dll"
+            | "ole32.dll"
+            | "oleaut32.dll"
+            | "user32.dll"
+            | "gdi32.dll"
+            | "winmm.dll"
+            | "advapi32.dll"
+            | "winhttp.dll"
+            | "dwmapi.dll"
+            | "shcore.dll"
+            | "shell32.dll"
+            | "comctl32.dll"
+            | "ws2_32.dll"
+            | "api-ms-win-core-synch-l1-2-0.dll"
+            | "api-ms-win-crt-stdio-l1-1-0.dll"
+            | "api-ms-win-crt-locale-l1-1-0.dll"
+            | "api-ms-win-crt-runtime-l1-1-0.dll"
+            | "api-ms-win-crt-math-l1-1-0.dll"
+            | "api-ms-win-crt-heap-l1-1-0.dll"
+            | "api-ms-win-crt-private-l1-1-0.dll"
+            | "api-ms-win-crt-string-l1-1-0.dll"
+            | "api-ms-win-crt-environment-l1-1-0.dll"
+            | "api-ms-win-crt-filesystem-l1-1-0.dll"
+            | "api-ms-win-crt-convert-l1-1-0.dll"
+    )
+}
+
+fn check_code(data: &[u8]) -> Result<()> {
+    // Match a complete SPIR-V version field as well as the magic. One random
+    // 32-bit word alone can occur in voice data.
+    for i in 0..data.len() {
+        let at = &data[i..];
+        let marker = match data[i] {
+            3 if at.len() >= 20 && at[..4] == [3, 2, 35, 7] && at[4] == 0 && at[6..8] == [1, 0] => {
+                "SPIR-V"
+            }
+            b'_' if at.starts_with(b"__global__ void ") || at.starts_with(b"__device__ ") => "CUDA",
+            b'#' if at.starts_with(b"#include <metal_stdlib>") => "Metal",
+            _ => continue,
+        };
+        return Err(format!("Unexpected {marker} payload at file offset {i}").into());
+    }
+    Ok(())
+}
+
+fn audit_binary(path: &Path) -> Result<()> {
+    let data = fs::read(path)?;
+    let windows = data.starts_with(b"MZ");
+    let imports = if windows {
+        pe_imports(&data)?
+    } else {
+        mach_imports(&data)?
+    };
+    if imports.is_empty() {
+        return Err("Expected OS imports".into());
+    }
+    for name in &imports {
+        if windows == name.starts_with('/') || !os_import(name) {
+            return Err(format!("Unreviewed native dependency {name}").into());
+        }
+    }
+    check_code(&data)?;
+    println!(
+        "{} • {} OS imports • {}",
+        path.display(),
+        imports.len(),
+        hex(&Sha256::digest(&data))
+    );
+    for name in imports {
+        println!("    {name}");
+    }
+    Ok(())
+}
+
+const DATA_NOTICES: &str = r#"Voice and model data
+
+BurnOS embeds the US English dictionary, language data, kal, kal16 and slt
+voices supplied by flite-rs 0.3.0. See flite-rs-0.3.0/NOTICE and
+flite-rs-0.3.0/THIRD-PARTY-LICENSES.md for attribution, data conversions
+and the Carnegie Mellon University and University of Edinburgh terms.
+
+For the local speech pack, NVIDIA Parakeet-TDT-0.6B-v3 is licensed under
+Creative Commons Attribution 4.0 International.
+https://creativecommons.org/licenses/by/4.0/
+https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/tree/541d1f99c6b0c3cd0b11a95167540bb8edefd82b
+BurnOS uses Telmo to convert NVIDIA's Q8_0 GGUF and tokenizer to a local
+inference pack. The weights are repackaged, with no new training.
+See telmo-0.5.2/NOTICE for further details.
+
+For local Qwen3-0.6B or Qwen3-1.7B data, the Qwen team's model license is
+Apache License 2.0. See Apache-2.0.txt. The GGUF files are external data assets.
+https://huggingface.co/Qwen/Qwen3-0.6B
+https://huggingface.co/Qwen/Qwen3-1.7B
+https://ollama.com/library/qwen3:0.6b
+https://ollama.com/library/qwen3:1.7b
+Only GGUF data is used. No Ollama executable or service is included.
+User-supplied model files carry their own terms.
+"#;
+
+fn notices(audit: &Audit, out: &Path) -> Result<()> {
+    fs::create_dir(out)?;
+    let mut index = String::from(
+        "BurnOS 2 • Dependencies for macOS and Windows\nIncludes build tools and platform-specific packages.\n\n",
+    );
+    let mit = fs::read_to_string("LICENSE")?;
+    fs::write(out.join("BurnOS-LICENSE.txt"), &mit)?;
+    fs::write(out.join("MODEL-NOTICES.txt"), DATA_NOTICES)?;
+    let apache = audit
+        .packages
+        .get("telmo v0.5.2")
+        .ok_or("Missing Telmo license")?
+        .0
+        .dir()?
+        .join("LICENSE-APACHE");
+    fs::copy(apache, out.join("Apache-2.0.txt"))?;
+    // objc2's three packages declare MIT in their manifests but keep
+    // licensing notes in the upstream repository, outside the archives.
+    let (_, terms) = mit
+        .split_once("Permission is hereby granted")
+        .ok_or("Missing MIT grant")?;
+    fs::write(
+        out.join("objc2-MIT.txt"),
+        format!(
+            "MIT License\n\nobjc2, objc2-encode and objc2-foundation\nMads Marquart and the objc2 contributors\nhttps://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md\n\nPermission is hereby granted{terms}"
+        ),
+    )?;
+    for (id, (p, _)) in &audit.packages {
+        let key = format!("{}-{}", p.name, p.version);
+        let license = p.license.as_ref().ok_or("No license")?;
+        let repo = p.repository.as_deref().unwrap_or("local BurnOS source");
+        let mut files = Vec::new();
+        let dir = p.dir()?;
+        for file in fs::read_dir(dir)? {
+            let f = file?;
+            let label = f
+                .file_name()
+                .into_string()
+                .map_err(|_| "Bad license file name")?;
+            let name = label.to_ascii_uppercase();
+            if f.file_type()?.is_file()
+                && (name.starts_with("LICENSE")
+                    || name.starts_with("NOTICE")
+                    || matches!(
+                        name.as_str(),
+                        "UNLICENSE" | "COPYING" | "THIRD-PARTY-LICENSES.MD"
+                    ))
+            {
+                files.push(PathBuf::from(label));
+            }
+        }
+        if p.name == "fontdue" {
+            files.push("licenses/rust-lang/libm".into());
+            files.push("licenses/xi-editor/xi-unicode".into());
+        }
+        let location = if files.is_empty() {
+            if p.source.is_none() && license == "MIT" {
+                "BurnOS-LICENSE.txt"
+            } else if p.name.starts_with("objc2") && license == "MIT" {
+                "objc2-MIT.txt"
+            } else if p.name.starts_with("frink-") && license == "Apache-2.0" {
+                "Apache-2.0.txt"
+            } else {
+                return Err(format!("Missing notice for {id}").into());
+            }
+        } else {
+            for file in files {
+                let to = out.join(&key).join(&file);
+                fs::create_dir_all(to.parent().ok_or("Missing notice folder")?)?;
+                fs::copy(dir.join(file), to)?;
+            }
+            key.as_str()
+        };
+        index.push_str(&format!("{id} • {license} • {location}\n{repo}\n\n"));
+    }
+    fs::write(out.join("PACKAGES.txt"), index)?;
+    println!("Notices • {}", out.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn reject_unreviewed_native_code() {
+        assert!(os_import("KERNEL32.dll"));
+        assert!(os_import(
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+        ));
+        for name in [
+            "Qt6Core.dll",
+            "libcrypto.dll",
+            "C:\\untrusted\\KERNEL32.dll",
+            "@rpath/libSystem.B.dylib",
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/Other",
+        ] {
+            assert!(!os_import(name));
+        }
+        for payload in [
+            b"// __global__ void fn()".as_slice(),
+            b"__device__ inline float weight()",
+            b"#include <metal_stdlib>",
+            &[3, 2, 35, 7, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            assert!(check_code(payload).is_err());
+        }
+        assert!(check_code(b"voice data \x03\x02\x23\x07 is not a shader").is_ok());
+    }
+
+    #[test]
+    fn mach_load_command_bounds() {
+        let mut file = [0u8; 96];
+        field(&mut file, 0, 0xfeedfacf);
+        field(&mut file, 4, 0x0100000c);
+        field(&mut file, 12, 2);
+        field(&mut file, 16, 1);
+        field(&mut file, 20, 64);
+        field(&mut file, 32, 0x0c);
+        field(&mut file, 36, 64);
+        field(&mut file, 40, 24);
+        let path = "/usr/lib/libSystem.B.dylib";
+        file[56..56 + path.len()].copy_from_slice(path.as_bytes());
+        assert_eq!(mach_imports(&file).unwrap(), [path]);
+        for n in 0..file.len() {
+            assert!(mach_imports(&file[..n]).is_err());
+        }
+        field(&mut file, 40, 0xffff_ffff);
+        assert!(mach_imports(&file).is_err());
+    }
+
+    #[test]
+    fn pe_import_address_and_delay_guard() {
+        let mut file = [0u8; 1024];
+        file[..2].copy_from_slice(b"MZ");
+        field(&mut file, 0x3c, 64);
+        field(&mut file, 64, 0x4550);
+        field(&mut file, 68, 0x00018664);
+        field(&mut file, 84, 240);
+        let opt = 88;
+        field(&mut file, opt, 0x20b);
+        field(&mut file, opt + 108, 16);
+        field(&mut file, opt + 120, 0x1000);
+        field(&mut file, opt + 124, 40);
+        field(&mut file, opt + 240 + 12, 0x1000);
+        field(&mut file, opt + 240 + 16, 512);
+        field(&mut file, opt + 240 + 20, 512);
+        field(&mut file, 512 + 12, 0x1040);
+        file[576..588].copy_from_slice(b"KERNEL32.dll");
+        assert_eq!(pe_imports(&file).unwrap(), ["KERNEL32.dll"]);
+        for n in 0..file.len() {
+            assert!(pe_imports(&file[..n]).is_err());
+        }
+        field(&mut file, opt + 216, 0x1010);
+        assert!(pe_imports(&file).is_err());
+        field(&mut file, opt + 216, 0);
+        field(&mut file, 512 + 12, 0x1200);
+        assert!(pe_imports(&file).is_err());
+    }
+
+    #[test]
+    fn only_reviewed_sources_and_link_tokens() {
+        let mut p = Package {
+            name: "frink-vulkan".to_string(),
+            version: "0.80.0".to_string(),
+            source: Some(CRATES_IO.into()),
+            manifest_path: "burnos/cpu/vulkan/Cargo.toml".into(),
+            targets: vec![],
+            license: Some("MIT".into()),
+            repository: None,
+            links: None,
+        };
+        let root = Path::new("burnos");
+        assert!(
+            p.check(root).is_err(),
+            "GPU crates must come from local CPU adapters"
+        );
+        p.source = None;
+        assert!(p.check(root).is_ok());
+        p.links = Some("native".into());
+        assert!(p.check(root).is_err());
+        p.name = "rayon-core".into();
+        p.version = "1.13.0".into();
+        p.source = Some(CRATES_IO.into());
+        p.links = Some("rayon-core".into());
+        assert!(p.check(root).is_ok());
+        p.version = "2.0.0".into();
+        assert!(p.check(root).is_err());
+    }
+}

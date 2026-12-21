@@ -47,3 +47,10 @@ opt-level = 3
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+# The upstream CPU path references GPU kernel tables even with GPU launches
+# disabled. Local capability adapters keep shader code out of both binaries.
+[patch.crates-io]
+frink-cuda = { path = "cpu/cuda" }
+frink-metal = { path = "cpu/metal" }
+frink-vulkan = { path = "cpu/vulkan" }

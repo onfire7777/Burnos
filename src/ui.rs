@@ -23,6 +23,9 @@ pub struct Surface {
     pub h: usize,
     pub scale: f32,
     pub pixels: Vec<Pixel>,
+    // Upper rows do not change while the lower orb animates.
+    pub(crate) stationary: usize,
+    pub(crate) revision: u64,
 }
 impl Surface {
     fn new(w: usize, h: usize, scale: f32) -> Self {
@@ -31,7 +34,24 @@ impl Surface {
             h,
             scale,
             pixels: vec![[0; 4]; w * h],
+            stationary: 0,
+            revision: 0,
         }
+    }
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn orb_square<'a>(&'a self, buffer: &'a mut Vec<Pixel>) -> &'a [Pixel] {
+        let n = self.h - self.stationary;
+        let band = &self.pixels[self.w * self.stationary..];
+        if n == self.w {
+            return band;
+        }
+        let x = (self.w - n) / 2;
+        buffer.clear();
+        buffer.reserve(n * n);
+        for row in band.chunks_exact(self.w) {
+            buffer.extend_from_slice(&row[x..x + n])
+        }
+        buffer
     }
     fn px(&self, v: f32) -> usize {
         (v * self.scale).round() as usize
@@ -277,6 +297,7 @@ pub struct Painter {
     frame: Surface,
     panel: Option<Surface>,
     key: Option<(Reply, u8, u32)>,
+    revision: u64,
 }
 impl Painter {
     pub fn new() -> Result<Self> {
@@ -287,6 +308,7 @@ impl Painter {
             frame: Surface::default(),
             panel: None,
             key: None,
+            revision: 0,
         })
     }
     pub fn compose(
@@ -300,6 +322,7 @@ impl Painter {
         let scale = scale.clamp(1., 3.);
         let reply = reply.filter(|r| !r.text.is_empty());
         let n = (profile.size as f32 * scale).round() as usize;
+        let mut changed = false;
         if let Some(r) = reply {
             if !self
                 .key
@@ -309,22 +332,34 @@ impl Painter {
                 })
             {
                 self.panel = Some(self.card(r, scale, profile));
+                changed = true;
                 self.key = Some((r.clone(), profile.volume, scale.to_bits()));
             }
         } else {
+            changed = self.panel.is_some();
             self.key = None;
             self.panel = None;
         }
         let w = n.max(self.panel.as_ref().map_or(0, |p| p.w));
         let panel_h = self.panel.as_ref().map_or(0, |p| p.h);
-        if self.frame.w != w || self.frame.h != n + panel_h || self.frame.scale != scale {
-            self.frame = Surface::new(w, n + panel_h, scale)
+        if self.frame.w != w
+            || self.frame.h != n + panel_h
+            || self.frame.scale != scale
+            || self.frame.stationary != panel_h
+        {
+            self.frame = Surface::new(w, n + panel_h, scale);
+            self.frame.stationary = panel_h;
+            changed = true;
         }
-        if let Some(p) = self.panel.as_ref() {
-            if p.w < w {
-                self.frame.pixels[..panel_h * w].fill([0; 4]);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+            self.frame.revision = self.revision;
+            if let Some(p) = self.panel.as_ref() {
+                if p.w < w {
+                    self.frame.pixels[..panel_h * w].fill([0; 4])
+                }
+                self.frame.blit(&p.pixels, p.w, (w - p.w) / 2, 0);
             }
-            self.frame.blit(&p.pixels, p.w, (w - p.w) / 2, 0)
         }
         self.orb.update(state, elapsed);
         self.frame
@@ -602,6 +637,45 @@ pub fn preview(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stationary_band_and_orb_match_combined_surface_on_every_transition() -> Result<()> {
+        let mut painter = Painter::new()?;
+        let mut p = Profile::default();
+        let mut scratch = Vec::new();
+        let mut revision = 0;
+        for (size, scale, text) in [
+            (210, 2., "Hello"),
+            (211, 1.25, "Hello"),
+            (141, 1., ""),
+            (211, 1., "A taller\ncard\nwith three rows"),
+            (320, 1.5, "Tiny"),
+            (320, 1.5, "Next"),
+        ] {
+            p.size = size;
+            let r = Reply::new(Card::Caption, text);
+            let mut top = vec![];
+            for frame in 0..4 {
+                let s = painter.compose(State::default(), 0.05, scale, &p, Some(&r));
+                if frame == 0 {
+                    assert_ne!(revision, s.revision);
+                    revision = s.revision;
+                    top.extend_from_slice(&s.pixels[..s.w * s.stationary]);
+                } else {
+                    assert_eq!(revision, s.revision);
+                    assert_eq!(top, s.pixels[..s.w * s.stationary]);
+                }
+                let n = (size as f32 * scale).round() as usize;
+                assert_eq!(s.stationary, s.h - n);
+                let crop = s.orb_square(&mut scratch);
+                assert_eq!(crop.len(), n * n);
+                let mut result = Surface::new(s.w, s.h, scale);
+                result.pixels[..top.len()].copy_from_slice(&top);
+                result.blit(crop, n, (s.w - n) / 2, s.stationary);
+                assert!(s.pixels == result.pixels);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn mixed_scale_and_long_content_stay_bounded() {
         let mut painter = Painter::new().unwrap();

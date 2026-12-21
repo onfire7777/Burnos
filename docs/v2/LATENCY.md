@@ -94,3 +94,24 @@ target/release/burnos replay NEW_PROFILE_DIR MODELS/qwen3.gguf \
   "What is a good name for a pet dog?" \
   "Name two birds that cannot fly."
 ```
+
+## December 21 · Keep static cards out of the Mac animation loop
+
+A four-second process sample while waiting for permission showed repeated Core Animation image preparation and color conversion. [The shared painter](../../src/ui.rs) now changes the card pixels only when its content or geometry changes. [The Mac panel](../../src/platform/mac.rs) uses [separate Core Animation layers](https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/CoreAnimation_guide/SettingUpLayerObjects/SettingUpLayerObjects.html) for the card and the animated square. The Win32 layered window still receives a single combined image. The same Rust source pixels reconstructed exactly in tests, including odd widths and shifts between 1×, 1.25×, 1.5× and 2×. All ten PNG examples from the two Rust painters compared byte for byte.
+
+We compared [the combined renderer](https://github.com/onfire7777/Burnos/tree/a719072b9dd05600b1313f434f2e5b0be1bdb446) and the two-layer renderer with the same release flags and model files. Each run launched an isolated native window and processed the same recording of “Open settings”. Time includes speech startup, recognition, UI and shutdown. The player and live microphone were disabled. After a first run on each binary the four paired recordings took 12.04–12.06 seconds of elapsed time each. A lower CPU time does not measure end-to-end voice latency or battery life.
+
+| Order | Renderer | User + system CPU seconds | Instructions, billions | First frame, ms |
+|---:|---|---:|---:|---:|
+| Warmup 1 | Combined | 2.02 | 22.66 | 391 |
+| Warmup 2 | Two layers | 1.80 | 14.30 | 164 |
+| 1 | Two layers | 2.12 | 13.78 | 107 |
+| 2 | Combined | 2.60 | 22.25 | 161 |
+| 3 | Combined | 2.92 | 22.27 | 107 |
+| 4 | Two layers | 1.94 | 13.83 | 117 |
+
+Mean process CPU time across the two measured runs per version fell from 2.76 to 2.03 seconds, about 26%. Mean instructions fell about 38%. Startup varied with other activity and the second pair showed a 10 ms increase. The first pair showed a 54 ms reduction. Repeat on other displays and Windows before generalizing.
+
+```sh
+BURNOS_MODELS="$PWD/models" /usr/bin/time -lp target/release/burnos rehearse 12 open-settings.wav
+```

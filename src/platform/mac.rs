@@ -55,7 +55,10 @@ impl Drop for Owned {
 pub struct Window {
     app: Retained<Obj>,
     panel: Retained<Obj>,
-    layer: Retained<Obj>,
+    orb_layer: Retained<Obj>,
+    panel_layer: Retained<Obj>,
+    panel_revision: Option<u64>,
+    scratch: Vec<crate::ui::Pixel>,
     mode: Retained<NSString>,
     space: Owned,
     center: NSPoint,
@@ -97,6 +100,12 @@ impl Window {
             let _: () = msg_send![&*panel,setBackgroundColor:clear];
             let view: Retained<Obj> = msg_send![class!(NSView), new];
             let layer: Retained<Obj> = msg_send![class!(CALayer), layer];
+            // The host layer owns both pieces. Only the lower square
+            // changes during an animation. The card can stay composited.
+            let orb_layer: Retained<Obj> = msg_send![class!(CALayer), layer];
+            let panel_layer: Retained<Obj> = msg_send![class!(CALayer), layer];
+            let _: () = msg_send![&*layer,addSublayer:&*panel_layer];
+            let _: () = msg_send![&*layer,addSublayer:&*orb_layer];
             let _: () = msg_send![&*view,setLayer:&*layer];
             let _: () = msg_send![&*view,setWantsLayer:true];
             let _: () = msg_send![&*panel,setContentView:&*view];
@@ -104,7 +113,10 @@ impl Window {
             Ok(Self {
                 app,
                 panel,
-                layer,
+                orb_layer,
+                panel_layer,
+                panel_revision: None,
+                scratch: vec![],
                 mode,
                 area,
                 space: Owned::new(CGColorSpaceCreateDeviceRGB())?,
@@ -143,14 +155,53 @@ impl Window {
             let _: () = msg_send![&*self.panel,setFrame:rect, display:false];
         }
     }
+    fn image(space: &Owned, width: usize, pixels: &[crate::ui::Pixel]) -> Result<Owned> {
+        debug_assert!(width > 0 && !pixels.is_empty() && pixels.len().is_multiple_of(width));
+        // SAFETY: CFDataCreate copies our contiguous four-byte BGRA rows.
+        // Both provider and color space are retained for the image's lifetime.
+        unsafe {
+            let data = Owned::new(CFDataCreate(
+                null(),
+                pixels.as_ptr().cast(),
+                std::mem::size_of_val(pixels) as isize,
+            ))?;
+            let provider = Owned::new(CGDataProviderCreateWithCFData(data.0))?;
+            Owned::new(CGImageCreate(
+                width,
+                pixels.len() / width,
+                8,
+                32,
+                width * 4,
+                space.0,
+                0x2002,
+                provider.0,
+                null(),
+                false,
+                0,
+            ))
+        }
+    }
     pub fn render(&mut self, frame: &Surface, top: bool, orb: u32) -> Result<()> {
         self.orb = orb as f64;
         let size = NSSize::new(
             frame.w as f64 / frame.scale as f64,
             frame.h as f64 / frame.scale as f64,
         );
-        // SAFETY: CFDataCreate copies exactly four consecutive bytes per BGRA pixel.
-        // The CGImage retains provider and color space, CALayer retains its CGImage contents.
+        let static_changed = self.panel_revision != Some(frame.revision);
+        let n = frame.h - frame.stationary;
+        let moving = Self::image(&self.space, n, frame.orb_square(&mut self.scratch))?;
+        let panel = if static_changed && frame.stationary > 0 {
+            Some(Self::image(
+                &self.space,
+                frame.w,
+                &frame.pixels[..frame.w * frame.stationary],
+            )?)
+        } else {
+            None
+        };
+        // SAFETY: The AppKit host view is unflipped. Its child frames use
+        // points from the bottom edge. CALayer retains each CGImage after
+        // setting contents. No fallible calls occur inside the transaction.
         autoreleasepool(|_| unsafe {
             if !self.displayed || self.top != top {
                 let _: () = msg_send![&*self.panel,setLevel:if top {3isize}else{0isize}];
@@ -160,29 +211,28 @@ impl Window {
                 self.last_size = size;
                 self.place();
             }
-            let data = Owned::new(CFDataCreate(
-                null(),
-                frame.pixels.as_ptr().cast(),
-                (frame.pixels.len() * 4) as isize,
-            ))?;
-            let provider = Owned::new(CGDataProviderCreateWithCFData(data.0))?;
-            let image = Owned::new(CGImageCreate(
-                frame.w,
-                frame.h,
-                8,
-                32,
-                frame.w * 4,
-                self.space.0,
-                0x2002,
-                provider.0,
-                null(),
-                false,
-                0,
-            ))?;
             let _: () = msg_send![class!(CATransaction), begin];
             let _: () = msg_send![class!(CATransaction),setDisableActions:true];
-            let _: () = msg_send![&*self.layer,setContentsScale:frame.scale as f64];
-            let _: () = msg_send![&*self.layer,setContents:image.0.cast::<Obj>()];
+            if static_changed {
+                let scale = frame.scale as f64;
+                let side = n as f64 / scale;
+                let orb_frame = NSRect::new(
+                    NSPoint::new(((frame.w - n) / 2) as f64 / scale, 0.),
+                    NSSize::new(side, side),
+                );
+                let panel_frame = NSRect::new(
+                    NSPoint::new(0., side),
+                    NSSize::new(size.width, frame.stationary as f64 / scale),
+                );
+                let _: () = msg_send![&*self.orb_layer,setContentsScale:scale];
+                let _: () = msg_send![&*self.orb_layer,setFrame:orb_frame];
+                let _: () = msg_send![&*self.panel_layer,setContentsScale:scale];
+                let _: () = msg_send![&*self.panel_layer,setFrame:panel_frame];
+                let contents = panel.as_ref().map_or(null(), |image| image.0.cast::<Obj>());
+                let _: () = msg_send![&*self.panel_layer,setContents:contents];
+                self.panel_revision = Some(frame.revision);
+            }
+            let _: () = msg_send![&*self.orb_layer,setContents:moving.0.cast::<Obj>()];
             let _: () = msg_send![class!(CATransaction), commit];
             if !self.displayed {
                 let _: () = msg_send![&*self.panel, orderFrontRegardless];

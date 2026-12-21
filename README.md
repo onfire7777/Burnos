@@ -57,8 +57,8 @@ This is an **alpha** in the existing Burnos repository. Both desktop targets use
 The offline loop supports local speech, dense Qwen3 GGUF models, workspace tools, [Mnemosyne memory](docs/v2/MEMORY.md) and task controls. A model can propose a change. The app owns the decision to apply it. Tool scope, provider support, voice fidelity and platform checks are still evolving. The [migration cases](docs/v2/LEGACY.md) and [research inventory](docs/v2/SOURCES.md) distinguish implemented behavior from planned work.
 
 - [Using the voice controls](docs/GETTING_STARTED.md#review-and-stop-work-by-voice) · [Model picker example](docs/assets/local-models.png) · [Voice picker example](docs/assets/voice-picker.png)
-- [Conversations, recall, sources and erasure](docs/v2/MEMORY.md) · The packaged Mnemosyne service is the sole non-Rust runtime exception.
-- [Architecture](docs/ARCHITECTURE.md) and [Rust dependency review](docs/v2/DEPENDENCIES.md)
+- [Conversations, recall, sources and erasure](docs/v2/MEMORY.md) · The Rust app communicates with the packaged Mnemosyne service over MCP.
+- [Architecture](docs/ARCHITECTURE.md) and [Rust dependency review](docs/v2/DEPENDENCIES.md) · [Moli and Obscura comparison](docs/v2/BROWSERS.md)
 - [Windows build checks](docs/WINDOWS_RELEASE.md) and [contributing](CONTRIBUTING.md)
 - [0.27 source and historical downloads](https://github.com/onfire7777/Burnos/tree/fffce3370c91e6aef34798e32a56e3b0c794fd6d)
 

@@ -7,7 +7,7 @@
 3. [Command parsing](../src/commands.rs) and the [harness](../src/harness.rs) handle settings, wake state, literal dictation, emergency stop, task state and review. These paths can work without a language model. Voice confirmation is a convenience control. Anyone in earshot may speak.
 4. [The local model](../src/brain.rs) runs on a worker. Agent tool requests are parsed as bounded data. [Workspace tools](../src/tools.rs) check paths and inputs. [Desktop proposals](../src/desktop.rs) retain a target for a second check before dispatch. Headless replays use a detached test backend.
 5. [The store](../src/store.rs) locks a private profile and replaces saved state through a temporary file. Jobs interrupted at exit become paused or unconfirmed. [The task lifecycle](../src/harness/lifecycle.rs) separates a request for review from a confirmed action and from waiting on a child. A restarted app never silently repeats a command.
-6. [Rust memory commands](../src/harness/recall.rs) manage one [private Mnemosyne worker](../src/memory.rs) through [bounded stdio](../src/mcp.rs). The Rust app owns conversation history and active jobs. Mnemosyne owns long-term memory. The [service boundary](v2/MEMORY.md) is the only approved non-Rust runtime dependency.
+6. [Rust memory commands](../src/harness/recall.rs) manage one [private Mnemosyne worker](../src/memory.rs) through [bounded stdio](../src/mcp.rs). The Rust app owns conversation history and active jobs. Mnemosyne owns long-term memory. The [memory service](v2/MEMORY.md) and [browser engine](v2/BROWSERS.md) have separate runtime inventories.
 
 ## Platform boundary
 

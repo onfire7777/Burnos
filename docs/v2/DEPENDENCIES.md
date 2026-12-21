@@ -1,6 +1,8 @@
 # BurnOS 2.0 · Dependency and model review
 
-**The two desktop executables use Rust crates for speech, inference, graphics, local state and tooling.** Both call operating system services through Rust bindings. The one package-level exception is the separate [Mnemosyne memory service](MEMORY.md). Its own dependency lockfiles, embedded CPython, SQLite, Rust acceleration and binary modules are outside the two Cargo graphs below. The Rust packager inventories them separately.
+**The two desktop executables use Rust crates for speech, inference, graphics, local state and tooling.** Both call operating system services through Rust bindings. The separate [Mnemosyne memory service](MEMORY.md) runs over MCP. Its own dependency lockfiles, embedded CPython, SQLite, Rust acceleration and binary modules are outside the two Cargo graphs below. The Rust packager inventories them separately.
+
+The [Rust-first policy](PLAN.md#contract) also permits a dedicated native runtime when it materially improves the product. See the [browser comparison](BROWSERS.md) for V8. The two graph counts cover only the BurnOS executables.
 
 This is a build boundary. The compiler, linker, SDKs and system frameworks still exist. Several dependencies use Rust’s `std::arch` intrinsics and inline `asm!` for CPU instructions, including [Telmo’s ARM conversions](https://github.com/mesa-hills-research/telmo/blob/28e62eff971563947bbe2e803061409de1ff84ce/src/kernels/neon.rs#L247-L281) and [Frink Quant’s ARM dot products](https://github.com/antonellof/frink/blob/0efa9a530661eb4b53c597ea07726e970e254987/crates/frink-quant/src/repack/neon/mod.rs). No separate assembler, C compiler step or foreign object is supplied by those crates. A stricter requirement of zero inline assembly would require additional work.
 

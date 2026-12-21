@@ -648,10 +648,10 @@ impl Harness {
                     && self.awake
                     && !self.input_off
                 {
-                    self.observe(&turn, id, run);
-                    self.data().remember_turn(turn);
+                    self.remember_dialogue(turn, id, run);
                 }
                 self.store.save()?;
+                self.deliver_dialogue();
                 if self.muted || self.dictating || self.pending.is_some() || !self.awake {
                     return Ok(None);
                 }
@@ -855,6 +855,7 @@ impl Harness {
             }
             Action::Clear => {
                 self.hard_stop();
+                self.abandon_delivery();
                 let p = self.data();
                 p.history.clear();
                 p.new_conversation()?;

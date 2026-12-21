@@ -3,14 +3,16 @@
 use super::personal::{Question, declarative};
 use super::*;
 use crate::memory::{self, Operation as Op, Reply as Answer};
+use crate::store::Observation;
 use std::collections::VecDeque;
+mod delivery;
 
 pub(super) struct PendingRead {
     result: memory::Ticket,
     turn: u64,
     owner: Option<(u64, u64)>,
     cancel: Cancel,
-    background: bool,
+    observation: Option<Observation>,
     changing: bool,
     saved_words: Option<String>,
     question: Option<Question>,
@@ -23,7 +25,7 @@ pub(super) struct Recall {
     pub sources: Vec<String>,
     selected: Option<(Instant, Vec<memory::Hit>)>,
     pub turn: u64,
-    failed: bool,
+    delivery: delivery::Delivery,
 }
 impl Recall {
     pub fn busy(&self) -> bool {
@@ -44,7 +46,7 @@ impl Recall {
     pub fn interrupt(&mut self) {
         self.turn += 1;
         for p in &self.pending {
-            if !p.background {
+            if p.observation.is_none() {
                 p.cancel.store(true, Ordering::Release);
             }
         }
@@ -60,6 +62,7 @@ impl Harness {
             self.store.dir.join("mnemosyne/memory"),
             self.profile().memory_on,
         ));
+        self.deliver_dialogue();
     }
 
     fn request_memory(
@@ -71,7 +74,11 @@ impl Harness {
         if !self.profile().memory_on && !matches!(action, Op::Status) {
             return Err("Memory is paused. Say turn on memory first.".into());
         }
-        let background = matches!(action, Op::Observe { .. });
+        let observation = if let Op::Observe { .. } = action {
+            self.memory.delivery.sending
+        } else {
+            None
+        };
         let changing = matches!(action, Op::Erase(_) | Op::Revise(_));
         let saved_words = match &action {
             Op::Remember(words) => Some(words.clone()),
@@ -95,7 +102,7 @@ impl Harness {
             result,
             turn: self.memory.turn,
             cancel,
-            background,
+            observation,
             changing,
             saved_words,
             question,
@@ -139,30 +146,10 @@ impl Harness {
             if linked || normal(&turn.request) == old || normal(&turn.answer) == old {
                 turn.superseded = true;
                 turn.allow_lookup = false;
+                turn.pending = None;
             }
         }
         self.store.save()
-    }
-
-    pub(super) fn observe(&mut self, turn: &Dialogue, id: u64, run: u64) {
-        if !self.profile().memory_on
-            || !self.profile().record_turns
-            || !self.memory.connected()
-            || sensitive(&normal(&turn.request))
-            || sensitive(&normal(&turn.answer))
-        {
-            return;
-        }
-        let session = format!("voice-{}", self.profile().conversation);
-        let op = Op::Observe {
-            session: session.clone(),
-            id: format!("burnos-{session}-{id}-{run}"),
-            request: turn.request.clone(),
-            answer: turn.answer.clone(),
-        };
-        if self.request_memory(op, None, None).is_err() {
-            self.memory.failed = true;
-        }
     }
 
     pub(super) fn lookup(&self, job: &Job, cancel: &Cancel) -> Option<memory::Ticket> {
@@ -191,6 +178,9 @@ impl Harness {
     }
 
     pub(super) fn poll_memory(&mut self) -> Result<Option<Reply>> {
+        if self.memory.delivery.due() {
+            self.deliver_dialogue();
+        }
         while let Some(first) = self.memory.pending.front() {
             let result = match first.result.try_recv() {
                 Ok(value) => value,
@@ -198,8 +188,8 @@ impl Harness {
                 Err(mpsc::TryRecvError::Disconnected) => Err("Memory worker stopped".into()),
             };
             let request = self.memory.pending.pop_front().unwrap();
-            if request.background {
-                self.memory.failed |= result.is_err();
+            if let Some(marker) = request.observation {
+                self.delivered(marker, matches!(result, Ok(Answer::Observed { .. })))?;
                 continue;
             }
             let active = request.turn == self.memory.turn
@@ -263,11 +253,7 @@ impl Harness {
                     } else {
                         "on for explicit memories only"
                     };
-                    let warning = if self.memory.failed {
-                        " A previous turn may not have been saved."
-                    } else {
-                        ""
-                    };
+                    let warning = self.delivery_status();
                     let mut r =
                         Reply::new(Card::Memory, format!("Mnemosyne is {status}.{warning}"));
                     if warning.is_empty() {
@@ -289,7 +275,25 @@ impl Harness {
                 }
                 Answer::Review(preview) => {
                     if preview.count == 0 {
-                        Reply::new(Card::Memory, "No matching memories.")
+                        let matches = self.local_topic(&preview.query, &[]);
+                        let p = self.profile();
+                        let local = p
+                            .history
+                            .iter()
+                            .any(|d| matches(&d.request) || matches(&d.answer))
+                            || p.jobs.iter().any(|j| {
+                                j.role == Role::Talk && (matches(&j.goal) || matches(&j.result))
+                            })
+                            || p.facts.iter().any(|f| matches(&f.text));
+                        if local {
+                            let summary = format!(
+                                "I found local history only. Remove the matching chat entries and any waiting saves about “{}”?",
+                                preview.query
+                            );
+                            self.review(Action::EraseMemory(preview), summary)
+                        } else {
+                            Reply::new(Card::Memory, "No matching memories.")
+                        }
                     } else {
                         let mut examples = preview.examples.clone();
                         examples.dedup();
@@ -307,6 +311,10 @@ impl Harness {
                         self.review(Action::EraseMemory(preview), summary)
                     }
                 }
+                Answer::Erased { count: 0, .. } => Reply::new(
+                    Card::Memory,
+                    "Removed matching local chat entries. I checked that no matching records remain in Mnemosyne.",
+                ),
                 Answer::Erased { count, .. } => Reply::new(
                     Card::Memory,
                     format!(
@@ -381,7 +389,7 @@ impl Harness {
         Ok(None)
     }
 
-    fn scrub_conversation(&mut self, query: &str, sources: &[String]) -> Result<()> {
+    fn local_topic(&self, query: &str, sources: &[String]) -> impl Fn(&str) -> bool + use<> {
         // Respect Mnemosyne's phrase-or-content-word erasure preview. Drop
         // answers based on an erased source even if they paraphrased it.
         let q = normal(query);
@@ -389,9 +397,9 @@ impl Harness {
         let words = q
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty() && !stop.split_whitespace().any(|w| w == *s))
+            .map(str::to_owned)
             .collect::<Vec<_>>();
-        self.session.clear();
-        let p = self.data();
+        let p = self.profile();
         let linked: Vec<String> = p
             .jobs
             .iter()
@@ -403,7 +411,7 @@ impl Harness {
             })
             .map(|j| j.goal.clone())
             .collect();
-        let matches = |s: &str| {
+        move |s: &str| {
             if linked.iter().any(|goal| goal == s) {
                 return true;
             }
@@ -413,7 +421,12 @@ impl Harness {
                     && words
                         .iter()
                         .all(|w| s.split(|c: char| !c.is_alphanumeric()).any(|v| v == *w))
-        };
+        }
+    }
+    fn scrub_conversation(&mut self, query: &str, sources: &[String]) -> Result<()> {
+        let matches = self.local_topic(query, sources);
+        self.session.clear();
+        let p = self.data();
         p.history
             .retain(|h| !matches(&h.request) && !matches(&h.answer));
         p.new_conversation()?;
@@ -518,6 +531,7 @@ impl Harness {
             self.stop_chat()?;
             self.memory.interrupt();
             self.session.clear();
+            self.abandon_delivery();
             self.data().memory_on = false;
             self.data().new_conversation()?;
             self.store.save()?;
@@ -542,6 +556,9 @@ impl Harness {
                 | "save conversations"
         ) {
             let on = matches!(line, "remember conversations" | "save conversations");
+            if !on {
+                self.abandon_delivery();
+            }
             self.data().record_turns = on;
             self.store.save()?;
             return Ok(card(if on {

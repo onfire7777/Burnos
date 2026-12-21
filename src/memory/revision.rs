@@ -191,6 +191,7 @@ mod tests {
         s.apply(Operation::Observe {
             session: "voice-1".into(),
             id: "turn-101".into(),
+            mentioned_at: "2026-01-01T00:00:00Z".into(),
             request: old.into(),
             answer: "What does Pepper like to eat?".into(),
         })?;

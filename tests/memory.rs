@@ -421,3 +421,80 @@ fn reviewed_corrections_survive_restart_and_leave_other_sources_alone() -> Resul
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires BURNOS_TEST_MEMORY and BURNOS_QWEN"]
+fn unavailable_service_recovers_once_without_reviving_erased_evidence() -> Result<()> {
+    let dir = ProfileDir::fresh("retry")?;
+    let model = PathBuf::from(std::env::var("BURNOS_QWEN")?);
+    let mut h = Harness::open(&dir.0, model.clone(), None, Desktop::new(Detached, true))?;
+    h.attach_memory(dir.0.join("unavailable"));
+    assert_eq!(
+        hear(&mut h, "My telescope is named Comet.").card,
+        Card::Caption
+    );
+    hear(&mut h, "New conversation");
+    drop(h);
+    let profile = dir.0.join("profile.json");
+    let pending = std::fs::read(&profile)?;
+    let snapshot: serde_json::Value = serde_json::from_slice(&pending)?;
+    assert!(snapshot["history"][0]["pending"]["said"].is_u64());
+    let open = || dir.open(model.clone());
+    let mut h = open()?;
+    assert!(
+        hear(&mut h, "What is my telescope named?")
+            .text
+            .contains("Comet")
+    );
+    let original = hear(&mut h, "Show sources").text;
+    assert!(original.contains("Source "));
+    drop(h);
+    let delivered: serde_json::Value = serde_json::from_slice(&std::fs::read(&profile)?)?;
+    assert!(delivered["history"][0].get("pending").is_none());
+
+    // Service already wrote the evidence but the host died before clearing
+    // its marker. A second attempt must not produce a second pair of records.
+    std::fs::write(&profile, &pending)?;
+    let mut h = open()?;
+    assert_eq!(
+        hear(&mut h, "Recall telescope").text,
+        "1. My telescope is named Comet."
+    );
+    assert_eq!(hear(&mut h, "Show sources").text, original);
+    let review = hear(&mut h, "Forget about telescope");
+    assert!(review.text.contains("1 matching record"), "{review:?}");
+    assert!(hear(&mut h, &approval(&review)).text.contains("Removed 1"));
+    assert!(h.profile().history.is_empty());
+    drop(h);
+
+    // Force an obsolete host receipt against the *same* service tombstone.
+    std::fs::write(&profile, &pending)?;
+    let mut h = open()?;
+    assert!(!hear(&mut h, "Recall telescope").text.contains("Comet"));
+    let local = hear(&mut h, "Forget about telescope");
+    assert!(local.text.contains("local history only"), "{local:?}");
+    let approve = approval(&local);
+    hear(&mut h, "Cancel");
+    assert_eq!(hear(&mut h, &approve).card, Card::Error);
+    assert_eq!(h.profile().history.len(), 1);
+    let approve = approval(&hear(&mut h, "Forget about telescope"));
+    assert!(
+        hear(&mut h, &approve)
+            .text
+            .contains("Removed matching local")
+    );
+    assert!(h.profile().history.is_empty());
+    drop(h);
+    let mut h = open()?;
+    assert!(
+        hear(&mut h, "Forget about telescope")
+            .text
+            .contains("No matching")
+    );
+    assert!(
+        !hear(&mut h, "What is my telescope named?")
+            .text
+            .contains("Comet")
+    );
+    Ok(())
+}

@@ -98,6 +98,7 @@ pub enum Operation {
     Observe {
         session: String,
         id: String,
+        mentioned_at: String,
         request: String,
         answer: String,
     },
@@ -514,6 +515,7 @@ impl Server {
             Operation::Observe {
                 session,
                 id,
+                mentioned_at,
                 request,
                 answer,
             } => {
@@ -524,7 +526,7 @@ impl Server {
                     return Err("Skipped private conversation".into());
                 }
                 let data = self.invoke("observe_turn", json!({
-                    "session_id":session,"observation_id":id,"user_text":request,"assistant_text":answer,
+                    "session_id":session,"observation_id":id,"mentioned_at":mentioned_at,"user_text":request,"assistant_text":answer,
                     "source_trust_tier":1
                 }))?;
                 string(&data, "episode_id")?;
@@ -593,9 +595,8 @@ impl Server {
                 }))
             }
             Operation::Erase(preview) => {
-                if preview.count == 0 {
-                    return Err("No matching memory".into());
-                }
+                // Even a local-only match needs a fresh service check. A
+                // save since preview makes the empty selection stale, too.
                 let data = self.invoke(
                     "forget_matching",
                     json!({"query":preview.query,"dry_run":false,"confirm_token":preview.token}),
@@ -884,6 +885,7 @@ mod tests {
         let receipt = second.apply(Operation::Observe {
             session: "test-only".into(),
             id: "unique-3".into(),
+            mentioned_at: "2026-01-01T00:00:00Z".into(),
             request: "I keep the cobalt notebook in the blue cabinet.".into(),
             answer: "The shelf is purple.".into(),
         })?;

@@ -71,6 +71,15 @@ pub struct Fact {
     pub created: u64,
     pub source: String,
 }
+/// Receipt key for an eligible turn whose durable save is unconfirmed.
+/// No separate queue of conversation text survives removal of the turn.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Observation {
+    pub id: u64,
+    pub run: u64,
+    pub said: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Dialogue {
     pub request: String,
@@ -84,6 +93,8 @@ pub struct Dialogue {
     /// Keep exact transcript playback without reusing an outdated fact.
     #[serde(default)]
     pub superseded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending: Option<Observation>,
 }
 
 pub const CHAT_HISTORY: usize = 16;
@@ -213,6 +224,7 @@ impl Profile {
                 session: d.session,
                 allow_lookup: d.allow_lookup,
                 superseded: false,
+                pending: None,
             })
             .collect()
     }

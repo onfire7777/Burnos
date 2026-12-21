@@ -83,6 +83,32 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) memory_source: Option<String>,
 }
+impl Job {
+    pub(crate) fn new(id: u64, role: Role, goal: &str) -> Self {
+        Self {
+            id,
+            role,
+            goal: goal.to_owned(),
+            run: 0,
+            status: Status::Paused,
+            result: String::new(),
+            progress: String::new(),
+            created: now(),
+            terminal: None,
+            parent: None,
+            batch: None,
+            cwd: PathBuf::new(),
+            evidence: vec![],
+            skill: None,
+            skill_rated: false,
+            provider: None,
+            grant: None,
+            memory_source: None,
+            result_inputs: vec![],
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Terminal {
     pub cwd: PathBuf,

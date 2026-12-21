@@ -17,6 +17,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 
 | Say | What happens |
 |---|---|
+| “Stop talking” · “How far is the moon?” | [Interrupt a reply](docs/v2/LOCAL_VOICE.md#talk-over-a-reply). A general question asked over speech gets a temporary local answer. |
 | “Show context” · “New conversation” | Check this chat’s window or start fresh. |
 | “What did we talk about last time?” | Hear excerpts from your previous conversation without leaving this one. |
 | “Recall telescope” · “Use that memory to write a note” | [Give a local agent one verified statement](docs/v2/MEMORY.md#give-a-local-agent-one-memory). Review the note separately. |

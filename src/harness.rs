@@ -2,6 +2,7 @@
 mod controls;
 mod conversation;
 mod foreground;
+mod interruption;
 mod lifecycle;
 mod model_picker;
 mod personal;
@@ -155,6 +156,7 @@ pub struct Harness {
     terminal_workers: processes::Workers,
     memory: recall::Recall,
     early_speech: bool,
+    question: Option<interruption::Question>,
     session: brain::window::Window,
     pub store: Store,
     pub muted: bool,
@@ -214,6 +216,7 @@ impl Harness {
             terminal_workers: Default::default(),
             memory: recall::Recall::default(),
             early_speech: false,
+            question: None,
             session: brain::window::Window::default(),
             awake: store.data.wake.is_none(),
             input_off: store.data.input_off,
@@ -265,7 +268,8 @@ impl Harness {
         &self.store.data
     }
     pub fn busy(&self) -> bool {
-        !self.running.is_empty()
+        self.question.is_some()
+            || !self.running.is_empty()
             || self.memory.busy()
             || self.picker.busy()
             || self.providers.busy()
@@ -277,9 +281,11 @@ impl Harness {
         &mut self.store.data
     }
     fn bump_speech(&mut self) {
+        self.question.take();
         self.speech_epoch += 1;
     }
     fn stop_chat(&mut self) -> Result<()> {
+        self.question.take();
         let ids: Vec<_> = self
             .profile()
             .jobs
@@ -483,27 +489,9 @@ impl Harness {
             .and_then(|id| p.terminals.get(&id))
             .map(|t| t.cwd.clone())
             .unwrap_or_default();
-        let mut job = Job {
-            id,
-            role,
-            goal: goal.to_owned(),
-            run: 0,
-            status: Status::Paused,
-            result: String::new(),
-            progress: String::new(),
-            created: now(),
-            terminal,
-            parent: None,
-            batch: None,
-            cwd,
-            evidence: vec![],
-            skill: None,
-            skill_rated: false,
-            provider: None,
-            grant: None,
-            memory_source: None,
-            result_inputs: vec![],
-        };
+        let mut job = Job::new(id, role, goal);
+        job.terminal = terminal;
+        job.cwd = cwd;
         match input {
             JobInput::Local => {}
             JobInput::Skill(skill) => job.skill = Some(skill),
@@ -864,6 +852,9 @@ impl Harness {
         self.poll_voice(false)
     }
     pub(crate) fn poll_voice(&mut self, occupied: bool) -> Option<Reply> {
+        if let Some(reply) = self.poll_question() {
+            return Some(reply);
+        }
         self.poll_inner(occupied).map(|r| self.keep(r))
     }
     fn poll_inner(&mut self, occupied: bool) -> Option<Reply> {
@@ -894,7 +885,7 @@ impl Harness {
             Err(e) => return Some(Reply::error(e)),
         }
         let occupied = occupied
-            || self.talking()
+            || self.in_conversation()
             || self.memory.busy()
             || self.providers.connecting()
             || self.picker.busy();
@@ -1717,6 +1708,9 @@ impl Harness {
     }
     pub fn hear(&mut self, raw: &str) -> Reply {
         let line = normal(raw);
+        if !line.is_empty() {
+            self.question.take();
+        }
         if !self.muted && self.awake && !self.dictating && !line.is_empty() {
             self.memory.turn += 1;
         }
@@ -1968,16 +1962,8 @@ impl Harness {
             self.bump_speech();
             return Ok(Reply::silent(Card::Caption, "Dismissed."));
         }
-        if line == "stop talking" || line == "be quiet" {
-            self.stop_chat()?;
-            self.memory.interrupt();
-            self.bump_speech();
-            if let Some(pending) = self.pending.as_mut() {
-                let mut visible = pending.present(&mut self.last_challenge);
-                visible.spoken.clear();
-                return Ok(visible);
-            }
-            return Ok(Reply::quiet());
+        if matches!(line, "stop talking" | "stop speaking" | "be quiet") {
+            return self.quiet();
         }
         if line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes") {
             return self.confirm(line);

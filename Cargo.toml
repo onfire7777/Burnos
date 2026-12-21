@@ -16,6 +16,7 @@ publish = false
 rayon = "1.12"
 loqui-g2p = "=0.4.0"
 capta = "0.2.0"
+sonora-aec3 = "=0.3.0"
 flite-rs = { version = "0.3", default-features = false, features = ["kal16", "clustergen"] }
 telmo = { version = "0.5.2", default-features = false }
 serde = { version = "1", features = ["derive"] }

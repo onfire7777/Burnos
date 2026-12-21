@@ -8,7 +8,7 @@ This branch builds both desktop apps from the same Rust source. A previous Windo
 2. Say **“I’m ready.”** Try “Open settings”, “Set volume to fifty”, then “Make the orb smaller”.
 3. Say “Open a terminal” and “List files”. A new profile starts with a private workspace. To test an agent, ask “Start an agent to count the files”. Ask “Show tasks” for progress. Review actions before approval.
 4. Say “Memory status”, then “Remember that my notebook is blue”. Try “New conversation”, “What color is my notebook?” and “Show sources”. Say “Correct that to my notebook is green” to review a replacement. See [memory controls](v2/MEMORY.md) for the pause, save and forget choices.
-5. Say “Stop everything” to interrupt. Say “Turn off the microphone” to close input. Click the orb to reopen it.
+5. While BurnOS speaks, try [“What is the capital of Japan?”](v2/LOCAL_VOICE.md#talk-over-a-reply) for a temporary local answer. Say “Stop talking” before asking about memory or giving a command. Say “Stop everything” to interrupt. Say “Turn off the microphone” to close input. Click the orb to reopen it.
 
 For a safe first run, use fictional data and an empty workspace. See [privacy](PRIVACY.md) before granting additional permissions.
 

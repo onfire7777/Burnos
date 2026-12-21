@@ -214,10 +214,12 @@ fn play(
     let mut bytes = Vec::with_capacity(64 + audio.samples.len() * 2);
     flite_rs::write_wav(&audio, &mut bytes)?;
     let length = Duration::from_secs_f64(audio.samples.len() as f64 / rate as f64);
+    let reference = super::echo::Reference::prepare(&audio);
     if id != levels.output_epoch.load(Acquire) {
         return Ok(());
     }
     levels.echo.store(true, Release);
+    let _playing = levels.reference.start(reference);
     levels.speaking.store(true, Release);
     audio::play(&bytes, length, |offset| {
         if id != levels.output_epoch.load(Acquire) {

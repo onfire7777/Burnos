@@ -7,8 +7,7 @@ use crate::{
         Gesture, Window,
         microphone::{Decision, Microphone},
     },
-    speaker,
-    store::{self, Role, Status},
+    speaker, store,
     ui::Painter,
     voice::{Event, Source, Voice},
 };
@@ -173,13 +172,13 @@ impl App {
         self.show(Reply::silent(Card::Microphone, help));
     }
 
-    fn heard(&mut self, line: &str) {
+    fn turn(&mut self, quiet: bool, receive: impl FnOnce(&mut Harness) -> Reply) {
         let (epoch, was, device) = (
             self.h.epoch,
             self.h.dictating,
             self.h.profile().device.clone(),
         );
-        let r = self.h.hear(line);
+        let r = receive(&mut self.h);
         if self.h.epoch != epoch {
             self.recently_stopped = Instant::now() + Duration::from_secs(2);
             self.voice.discard();
@@ -194,12 +193,7 @@ impl App {
         if device != self.h.profile().device && !self.testing && !self.h.input_off {
             self.start_microphone();
         }
-        if !r.text.is_empty()
-            || matches!(
-                crate::tools::normal(line).as_str(),
-                "stop talking" | "be quiet" | "dismiss" | "hide that" | "close settings"
-            )
-        {
+        if !r.text.is_empty() || quiet {
             self.voice.stop();
             self.active = Instant::now();
             self.show(r);
@@ -352,8 +346,18 @@ impl App {
                     if self.testing {
                         eprintln!("Recognition {decode:.2?}")
                     }
-                    self.heard(&line)
+                    let quiet = matches!(
+                        crate::tools::normal(&line).as_str(),
+                        "stop talking"
+                            | "stop speaking"
+                            | "be quiet"
+                            | "dismiss"
+                            | "hide that"
+                            | "close settings"
+                    );
+                    self.turn(quiet, |h| h.hear(&line))
                 }
+                Event::Interrupted { action, .. } => self.turn(true, |h| h.interrupt(action)),
                 Event::AudioDrop => {
                     self.show(Reply::silent(Card::Voice, "I missed that. Please repeat."))
                 }
@@ -411,12 +415,7 @@ impl App {
     fn state(&self) -> State {
         let speaking = self.voice.speaking();
         let muted = self.h.muted || self.h.input_off;
-        let current = self
-            .h
-            .profile()
-            .jobs
-            .iter()
-            .any(|j| j.status == Status::Running && j.role == Role::Talk);
+        let current = self.h.in_conversation();
         let mic = if speaking || muted || !self.h.awake {
             0.
         } else {

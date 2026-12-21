@@ -85,6 +85,14 @@ impl VoiceDetector {
     /// Set before push. The level is the normalized playback peak (0 to 1).
     /// Keep overlap true through the worker's 120 ms playback tail.
     pub fn playback(&mut self, overlap: bool, output_level: f32) {
+        self.playback_reference(overlap, output_level, false);
+    }
+
+    pub(crate) fn playback_reference(&mut self, overlap: bool, output_level: f32, filtered: bool) {
+        if overlap && filtered && !self.segment.echo.playing {
+            self.segment.echo = Echo::default();
+        }
+        self.segment.echo.filtered = filtered;
         if overlap {
             self.residual_steps = 0;
         } else if self.segment.echo.playing && !self.active() {
@@ -328,6 +336,7 @@ impl Segment {
 #[derive(Default)]
 struct Echo {
     playing: bool,
+    filtered: bool,
     output: f32,
     elapsed: usize,
     learned: usize,
@@ -349,7 +358,9 @@ impl Echo {
 
         // On headphones the microphone can hear almost nothing. During the
         // initial calibration also use the actual playing waveform as a cue.
-        if score >= close || (!calibrated && warm && self.output >= 0.25) {
+        // With a synchronized reference, even a quiet speaker has a known
+        // signal. Calibrate the residual before the user's first loud word.
+        if score >= close || (!calibrated && warm && (self.filtered || self.output >= 0.25)) {
             let heard = if calibrated {
                 // Allow ~2x growth per second. A rapid rise is the user's
                 // onset and must not immediately raise the interruption bar.

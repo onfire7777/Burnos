@@ -15,15 +15,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 // Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
 // accept a new manifest automatically. The tool has no update or bypass switch.
-const LOCK: &str = "f057623c5cc3cd2e25240ca27aa1959291ac03a3069db46d4bfc659f2d526d62";
+const LOCK: &str = "1ff6befe2974cf42f8f21ed93a921f9852526c917bd4829c2b2fc23e88f46a49";
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
-        "449b5e8b2b32fc9c2a363d07376a4413c632238d53a7727c6f2b4aa80165eedf",
+        "cd5895b3e1cf1a53b0bcc858408b3a227ad8b783017acf9f4e170f6184a6614a",
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "e75f60e9a962fb7f2da98a3dc99897358b72d4e45219f7bb6c2ecfe19a1ce280",
+        "2d18f67a12e06beed728fedd8e68cd4163c93ff872f1deb4eb7599aef82bf990",
     ),
 ];
 
@@ -557,6 +557,9 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
             out.join(license),
         )?;
     }
+    // These four crates carry their common license at the repository root.
+    const SONORA: &str = "Sonora-BSD-3-Clause.txt";
+    fs::copy(Path::new("packaging").join(SONORA), out.join(SONORA))?;
     let apache = audit
         .packages
         .get("telmo v0.5.2")
@@ -616,6 +619,13 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
             ) && license.split(" OR ").any(|choice| choice == "MIT")
             {
                 "objc2-MIT.txt"
+            } else if matches!(
+                p.name.as_str(),
+                "sonora-aec3" | "sonora-common-audio" | "sonora-simd" | "sonora-fft"
+            ) && license == "BSD-3-Clause"
+                && p.version == "0.3.0"
+            {
+                SONORA
             } else if p.name.starts_with("frink-") && license == "Apache-2.0" {
                 "Apache-2.0.txt"
             } else {

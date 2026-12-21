@@ -1,7 +1,12 @@
 //! Bounded realtime pipeline. Neither recognition nor synthesis runs on the
 //! window thread. Samples never enter the task store.
+#[cfg(test)]
+mod duplex_tests;
+mod echo;
+mod interruption;
+pub use interruption::Interruption;
 mod playback;
-use crate::{speaker, speech, store::Profile, tools::normal, vad};
+use crate::{speaker, speech, store::Profile, vad};
 use std::{
     path::PathBuf,
     sync::{
@@ -23,10 +28,13 @@ pub enum Event {
     Problem(String),
     StreamClosed(u64, capta::Error),
     AudioDrop,
+    Interrupted {
+        epoch: u64,
+        action: Interruption,
+    },
     Heard {
         epoch: u64,
         line: String,
-        overlap: bool,
         decode: Duration,
         reused: bool,
     },
@@ -42,6 +50,7 @@ struct Levels {
     output: AtomicU32,
     speaking: AtomicBool,
     echo: AtomicBool,
+    reference: echo::Reference,
     decoding: AtomicBool,
     listening: AtomicBool,
     input_id: AtomicU64,
@@ -87,12 +96,14 @@ struct Piece {
     epoch: u64,
     overlap: bool,
     output_level: f32,
+    render: u64,
     when: Instant,
 }
 struct Utterance {
     samples: Vec<f32>,
     epoch: u64,
     overlap: bool,
+    isolated: bool,
     options: Ears,
 }
 enum Decode {
@@ -213,10 +224,17 @@ impl Voice {
                     continue;
                 }
                 let event = match result {
+                    Ok(line) if audio.overlap => {
+                        let Some(action) =
+                            Interruption::parse(&line, audio.isolated && !audio.options.dictating)
+                        else {
+                            continue;
+                        };
+                        Event::Interrupted { epoch, action }
+                    }
                     Ok(line) if !line.trim().is_empty() => Event::Heard {
                         epoch,
                         line,
-                        overlap: audio.overlap,
                         decode: start.elapsed(),
                         reused,
                     },
@@ -327,9 +345,9 @@ impl Voice {
                 }
                 let peak = speech::rms(&piece.samples);
                 meters.mic.store(peak.to_bits(), Release);
-                let speech = buffer.consume(piece, &options);
+                let speech = buffer.consume(piece, &options, &meters.reference);
                 meters.listening.store(buffer.vad.active(), Release);
-                if buffer.vad.take_interruption() {
+                if buffer.interrupted {
                     meters.output_epoch.fetch_add(1, AcqRel);
                 }
                 if let Some(utterance) = speech {
@@ -347,6 +365,7 @@ impl Voice {
                         samples,
                         epoch: buffer.epoch,
                         overlap: false,
+                        isolated: false,
                         options: options.clone(),
                     };
                     if utterances.try_send(Decode::Preview(preview)).is_err() {
@@ -430,13 +449,8 @@ impl Voice {
             {
                 continue;
             }
-            if let Event::Heard {
-                epoch,
-                overlap,
-                ref line,
-                ..
-            } = event
-                && (epoch != self.levels.epoch.load(Acquire) || (overlap && !interrupt(line)))
+            if let Event::Heard { epoch, .. } | Event::Interrupted { epoch, .. } = event
+                && epoch != self.levels.epoch.load(Acquire)
             {
                 continue;
             }
@@ -477,6 +491,7 @@ fn push(out: &SyncSender<Piece>, m: &Levels, input_id: u64, data: &[f32], rate: 
     let piece = Piece {
         epoch,
         output_level: f32::from_bits(m.output.load(Acquire)),
+        render: m.reference.sequence(),
         overlap: m.echo.load(Acquire),
         samples: data.to_vec(),
         rate,
@@ -487,6 +502,9 @@ fn push(out: &SyncSender<Piece>, m: &Levels, input_id: u64, data: &[f32], rate: 
     }
 }
 struct Buffer {
+    filter: echo::Canceller,
+    interrupted: bool,
+    isolated: bool,
     vad: vad::VoiceDetector,
     epoch: u64,
     overlap: bool,
@@ -495,49 +513,65 @@ impl Buffer {
     fn new(vad: vad::VoiceDetector) -> Self {
         Self {
             vad,
+            filter: echo::Canceller::default(),
+            interrupted: false,
+            isolated: false,
             epoch: 0,
             overlap: false,
         }
     }
     fn reset(&mut self) {
         self.vad.reset();
+        self.filter.reset();
+        self.interrupted = false;
+        self.isolated = false;
         self.overlap = false;
     }
-    fn consume(&mut self, piece: Piece, options: &Ears) -> Option<Utterance> {
+    fn consume(
+        &mut self,
+        piece: Piece,
+        options: &Ears,
+        reference: &echo::Reference,
+    ) -> Option<Utterance> {
         if self.epoch != piece.epoch {
             self.reset();
             self.epoch = piece.epoch;
         }
-        let frame = if piece.rate == 16000 {
+        self.interrupted = false;
+        let mut frame = if piece.rate == 16000 {
             piece.samples
         } else {
             telmo::resample::resample(&piece.samples, piece.rate, 16000)
         };
-        if !self.vad.active() {
+        let filtered = self.filter.clean(&mut frame, piece.render, reference);
+        let active = self.vad.active();
+        if !active {
+            self.isolated = false;
             self.overlap = piece.overlap
         }
         self.overlap |= piece.overlap;
-        self.vad.playback(piece.overlap, piece.output_level);
-        let samples = self.vad.push(&frame, options.threshold, options.pause)?;
+        self.vad
+            .playback_reference(piece.overlap, piece.output_level, filtered);
+        let samples = self.vad.push(&frame, options.threshold, options.pause);
+        let interruption = self.vad.take_interruption();
+        if !active && self.vad.active() && self.filter.returned_speech() {
+            self.vad.reset();
+            self.overlap = false;
+            return None;
+        }
+        self.interrupted = interruption;
+        if interruption && filtered {
+            self.isolated = true;
+        }
+        let samples = samples?;
         Some(Utterance {
             samples,
             epoch: piece.epoch,
             overlap: self.overlap,
+            isolated: self.isolated,
             options: options.clone(),
         })
     }
-}
-fn interrupt(s: &str) -> bool {
-    matches!(
-        normal(s).as_str(),
-        "stop talking"
-            | "stop"
-            | "be quiet"
-            | "mute"
-            | "stop everything"
-            | "emergency stop"
-            | "force stop"
-    )
 }
 #[cfg(test)]
 mod tests {
@@ -548,6 +582,7 @@ mod tests {
             samples: vec![0.0, 1., 0.02],
             epoch: 7,
             overlap: false,
+            isolated: false,
             options: Ears::new(&Profile::default(), false),
         };
         let prepared = Prepared {
@@ -580,9 +615,12 @@ mod tests {
             "start an agent to count files",
             "read that back",
         ] {
-            assert!(!interrupt(s))
+            assert!(Interruption::parse(s, true).is_none())
         }
-        assert!(interrupt("Stop talking."));
+        assert_eq!(
+            Interruption::parse("Stop talking.", false),
+            Some(Interruption::Quiet)
+        );
     }
     #[test]
     #[ignore = "requires BURNOS_SILERO and BURNOS_LEGACY_FIXTURES"]
@@ -594,23 +632,25 @@ mod tests {
             .join("kokoro-blue-notebook.wav");
         let audio = speech::read(&path)?;
         let e = Ears::new(&Profile::default(), false);
+        let reference = echo::Reference::default();
         let p = |epoch, samples: &[f32]| Piece {
             samples: samples.to_vec(),
             output_level: 0.,
+            render: 0,
             epoch,
             rate: 16000,
             when: Instant::now(),
             overlap: false,
         };
         for frame in audio.chunks(320) {
-            assert!(b.consume(p(1, frame), &e).is_none());
+            assert!(b.consume(p(1, frame), &e, &reference).is_none());
             if b.vad.active() {
                 break;
             }
         }
         assert!(b.vad.active());
         for _ in 0..60 {
-            assert!(b.consume(p(2, &[0.; 320]), &e).is_none());
+            assert!(b.consume(p(2, &[0.; 320]), &e, &reference).is_none());
         }
         assert!(!b.vad.active());
         Ok(())

@@ -34,6 +34,8 @@ mod cloud;
 pub mod commands;
 pub mod desktop;
 pub mod harness;
+#[doc(hidden)]
+pub mod intent;
 pub mod kokoro;
 mod mcp;
 pub mod memory;

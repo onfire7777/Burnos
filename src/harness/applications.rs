@@ -326,6 +326,74 @@ mod tests {
         r
     }
     #[test]
+    #[ignore = "requires packaged intent encoder and head"]
+    fn learned_goals_reach_the_launcher_workspace_and_two_workers() -> Result<()> {
+        let dir = crate::store::fixture();
+        let models = PathBuf::from(std::env::var_os("BURNOS_MODELS").ok_or("BURNOS_MODELS")?);
+        let mut h = Harness::open(
+            &dir,
+            models.join("qwen3.gguf"),
+            None,
+            Desktop::new(Detached, false).with_launcher(fake),
+        )?;
+        for sentence in [
+            "Would you mind pulling Discord up real quick?",
+            "I need to get back into Discord.",
+            "Open Discord.",
+            "Could you bring up Discord for me?",
+        ] {
+            let reply = hear(&mut h, sentence);
+            assert_eq!(reply.spoken, "Opening Discord.", "{sentence} {reply:?}");
+        }
+        assert_eq!(hear(&mut h, "Don't open Discord.").card, Card::Caption);
+        assert!(h.profile().jobs.is_empty());
+        let r = hear(&mut h, "Let me know what branch we're currently on.");
+        assert!(r.text.contains("git branch --show-current"), "{r:?}");
+        assert!(matches!(
+            h.pending.as_ref().map(|p| &p.action),
+            Some(Action::Execute(..))
+        ));
+        hear(&mut h, "cancel");
+        let tests = "Can you run through the tests to see if anything breaks?";
+        let r = hear(&mut h, tests);
+        assert!(matches!(r.view, View::Question { .. }), "{r:?}");
+        let r = hear(&mut h, "The first one.");
+        assert!(r.text.contains("cargo test --locked"), "{r:?}");
+        hear(&mut h, "cancel");
+        fs::write(h.workspace.join("Cargo.toml"), "")?;
+        let r = hear(&mut h, tests);
+        assert!(r.text.contains("cargo test --locked"), "{r:?}");
+        hear(&mut h, "cancel");
+        let r = hear(&mut h, "Can you get another agent to list the files?");
+        let job = h.profile().jobs.last().expect("background job");
+        assert!(
+            job.direct && job.status == Status::Finished && job.result.contains("Cargo.toml"),
+            "{r:?} {job:?}"
+        );
+        let r = hear(
+            &mut h,
+            "Have one agent list the files and another count the files",
+        );
+        assert_eq!(r.card, Card::Approval, "{r:?}");
+        assert_eq!(h.profile().jobs.len(), 1);
+        let approval = h.pending.as_ref().unwrap().words.clone();
+        let r = hear(&mut h, &approval);
+        let [_, a, b] = &h.profile().jobs[..] else {
+            panic!("{r:?}")
+        };
+        assert!(
+            a.batch.is_some()
+                && a.batch == b.batch
+                && a.result.contains("Cargo.toml")
+                && b.result == "1 visible file.",
+            "{r:?} {a:?} {b:?}"
+        );
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn open_discord_bypasses_chat_and_partial_matches_require_a_choice() -> Result<()> {
         let dir = crate::store::fixture();
         let mut h = Harness::open(

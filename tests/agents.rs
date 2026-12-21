@@ -170,3 +170,70 @@ fn local_followup_explains_the_report_without_turning_its_filename_into_a_cause(
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the packaged local speech stack and intent model"]
+fn natural_requests_use_the_same_voice_stack_as_setup() -> Result<()> {
+    let dir = ProfileDir::fresh("natural-worker")?;
+    let models = std::path::PathBuf::from(std::env::var("BURNOS_MODELS")?);
+    let mut h = Harness::open(
+        &dir.0,
+        models.join("qwen3.gguf"),
+        None,
+        Desktop::new(Detached, true),
+    )?;
+    let mut say = spoken(hear)?;
+    let r = say(&mut h, "Would you mind pulling Discord up real quick?")?;
+    assert!(r.text.contains("Preview only"), "{r:?}");
+    let r = say(&mut h, "I need to adjust some preferences.")?;
+    assert_eq!(r.card, Card::Settings, "{r:?}");
+    let r = say(&mut h, "Let me know what branch we're currently on.")?;
+    assert_eq!(r.card, Card::Approval, "{r:?}");
+    assert!(r.text.contains("git branch --show-current"), "{r:?}");
+    say(&mut h, "Cancel.")?;
+    let r = say(&mut h, "Can you get another agent to list the files?")?;
+    assert_eq!(r.card, Card::Task, "{r:?}");
+    wait(&mut h);
+    let job = h.profile().jobs.last().unwrap();
+    assert_eq!(job.status, Status::Finished, "{job:?}");
+    assert_eq!(job.result, "This folder is empty.");
+    assert_eq!(job.role, Role::Agent);
+    Ok(())
+}
+
+#[test]
+#[ignore = "optional local application launch with an explicit test flag"]
+fn spoken_request_launches_an_installed_app() -> Result<()> {
+    if std::env::var("BURNOS_TEST_OPEN_DISCORD").as_deref() != Ok("1") {
+        return Ok(());
+    }
+    let dir = ProfileDir::fresh("natural-launch")?;
+    let models = std::path::PathBuf::from(std::env::var("BURNOS_MODELS")?);
+    let mut h = Harness::open(
+        &dir.0,
+        models.join("qwen3.gguf"),
+        None,
+        burnos::platform::desktop(false),
+    )?;
+    let mut say = spoken(|h, text| {
+        assert_eq!(
+            burnos::tools::normal(text),
+            "would you mind pulling discord up real quick"
+        );
+        let t = Instant::now();
+        let mut r = hear(h, text);
+        while h.busy() {
+            if let Some(last) = h.poll() {
+                r = last
+            }
+            assert!(t.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("Application receipt after {:.2?}: {}", t.elapsed(), r.text);
+        r
+    })?;
+    let r = say(&mut h, "Would you mind pulling Discord up real quick?")?;
+    assert_eq!(r.spoken, "Opening Discord.", "{r:?}");
+    assert!(h.profile().jobs.is_empty());
+    Ok(())
+}

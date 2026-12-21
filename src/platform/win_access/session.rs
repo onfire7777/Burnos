@@ -88,6 +88,7 @@ pub(super) struct Session {
     bound: Option<Binding>,
     controls: Option<Vec<Control>>,
     pinned: Option<grid::Hit>,
+    entry: Option<(Node, Node)>,
 }
 
 impl Session {
@@ -124,11 +125,13 @@ impl Session {
                 bound: None,
                 controls: None,
                 pinned: None,
+                entry: None,
             })
         }
     }
 
     pub fn clear(&mut self) {
+        self.entry = None;
         self.pinned = None;
         self.controls = None;
         self.bound = None;
@@ -527,6 +530,40 @@ impl Session {
             .collect();
         self.verify(target, ticket)?;
         Ok(locations)
+    }
+    pub fn begin_entry(&mut self, ticket: &Ticket, proposal: &Proposal) -> Result<()> {
+        self.entry = None;
+        let Command::FocusField(name) = &proposal.command else {
+            return Err(STALE.into());
+        };
+        let previous = self.controls.as_deref().ok_or(STALE)?;
+        let field = if let Some(i) = proposal.selected_index() {
+            previous.get(i).ok_or(STALE)?
+        } else {
+            named(previous, name)?
+        };
+        if field.action != Action::Focus {
+            return Err(STALE.into());
+        }
+        let expected = (
+            self.bound(&proposal.target)?.window.clone(),
+            field.node.clone(),
+        );
+        self.dispatch(ticket, proposal)?;
+        self.entry = Some(expected);
+        Ok(())
+    }
+    pub fn entry_target(&mut self, ticket: &Ticket) -> Result<Target> {
+        let (window, field) = self.entry.take().ok_or(STALE)?;
+        let target = self.focus(ticket)?;
+        let actual = self.bound(&target)?;
+        if !target.editable
+            || !self.same(&window, &actual.window)?
+            || !self.same(&field, &actual.focus)?
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(target)
     }
     pub fn dispatch(&mut self, ticket: &Ticket, proposal: &Proposal) -> Result<String> {
         let t = &proposal.target;

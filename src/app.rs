@@ -126,7 +126,7 @@ impl App {
                 view: Default::default(),
                 delivery: Default::default(),
                 card: Card::Welcome,
-                text: "I’m listening on this device. Say “I’m ready” or ask me anything.".into(),
+                text: "You’re set up on this computer. Ask a question or tell me what you’d like to do.".into(),
                 spoken: speaker::HELLO.into(),
             });
         } else {
@@ -139,7 +139,7 @@ impl App {
         self.recently_stopped = Instant::now() + Duration::from_secs(2);
         self.h.hard_stop();
         self.reply = None;
-        self.voice.configure(self.h.profile(), false);
+        self.voice.configure(self.h.profile(), false, self.h.awake);
     }
     fn start_microphone(&mut self) {
         if self.testing || self.h.input_off || self.microphone.waiting() {
@@ -157,7 +157,8 @@ impl App {
     }
 
     fn open_device(&mut self) {
-        self.voice.configure(self.h.profile(), self.h.dictating);
+        self.voice
+            .configure(self.h.profile(), self.h.dictating, self.h.awake);
         self.voice
             .connect(Source::Mic(self.h.profile().device.clone()));
     }
@@ -219,7 +220,8 @@ impl App {
         if was != self.h.dictating {
             self.voice.discard()
         }
-        self.voice.configure(self.h.profile(), self.h.dictating);
+        self.voice
+            .configure(self.h.profile(), self.h.dictating, self.h.awake);
     }
     fn provider_prompt(&mut self, window: &Window) {
         let Some(provider) = self.h.take_provider_prompt() else {
@@ -360,7 +362,12 @@ impl App {
                         format!("Microphone unavailable. {help} {err}"),
                     ))
                 }
-                Event::Heard { line, decode, .. } => {
+                Event::Heard {
+                    line,
+                    decode,
+                    decision,
+                    ..
+                } => {
                     if self.testing {
                         eprintln!("Recognition {decode:.2?}")
                     }
@@ -376,7 +383,7 @@ impl App {
                             | "hide numbers"
                             | "clear the screen labels"
                     );
-                    self.turn(quiet, |h| h.hear(&line))
+                    self.turn(quiet, |h| h.recognized(&line, decision.as_deref()))
                 }
                 Event::Interrupted { action, .. } => self.turn(true, |h| h.interrupt(action)),
                 Event::AudioDrop => {
@@ -423,8 +430,10 @@ impl App {
         if self.active.elapsed() > Duration::from_secs(8)
             && !self.h.dictating
             && self.h.profile().wake.is_some()
+            && self.h.awake
         {
-            self.h.awake = false
+            self.h.awake = false;
+            self.voice.configure(self.h.profile(), false, false);
         }
         if Instant::now() >= self.until
             && !self.voice.occupied()

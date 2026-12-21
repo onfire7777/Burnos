@@ -124,6 +124,13 @@ impl Harness {
     }
 
     fn launch_pair(&mut self, goals: [String; 2], local: bool) -> Result<Reply> {
+        self.start_pair(&goals, |h, i| h.launch_agent(&goals[i], local))
+    }
+    pub(super) fn start_pair(
+        &mut self,
+        goals: &[String; 2],
+        launch: impl Fn(&mut Self, usize) -> Result<Reply>,
+    ) -> Result<Reply> {
         if self
             .running
             .len()
@@ -145,8 +152,8 @@ impl Harness {
         }) {
             return Err("Give each agent a short goal without credentials.".into());
         }
-        self.launch_agent(&goals[0], local)?;
-        if let Err(e) = self.launch_agent(&goals[1], local) {
+        launch(self, 0)?;
+        if let Err(e) = launch(self, 1) {
             self.task_board = None;
             return Err(
                 format!("Task {first} started. I couldn't start the second agent. {e}").into(),
@@ -384,6 +391,8 @@ impl Harness {
             self.halt(job.id, true, true)?;
         }
         job.goal = goal.into();
+        job.goal_driven = false;
+        job.local_read = None;
         job.answers.clear();
         let parent = job.parent;
         let result = self.start(job, None, String::new());

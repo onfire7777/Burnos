@@ -10,6 +10,8 @@ A short new utterance could cause a longer, related phrase from an older turn to
 
 The [context regression](../../src/brain/pressure.rs) exposed a second failure. The speaker supplied a workshop name and start time. Seventeen turns into a synthetic local chat, the speaker asked for the name. A valid response quoted part of the statement, so the previous guard treated it as a copy. A retry with no evidence produced an invented name. The guard now recognizes a factual question about that specific statement. It still blocks a matching phrase in response to an unrelated fragment or a replayed command. When screening a direct echo it also compares spoken numbers against digits.
 
+A separate failure could sound like compliance. When asked to pull up an app, chat could reply “Sure! Let me pull Discord up right away.” without opening it. [Intent prediction](INTENT.md) can now hand the original app name to the native launcher. The [speech check](../../src/brain/opening.rs) also screens common unsupported claims of action before early and final speech. It is a language heuristic. Native launch receipts, tool results and the pending review card are authoritative.
+
 ## Trying it
 
 1. Say “Testing one two three.” Listen for a microphone acknowledgment.

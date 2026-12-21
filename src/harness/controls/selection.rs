@@ -36,6 +36,12 @@ impl Harness {
                 }
             }
         };
+        self.read_selection(prompt)
+    }
+    pub(in crate::harness) fn read_selection(
+        &mut self,
+        prompt: Option<String>,
+    ) -> Result<Option<Reply>> {
         self.stop_chat()?;
         self.clear_desktop_readback();
         let selected = self.desktop.selected_text()?;

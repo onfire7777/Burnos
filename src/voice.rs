@@ -37,6 +37,7 @@ pub enum Event {
         line: String,
         decode: Duration,
         reused: bool,
+        decision: Option<Box<crate::intent::Prediction>>,
     },
 }
 #[derive(Clone, Debug)]
@@ -73,6 +74,8 @@ struct Ears {
     pause: u32,
     wake: Option<String>,
     dictating: bool,
+    muted: bool,
+    awake: bool,
 }
 impl Ears {
     fn new(profile: &Profile, dictating: bool) -> Self {
@@ -80,6 +83,8 @@ impl Ears {
             threshold: profile.threshold,
             pause: profile.pause_ms,
             wake: profile.wake.clone(),
+            muted: profile.muted || profile.input_off,
+            awake: profile.wake.is_none(),
             dictating,
         }
     }
@@ -141,6 +146,7 @@ pub struct Voice {
 impl Voice {
     pub fn start(assets: PathBuf, profile: &Profile, preload: bool) -> Self {
         let pack = assets.join("parakeet.pack");
+        let model_dir = assets.clone();
         let detector = assets.join(vad::MODEL_FILE);
         let (events, events_rx) = mpsc::channel();
         let (input, input_rx) = mpsc::channel();
@@ -162,6 +168,7 @@ impl Voice {
                     return;
                 }
             };
+            let router = crate::intent::Router::installed(&model_dir);
             let _ = tx.send(Event::Loaded(start.elapsed()));
             let mut prepared = None::<Prepared>;
             loop {
@@ -233,6 +240,13 @@ impl Voice {
                         Event::Interrupted { epoch, action }
                     }
                     Ok(line) if !line.trim().is_empty() => Event::Heard {
+                        decision: router
+                            .as_ref()
+                            .filter(|_| !audio.options.dictating && !audio.options.muted)
+                            .and_then(|m| {
+                                m.speech(&line, audio.options.wake.as_deref(), audio.options.awake)
+                            })
+                            .map(Box::new),
                         epoch,
                         line,
                         decode: start.elapsed(),
@@ -409,8 +423,10 @@ impl Voice {
         self.input.send(Input::Close(Some(tx))).is_ok()
             && rx.recv_timeout(Duration::from_secs(2)).is_ok()
     }
-    pub fn configure(&self, p: &Profile, dictating: bool) {
-        let _ = self.input.send(Input::Configure(Ears::new(p, dictating)));
+    pub fn configure(&self, p: &Profile, dictating: bool, awake: bool) {
+        let mut next = Ears::new(p, dictating);
+        next.awake = awake;
+        let _ = self.input.send(Input::Configure(next));
     }
     pub fn discard(&self) {
         self.levels.epoch.fetch_add(1, AcqRel);

@@ -44,6 +44,26 @@ pub(super) struct Ledger {
     watch: super::reformed::refill_watch::RefillWatch,
 }
 impl Ledger {
+    pub fn all_failed(&self) -> bool {
+        !self.entries.is_empty() && self.entries.iter().all(|(_, ok, _)| !*ok)
+    }
+    // Stop a repeated tool loop without discarding its actual result. Failed
+    // reads stay failures. An old result can only belong to this attempt.
+    pub fn previous(&self, action: &Tool) -> Option<Result<String>> {
+        let key = format!("{action:?}");
+        let (_, ok, value) = self.entries.iter().find(|(k, _, _)| *k == key)?;
+        if !ok {
+            return Some(Err(format!(
+                "I couldn't read that source. {}",
+                excerpt(value, 240)
+            )
+            .into()));
+        }
+        Some(Ok(format!(
+            "I checked once. No changes made.\n{}",
+            excerpt(value, tools::OUTPUT - 96)
+        )))
+    }
     pub fn observe(&mut self, req: &Request, action: Tool, trace: &mut Vec<String>) -> Result<()> {
         let desc = format!("{action:?}");
         if desc.len() > 512 {

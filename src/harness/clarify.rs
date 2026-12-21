@@ -18,6 +18,7 @@ pub(super) struct Question {
 enum Next {
     Task { provider: Option<String> },
     Directory,
+    Tool(decision::Missing),
 }
 
 fn safe(text: &str) -> bool {
@@ -88,6 +89,13 @@ impl Question {
             },
         })
     }
+    pub(super) fn tool(text: &str, choices: Vec<String>, next: decision::Missing) -> Self {
+        Self {
+            text: text.to_owned(),
+            choices,
+            next: Next::Tool(next),
+        }
+    }
     pub(super) fn directory() -> Self {
         Self {
             text: "What should I call the new folder?".into(),
@@ -100,24 +108,40 @@ impl Question {
             Next::Task { provider: Some(p) } => format!("Task {} on {p}", owner.map_or(0, |x| x.0)),
             Next::Task { .. } => format!("Task {}", owner.map_or(0, |x| x.0)),
             Next::Directory => "New folder".to_owned(),
+            Next::Tool(action) => action.label().into(),
         };
-        let hint = if matches!(self.next, Next::Directory) {
-            "Say “Call it” and a name, or “Cancel”"
+        let hint = if matches!(self.next, Next::Task { provider: Some(_) }) {
+            "Choose one, or say “Answer with” to share your reply"
         } else if self.choices.is_empty() {
-            "Say “Answer with” and your reply, or “Cancel”"
-        } else if self.choices.len() > 1 {
-            "Say “Option two”, “Answer with …” or “Cancel”"
+            "Answer naturally or cancel"
         } else {
-            "Say “Option one”, “Answer with …” or “Cancel”"
+            "Choose by name or number, or cancel"
         };
         let mut text = format!("{label}. {}", self.text);
         for (i, c) in self.choices.iter().enumerate() {
             text.push_str(&format!(" {}. {c}.", i + 1))
         }
+        let mut spoken = self.text.clone();
+        for (i, c) in self.choices.iter().enumerate() {
+            spoken.push_str(if i == 0 {
+                " "
+            } else if i + 1 == self.choices.len() {
+                ", or "
+            } else {
+                ", "
+            });
+            spoken.push_str(c);
+        }
+        if !self.choices.is_empty() {
+            spoken.push('?');
+        }
+        if matches!(self.next, Next::Task { provider: Some(_) }) {
+            spoken = format!("{label}. {spoken} {hint}.");
+        }
         text.push(' ');
         text.push_str(hint);
         let mut r = Reply::new(Card::Task, text);
-        r.spoken = r.text.clone();
+        r.spoken = spoken;
         r.view = View::Question {
             label,
             text: self.text.clone(),
@@ -127,6 +151,28 @@ impl Question {
         r
     }
     fn answer(&self, line: &str, raw: &str) -> Result<Option<String>> {
+        if !self.choices.is_empty() {
+            let name = commands::polite(line);
+            if let Some(choice) = self.choices.iter().find(|s| normal(s) == name) {
+                return Ok(Some(choice.clone()));
+            }
+            let item = name.strip_prefix("the ").unwrap_or(name);
+            let n = match item.strip_suffix(" one").unwrap_or(item) {
+                "first" => Some(1),
+                "second" => Some(2),
+                "third" => Some(3),
+                "fourth" => Some(4),
+                _ => number(item),
+            };
+            if let Some(n) = n
+                && let Some(choice) = n
+                    .checked_sub(1)
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| self.choices.get(i))
+            {
+                return Ok(Some(choice.clone()));
+            }
+        }
         if let Some(n) = suffix(
             line,
             &[
@@ -149,6 +195,7 @@ impl Question {
                 );
         }
         let prefixes: &[&str] = match self.next {
+            Next::Tool(_) => &[],
             Next::Directory => &[
                 "call it ",
                 "name it ",
@@ -164,10 +211,19 @@ impl Question {
                 "reply with ",
             ],
         };
-        let Some(words) = suffix(line, prefixes) else {
+        let value = if let Some(words) = suffix(line, prefixes) {
+            recall::spoken_tail(raw, words)
+        } else if matches!(self.next, Next::Task { provider: Some(_) }) || !self.choices.is_empty()
+        {
+            // A cloud follow-up accepts only explicit input or a choice that
+            // was already displayed. Don't send an incidental interruption.
             return Ok(None);
+        } else {
+            recall::spoken_tail(raw, line)
+                .trim_end_matches(['.', '!', '?'])
+                .trim()
+                .to_owned()
         };
-        let value = recall::spoken_tail(raw, words);
         if !safe(&value) || value.len() > 480 {
             return Err("Use a short answer without credentials.".into());
         }
@@ -196,6 +252,14 @@ impl Harness {
         ) {
             return Ok(Some(q.reply(*owner)));
         }
+        if matches!(
+            line,
+            "cancel" | "deny" | "no" | "never mind" | "nevermind" | "be quiet"
+        ) || line == "stop"
+            || line.starts_with("stop ")
+        {
+            return Ok(None);
+        }
         if line.starts_with("confirm ") || matches!(line, "confirm" | "approve" | "yes") {
             return Ok(Some(q.reply(*owner)));
         }
@@ -212,6 +276,13 @@ impl Harness {
         let question = q.clone();
         self.projects.check()?;
         match question.next {
+            Next::Tool(action) => {
+                if owner.is_some() {
+                    return Err(EXPIRED.into());
+                }
+                self.pending = None;
+                self.complete_tool(action, &value).map(Some)
+            }
             Next::Directory => {
                 let proposal = self.prepare_directory(&value)?;
                 let msg = format!("Create the folder “{proposal}”?");

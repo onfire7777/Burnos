@@ -165,7 +165,7 @@ fn parse_choice(line: &str) -> Option<(UseFor, &str)> {
 }
 
 impl Harness {
-    fn model_status(&self) -> Reply {
+    pub(super) fn model_status(&self) -> Reply {
         if self.providers.active() {
             return self.provider_status();
         }

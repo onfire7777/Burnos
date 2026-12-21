@@ -3,7 +3,9 @@
 mod bundle;
 use burnos::{Result, browser_runtime, hash_file};
 use std::{env, fs, path::Path};
-const MODELS: [(&str, &str); 5] = [
+const MODELS: [(&str, &str); 7] = [
+    (burnos::intent::MODEL, burnos::intent::MODEL_SHA256),
+    (burnos::intent::HEAD, burnos::intent::HEAD_SHA256),
     (burnos::vad::MODEL_FILE, burnos::vad::MODEL_SHA256),
     (
         "kokoro/model.onnx",

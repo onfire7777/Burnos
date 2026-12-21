@@ -13,10 +13,13 @@ These examples use the Rust renderer with fictional data. Regenerate them with `
 
 ## Try it by voice
 
-Open a packaged build, allow microphone access and say **“I’m ready.”** You can do this with the network off and without an account.
+Allow microphone access and tell the orb what you want to do. [Local intent prediction](docs/v2/INTENT.md), speech and chat work offline without an account. You can interrupt at any time.
 
 | Say | What happens |
 |---|---|
+| “Would you mind pulling Discord up real quick?” | Open a matching installed app. Ask how to open it for an explanation. |
+| “Can you get another agent to list the files?” | Start a worker in the active workspace and hear its result. |
+| “Let me know what branch we're currently on.” | Inspect the proposed Git operation and confirm it by voice. |
 | “Stop talking” · “How far is the moon?” | [Interrupt a reply](docs/v2/LOCAL_VOICE.md#talk-over-a-reply). A general question asked over speech gets a temporary local answer. |
 | “Show context” · “New conversation” | Check this chat’s window or start fresh. |
 | “What did we talk about last time?” | Hear excerpts from your previous conversation without leaving this one. |

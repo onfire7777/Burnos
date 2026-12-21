@@ -475,18 +475,18 @@ impl Painter {
             "Say “Read more”".to_string()
         } else {
             match r.card {
-                Welcome => "Try “Open settings”",
-                Terminal => "Say “Read the output” or “Close terminal”",
-                Voice => "Say “Open settings”",
-                Memory => "Say “What do you remember?”",
-                Models => "Try “Use chat model one” or “Show models”",
-                Conversation => "Say “Show conversations” or “New chat”",
-                Task => "Say “Review task” or “Show tasks”",
-                Skill => "Say “Show saved skills”",
-                Cloud => "Say “Cloud status” or “Use local”",
-                Note => "Say “List files”",
-                Settings => "Say “Change voice” or “Set volume to 50”",
-                Privacy | Credential => "Say “Use local”",
+                Welcome => "You can interrupt me anytime",
+                Terminal => "Ask about the output or what went wrong",
+                Voice => "You can adjust my voice as we talk",
+                Memory => "Ask what I remember about a topic",
+                Models => "Choose a model for chat or for agents",
+                Conversation => "You can pick up an earlier conversation",
+                Task => "Ask what finished or what still needs you",
+                Skill => "Ask about your saved skills",
+                Cloud => "You can switch back to local processing",
+                Note => "Ask about a file in this project",
+                Settings => "Tell me what you’d like to change",
+                Privacy | Credential => "You can keep working locally",
                 _ => "",
             }
             .to_string()
@@ -584,7 +584,7 @@ pub fn preview(dir: &Path) -> Result<()> {
         (
             "welcome",
             Card::Welcome,
-            "I’m ready on this computer. Ask me a question or say “What can I say?”",
+            "You’re set up on this computer. Ask a question or tell me what you’d like to do.",
         ),
         (
             "approval",

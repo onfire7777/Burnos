@@ -172,6 +172,13 @@ impl Backend for Native {
         let indexes = indexes.to_vec();
         self.call(move |session, ticket| session.locations(ticket, &target, &indexes))
     }
+    fn focus_for_entry(&mut self, proposal: &Proposal) -> Result<Target> {
+        let proposal = proposal.clone();
+        self.call(move |session, ticket| session.begin_entry(ticket, &proposal))?;
+        // Fresh ticket for the verification. The focus ticket admits just
+        // one side effect and can't authorize the subsequent insertion.
+        self.call(move |session, ticket| session.entry_target(ticket))
+    }
     fn dispatch(&mut self, proposal: &Proposal) -> Result<String> {
         let proposal = proposal.clone();
         self.call(move |session, ticket| session.dispatch(ticket, &proposal))

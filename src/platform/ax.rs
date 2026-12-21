@@ -259,7 +259,7 @@ impl Native {
         self.targets = targets;
         Ok(labels)
     }
-    fn focus_field(&mut self, t: &Target, label: &str, selected: Option<usize>) -> Result<String> {
+    fn focus_field(&mut self, t: &Target, label: &str, selected: Option<usize>) -> Result<Target> {
         let found = self.tree(true)?;
         let chosen = checked_control(&self.targets, &found, label, selected, Owned::same)?;
         let (name, field) = &found[chosen];
@@ -285,7 +285,7 @@ impl Native {
         {
             return Err(unconfirmed.into());
         }
-        Ok("Field focused. Say type, then the text.".into())
+        Ok(active)
     }
     fn click(&mut self, t: &Target, label: &str, selected: Option<usize>) -> Result<String> {
         let found = self.tree(false)?;
@@ -480,6 +480,12 @@ impl Backend for Native {
         }
         Ok(bounds)
     }
+    fn focus_for_entry(&mut self, p: &Proposal) -> Result<Target> {
+        let Command::FocusField(label) = &p.command else {
+            return Err("Select a field first.".into());
+        };
+        self.focus_field(&p.target, label, p.selected_index())
+    }
     fn dispatch(&mut self, p: &Proposal) -> Result<String> {
         if p.target.secure || self.focus()? != p.target {
             return Err("Focus changed or protected.".into());
@@ -487,7 +493,9 @@ impl Backend for Native {
         let pid = p.target.pid;
         match &p.command {
             Command::Point(pick) => self.click_at(&p.target, *pick),
-            Command::FocusField(label) => self.focus_field(&p.target, label, p.selected_index()),
+            Command::FocusField(_) => self
+                .focus_for_entry(p)
+                .map(|_| "Field focused. Say type, then the text.".into()),
             Command::Click(label) => self.click(&p.target, label, p.selected_index()),
             Command::Type(text) => {
                 if !p.target.editable {

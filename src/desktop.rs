@@ -197,6 +197,11 @@ pub trait Backend {
     fn refresh(&mut self, target: &Target) -> Result<Vec<String>> {
         self.labels(target)
     }
+    // Return a new binding for exactly the retained public field after
+    // focus. Backends that can't prove the identity must not insert text.
+    fn focus_for_entry(&mut self, _p: &Proposal) -> Result<Target> {
+        Err("This app can't verify the field for typing.".into())
+    }
     fn dispatch(&mut self, proposal: &Proposal) -> Result<String>;
 }
 pub struct Desktop {
@@ -293,6 +298,35 @@ impl Desktop {
             self.check_shortcut(op, &p.target)?;
         }
         self.backend.dispatch(p)
+    }
+    pub(crate) fn fill(&mut self, p: &Proposal, value: String) -> Result<String> {
+        if !matches!(p.command, Command::FocusField(_))
+            || p.generation != self.generation
+            || self.preview_only
+            || p.target.secure
+            || value.trim().is_empty()
+            || value.len() > 1024
+            || value.chars().any(char::is_control)
+        {
+            return Err("I couldn't verify this edit. No text sent.".into());
+        }
+        self.invalidate_list();
+        if self.backend.focus()? != p.target {
+            return Err("Focus changed. No text sent.".into());
+        }
+        let bound = self.backend.focus_for_entry(p)?;
+        if !bound.editable
+            || bound.secure
+            || bound.pid != p.target.pid
+            || bound.window != p.target.window
+        {
+            return Err("The field changed. No text sent.".into());
+        }
+        let insert = self.propose(Command::Type(value))?;
+        if insert.target != bound {
+            return Err("Focus moved after selecting the field. No text sent.".into());
+        }
+        self.perform(&insert)
     }
     pub fn begin_dictation(&mut self) -> Result<()> {
         let p = self.propose(Command::Type(String::new()))?;

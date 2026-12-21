@@ -56,6 +56,15 @@ pub enum FollowUp {
     Summarize,
     Explain,
 }
+/// A validated local workspace read. Only paths and search terms from the
+/// original utterance are stored. A retry remains tied to this project.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(crate) enum LocalRead {
+    List,
+    Count,
+    Read(String),
+    Find(String),
+}
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Job {
     /// Bound to the live attempt and provider grant. Never restore a
@@ -86,6 +95,12 @@ pub struct Job {
     pub evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage: Option<crate::usage::Usage>,
+    /// An open-ended work request inferred from ordinary speech. Require
+    /// an observed source or a tool proposal before reporting progress.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) goal_driven: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_read: Option<LocalRead>,
     /// True only when this attempt actually bypassed model dispatch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) direct: bool,
@@ -126,6 +141,8 @@ impl Job {
             evidence: vec![],
             usage: None,
             direct: false,
+            goal_driven: false,
+            local_read: None,
             skill: None,
             skill_rated: false,
             provider: None,

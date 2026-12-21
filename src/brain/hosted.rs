@@ -67,6 +67,12 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
         req.account(sample);
     }
     if !tools || !reformed::is_call(&answer) {
+        if opening::claims_action(&answer) {
+            return Err("I can't verify that action. I haven't made any changes.".into());
+        }
+        if tools && req.job.goal_driven {
+            return Err("The model didn't propose a tool. I haven't changed anything.".into());
+        }
         if agent && crate::store::copied_request(&req.job.goal, &answer) {
             return Err(
                 "The provider returned the request without completing it. No action was taken."

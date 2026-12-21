@@ -10,6 +10,9 @@ The image uses a sample result from the Rust renderer. Run `cargo run --locked -
 
 ## Check a project
 
+[Ask in your own words](INTENT.md). “Can you run through the tests to see if anything breaks?” uses the named toolchain or looks for a manifest in the current folder. If the choice is unclear, answer the question on the orb by name or position. Check the exact program and folder before confirming. An inferred test, check or build asks the local model to explain failures.
+
+
 Say **“Browse Documents”**, then **“Use folder one”** to [select a trusted project](PROJECTS.md). Check the location before confirming. A development launch can also set `BURNOS_WORKSPACE`. By default the app uses its own private workspace. A terminal remembers a working directory and the most recent output. “List files” and “Change folder” use built-in Rust tools. No interactive shell is running in the background.
 
 | Say | Result |

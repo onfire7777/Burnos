@@ -154,7 +154,7 @@ impl Board {
 }
 
 impl Harness {
-    pub(super) fn open_tasks(
+    pub(in crate::harness) fn open_tasks(
         &mut self,
         agents: bool,
         running: bool,

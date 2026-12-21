@@ -85,6 +85,10 @@ impl Harness {
         self.deliver_dialogue();
     }
 
+    pub(super) fn speech_memory(&mut self, op: Op) -> Result<Reply> {
+        self.stop_chat()?;
+        self.request_memory(op, None, None)
+    }
     fn request_memory(
         &mut self,
         action: Op,

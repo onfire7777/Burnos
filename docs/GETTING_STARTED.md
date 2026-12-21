@@ -5,7 +5,7 @@ This branch builds both desktop apps from the same Rust source. A previous Windo
 ## First conversation
 
 1. Open BurnOS. Grant microphone permission in the operating system when you are ready. The orb can listen without signing into a provider.
-2. Say **“I’m ready.”** Try “Open settings”, “Set volume to fifty”, then “Make the orb smaller”.
+2. Ask a question or describe a goal. Try “I need to adjust some preferences”, “Please talk a little louder” or “Would you mind pulling Discord up real quick?” See [how local intent prediction works](v2/INTENT.md).
 3. Say “Open a terminal” and “List files”. A new profile starts with a private workspace. To test an agent, ask “Start an agent to count the files”. Ask “Show tasks” for progress. Review actions before approval.
 4. Say “Memory status”, then “Remember that my notebook is blue”. Try “New conversation”, “What color is my notebook?” and “Show sources”. Say “Correct that to my notebook is green” to review a replacement. See [memory controls](v2/MEMORY.md) for the pause, save and forget choices.
 5. While BurnOS speaks, try [“What is the capital of Japan?”](v2/LOCAL_VOICE.md#talk-over-a-reply) for a temporary local answer. Say “Stop talking” before asking about memory or giving a command. Say “Stop everything” to interrupt. Say “Turn off the microphone” to close input. Click the orb to reopen it.
@@ -60,7 +60,7 @@ Say “Start two local agents, one to count files and one to list files.” Try 
 
 For optional local chat and agent choices, see [choosing models by voice](v2/MODELS.md). The following steps prepare the bundled defaults.
 
-Keep models outside Git. The [model checksums](../src/bin/package.rs), [speech source checks](../src/speech.rs) and [dependency and data notes](v2/DEPENDENCIES.md) define the inputs. To prepare the recognition pack from NVIDIA’s [pinned model revision](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/tree/541d1f99c6b0c3cd0b11a95167540bb8edefd82b), put `parakeet-tdt-0.6b-v3.q8_0.gguf` and `tokenizer.json` into `models`. Use a fresh output path.
+Keep downloaded models outside Git. Prepare [the English encoder and the bundled intent weights](v2/INTENT.md#local-data-and-reproduction) alongside the voice models. The [model checksums](../src/bin/package.rs), [speech source checks](../src/speech.rs) and [dependency and data notes](v2/DEPENDENCIES.md) define the inputs. To prepare the recognition pack from NVIDIA’s [pinned model revision](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/tree/541d1f99c6b0c3cd0b11a95167540bb8edefd82b), put `parakeet-tdt-0.6b-v3.q8_0.gguf` and `tokenizer.json` into `models`. Use a fresh output path.
 
 ```sh
 cargo run --release --locked --bin burnos -- pack models models/parakeet.pack

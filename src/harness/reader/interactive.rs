@@ -160,7 +160,11 @@ impl Reader {
 impl Harness {
     // A partial or duplicate label always leads to a choice card. An
     // unambiguous label goes through the same numbered review as a click.
-    fn by_label(&mut self, label: &str, text: Option<String>) -> Result<Reply> {
+    pub(in crate::harness) fn by_label(
+        &mut self,
+        label: &str,
+        text: Option<String>,
+    ) -> Result<Reply> {
         let label = label
             .trim_start_matches("called ")
             .trim_matches(['“', '”', '"']);

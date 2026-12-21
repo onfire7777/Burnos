@@ -218,6 +218,10 @@ impl Backend for Local {
         self.bound = self.discover()?;
         Ok(self.bound.iter().map(|(s, _)| s.clone()).collect())
     }
+    fn focus_for_entry(&mut self, p: &Proposal) -> Result<Target> {
+        self.dispatch(p)?;
+        self.focus()
+    }
     fn dispatch(&mut self, p: &Proposal) -> Result<String> {
         if self.focus()? != p.target || p.target.secure {
             return Err("Check fixture focus.".into());
@@ -327,9 +331,8 @@ pub fn test_local_controls() -> Result<()> {
         let existing: Retained<NSString> = unsafe { msg_send![&*window.search, stringValue] };
         assert_eq!(existing.to_string(), "Unlisted value");
         let back = desktop.propose(Command::FocusField("subject".into()))?;
-        desktop.perform(&back)?;
-        let text = desktop.propose(Command::Type("Orbit café".into()))?;
-        eprintln!("{}", desktop.perform(&text)?);
+        eprintln!("{}", desktop.fill(&back, "Orbit café".into())?);
+        assert!(desktop.fill(&back, "repeat".into()).is_err());
         window.pump();
         // SAFETY: only the regular test input is read back.
         let value: Retained<NSString> = unsafe { msg_send![&*window.text, stringValue] };

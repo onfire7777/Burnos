@@ -138,7 +138,7 @@ impl Harness {
         }
         Ok(proposal(self.desktop.propose(command)?, after))
     }
-    fn check_agent_text(&self, text: &str) -> Result<()> {
+    pub(super) fn check_agent_text(&self, text: &str) -> Result<()> {
         if text.trim().is_empty()
             || text.len() > 1024
             || text.chars().any(char::is_control)

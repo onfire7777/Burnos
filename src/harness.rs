@@ -5,6 +5,7 @@ mod clarify;
 mod computer;
 mod controls;
 mod conversation;
+mod decision;
 mod foreground;
 mod interruption;
 mod lifecycle;
@@ -143,6 +144,7 @@ enum Action {
     QuickSearch(crate::web::Engine),
     Delegate(String),
     Remember(String),
+    VoiceMemory(String),
     Execute(Program, u64, PathBuf, Option<FollowUp>),
     Input(processes::Entry),
     EraseMemory(crate::memory::Erasure),
@@ -159,6 +161,8 @@ enum Action {
     UseCloud(providers::Choice),
     MemoryBrief(crate::memory::Hit, String),
     FocusApp(String, Option<controls::Inspect>),
+    FillField(crate::desktop::Proposal, String),
+    Team(Box<decision::Team>),
     Capture(crate::desktop::Target),
     Desktop(crate::desktop::Proposal, Option<controls::Inspect>),
 }
@@ -167,6 +171,8 @@ enum Action {
 enum JobInput {
     Local,
     Hosted(String, u64),
+    Goal(Option<(String, u64)>),
+    Read(crate::store::LocalRead),
     Skill(crate::memory::skills::Skill),
     Memory(String),
     Results(Vec<(u64, u64)>),
@@ -208,6 +214,10 @@ pub struct Harness {
     tx: Sender<Event>,
     rx: Receiver<Event>,
     model: brain::Dispatcher,
+    // Audio turns already carry a prediction from the speech worker.
+    // A text replay loads these same weights only on its first turn.
+    replay_models: PathBuf,
+    replay_router: std::cell::OnceCell<Option<crate::intent::Router>>,
     picker: model_picker::Picker,
     providers: providers::Providers,
     running: BTreeMap<u64, Cancel>,
@@ -240,6 +250,7 @@ impl Harness {
         let projects = projects::Picker::initialize(&mut store, workspace)?;
         let root = projects.root();
         let (tx, rx) = mpsc::channel();
+        let replay_models = model.parent().unwrap_or(Path::new("")).to_path_buf();
         let library = crate::models::Library::new(model, &store.dir);
         Ok(Self {
             terminal_workers: Default::default(),
@@ -251,6 +262,8 @@ impl Harness {
             input_off: store.data.input_off,
             muted: store.data.input_off || store.data.muted,
             store,
+            replay_models,
+            replay_router: Default::default(),
             model: brain::start(library.clone()),
             picker: model_picker::Picker::new(library),
             providers: Default::default(),
@@ -540,6 +553,18 @@ impl Harness {
             .unwrap_or(cwd);
         match input {
             JobInput::Local => {}
+            JobInput::Read(plan) => {
+                job.cwd = self.cwd();
+                job.local_read = Some(plan);
+            }
+            JobInput::Goal(route) => {
+                job.cwd = self.cwd();
+                job.goal_driven = true;
+                if let Some((label, grant)) = route {
+                    job.provider = Some(label);
+                    job.grant = Some(grant);
+                }
+            }
             JobInput::Terminal(follow) => job.follow_up = follow,
             JobInput::Skill(skill) => job.skill = Some(skill),
             JobInput::Memory(source) => job.memory_source = Some(source),
@@ -685,6 +710,7 @@ impl Harness {
                 trace: vec!["Selected field from the approved statement".into()],
             });
         } else if job.role == Role::Agent
+            && job.local_read.is_none()
             && job.answers.is_empty()
             && req.context.is_empty()
             && job.result_inputs.is_empty()
@@ -712,6 +738,7 @@ impl Harness {
             && job.answers.is_empty()
             && req.context.is_empty()
             && job.result_inputs.is_empty()
+            && job.local_read.is_none()
             && let Some(name) = clarify::folder_name(&job.goal)
         {
             let _ = self.tx.send(Event::Propose {
@@ -725,41 +752,15 @@ impl Harness {
             && job.result_inputs.is_empty()
             && (job.skill.is_none() || req.context.is_empty())
             && job.answers.is_empty()
-            && providers::local_read(&task)
+            && let Some(plan) = job.local_read.clone().or_else(|| {
+                (!job.goal_driven)
+                    .then(|| decision::literal_read(&task, &job.goal))
+                    .flatten()
+            })
         {
             std::thread::spawn(move || {
                 req.step("Checking workspace");
-                let result = req.in_workspace(|root| {
-                    if let Some(s) = task.strip_prefix("find ") {
-                        tools::search(root, &req.job.cwd, s, &req.cancel)
-                    } else if let Some(s) = task.strip_prefix("read file ") {
-                        tools::read(
-                            root,
-                            &req.job.cwd.join(tools::file_name(
-                                recall::spoken_tail(&req.job.goal, s)
-                                    .trim_end_matches(['.', '!', '?', ',', ':']),
-                            )),
-                        )
-                    } else if matches!(task.as_str(), "count files" | "count the files") {
-                        std::fs::read_dir(root)
-                            .map(|dir| {
-                                let count = dir
-                                    .filter_map(|r| r.ok())
-                                    .filter(|e| {
-                                        e.file_type().is_ok_and(|t| t.is_file())
-                                            && !e.file_name().to_string_lossy().starts_with('.')
-                                    })
-                                    .count();
-                                format!(
-                                    "{count} visible file{}.",
-                                    if count == 1 { "" } else { "s" }
-                                )
-                            })
-                            .map_err(Into::into)
-                    } else {
-                        tools::list(root, &req.job.cwd)
-                    }
-                });
+                let result = req.in_workspace(|root| plan.run(root, &req.job.cwd, &req.cancel));
                 let entry = format!("Workspace read: {}", req.job.goal);
                 req.finish(result, vec![entry])
             });
@@ -1298,6 +1299,9 @@ impl Harness {
             Action::Plan(review) => self.apply_plan(*review),
             Action::Project(action) => self.apply_project(action),
             // Only confirm() can submit this asynchronous request and settle its owner.
+            Action::VoiceMemory(text) => {
+                self.speech_memory(crate::memory::Operation::Remember(text))
+            }
             Action::Remember(_) => Err("Memory review requires Mnemosyne.".into()),
             Action::Delegate(goal) => self.new_job(&goal, Role::Agent, None, String::new()),
             Action::Edit(edit) => {
@@ -1360,6 +1364,11 @@ impl Harness {
                 self.store.save()?;
                 self.new_job(&goal, Role::Agent, None, b.content)
             }
+            Action::Team(team) => self.begin_team(*team),
+            Action::FillField(p, text) => {
+                self.check_agent_text(&text)?;
+                Ok(Reply::new(Card::Desktop, self.desktop.fill(&p, text)?))
+            }
             Action::FocusApp(app, check) => self.focus_for_task(app, check),
             Action::Capture(target) => self.desktop.capture(&target, "").map(controls::display),
             Action::Desktop(proposal, inspect) => self.dispatch_desktop(proposal, inspect),
@@ -1397,7 +1406,7 @@ impl Harness {
             | "start a terminal" => {
                 let id = self.open_terminal()?;
                 return Ok(card(format!(
-                    "Terminal {id} ready. Say list files, change folder, or run tests."
+                    "Terminal {id} is ready. What would you like to do here?"
                 )));
             }
             "show terminals" | "list terminals" | "switch terminal" => {
@@ -1590,7 +1599,7 @@ impl Harness {
                     view: View::settings(p),
                     card: Card::Settings,
                     text: format!(
-                        "{name}  ·  Volume {}%  ·  Speed {}%\nPause {} ms  ·  Orb {}\nSay “show models”, “show voices” or “microphone settings”.",
+                        "{name}  ·  Volume {}%  ·  Speed {}%\nPause {} ms  ·  Orb {}\nVoice, microphone and model options are available here.",
                         p.volume, p.speed, p.pause_ms, p.size
                     ),
                     spoken: speaker::SETTINGS.into(),
@@ -1604,7 +1613,7 @@ impl Harness {
             | "show microphone settings" => {
                 let p = self.profile();
                 return Ok(settings(format!(
-                    "Sensitivity {} percent. Pause {} milliseconds. Say show microphones, set sensitivity to ninety, or set pause to seven hundred.",
+                    "Sensitivity {} percent. I wait {} milliseconds after you pause. You can change either setting here.",
                     ((0.85 - p.threshold) * 200.).round(),
                     p.pause_ms
                 )));
@@ -1946,6 +1955,19 @@ impl Harness {
         Ok(None)
     }
     pub fn hear(&mut self, raw: &str) -> Reply {
+        let decision = self
+            .replay_router
+            .get_or_init(|| crate::intent::Router::installed(&self.replay_models))
+            .as_ref()
+            .filter(|_| !self.dictating && !self.input_off && !self.muted)
+            .and_then(|m| m.speech(raw, self.profile().wake.as_deref(), self.awake));
+        self.recognized(raw, decision.as_ref())
+    }
+    pub(crate) fn recognized(
+        &mut self,
+        raw: &str,
+        decision: Option<&crate::intent::Prediction>,
+    ) -> Reply {
         let line = normal(raw);
         if !line.is_empty() {
             self.question.take();
@@ -1983,7 +2005,9 @@ impl Harness {
             }
         }
         self.replaying = false;
-        let reply = self.route(&line, raw).unwrap_or_else(Reply::error);
+        let reply = self
+            .route(&line, raw, decision)
+            .unwrap_or_else(Reply::error);
         if !line.is_empty() && !self.replaying && !matches!(reply.card, Card::Project | Card::Error)
         {
             self.projects.close();
@@ -2017,7 +2041,12 @@ impl Harness {
             self.keep(reply)
         }
     }
-    fn route(&mut self, mut line: &str, raw: &str) -> Result<Reply> {
+    fn route(
+        &mut self,
+        mut line: &str,
+        raw: &str,
+        decision: Option<&crate::intent::Prediction>,
+    ) -> Result<Reply> {
         if line.is_empty() {
             return Ok(Reply::quiet());
         }
@@ -2271,6 +2300,9 @@ impl Harness {
             self.quit = true;
             return Ok(self.hard_stop());
         }
+        let question = if prefix.is_none() { raw.trim() } else { line };
+        // Resolve session-bound addresses, settings and literal payloads
+        // exactly. A name or value can itself sound like an instruction.
         if matches!(
             line,
             "new chat"
@@ -2333,10 +2365,7 @@ impl Harness {
                 | "show commands"
                 | "show help"
         ) {
-            return Ok(Reply::new(
-                Card::Welcome,
-                "Try open Discord, show apps, open a terminal, start a subagent to list files, remember that, open settings, read note, start dictation, or what are you working on. Say stop at any time.",
-            ));
+            return Ok(Reply::new(Card::Welcome, decision::INTRO));
         }
         if matches!(
             line,
@@ -2392,6 +2421,15 @@ impl Harness {
         }
         if let Some(r) = self.tasks(task_line, raw)? {
             return Ok(r);
+        }
+        // Names, secrets, choices, task references and named parameters
+        // above belong to their owning session. For the rest of the turn,
+        // let the local model choose a capability and its speaker-owned
+        // arguments before falling back to legacy input forms.
+        if let Some(prediction) = decision
+            && let Some(answer) = self.decide(prediction, line, question)?
+        {
+            return Ok(answer);
         }
         if line.starts_with("terminal ")
             || matches!(
@@ -2469,8 +2507,7 @@ impl Harness {
             return Ok(reply);
         }
         self.stop_chat()?;
-        let question = if prefix.is_none() { raw.trim() } else { line };
-        self.voice_job(question, Role::Talk)
+        self.open_request(decision, question)
     }
 }
 pub(crate) fn sensitive(line: &str) -> bool {

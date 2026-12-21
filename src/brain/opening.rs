@@ -71,9 +71,25 @@ fn boundary(partial: &str) -> Option<&str> {
     None
 }
 
+/// A generated reply isn't a receipt. The model's text never carries a
+/// dispatch result. Only native tools can announce an action as performed.
+/// Keep tutorial answers and hypothetical examples speakable.
+pub(super) fn claims_action(text: &str) -> bool {
+    use std::sync::LazyLock;
+    static CLAIM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+        r"(?i)(?:^|[.!?,]\s+)(?:(?:sure|okay|done|yes|absolutely|certainly|of course)[,! .]+)?",
+        r"(?:(?:i(?:['’]ve| have)?|we(?:['’]ve| have)?)\s+(?:(?:already|successfully|just|now)\s+)*(?:opened|launched|clicked|pressed|started|ran|executed|installed|deleted|sent|submitted|saved|updated|edited|created|scheduled|booked|purchased|closed|switched|typed|uploaded|downloaded|delegated|restarted)\b",
+        r"|(?:let me|i['’]ll|i will|i['’]m going to)\s+(?:open|launch|click|press|execute|run|send|submit|install|delete|pull up|pull .{1,50} up|upload|download|restart)\b)"
+    )).expect("action assertion")
+    });
+    CLAIM.is_match(text.trim_start())
+}
+
 fn allowed(phrase: &str, question: &str, history: &[Dialogue]) -> bool {
     let key = comparable(phrase);
     if key.is_empty()
+        || claims_action(phrase)
         || comparable(question).starts_with(&key)
         || !crate::store::mirror::opening(
             question,
@@ -133,6 +149,27 @@ pub(super) fn offer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generated_text_cannot_announce_a_successful_dispatch() {
+        for t in [
+            "I opened Discord.",
+            "I've just clicked send.",
+            "Sure! Let me pull Discord up right away.",
+            "Done, I successfully ran the tests.",
+        ] {
+            assert!(claims_action(t), "{t}");
+            assert!(!allowed(t, "Can we do it?", &[]));
+        }
+        for t in [
+            "I can help you open Discord.",
+            "To open Discord, use Spotlight.",
+            "I haven't run the tests.",
+            "They sent the report.",
+            "I would open it in the browser.",
+        ] {
+            assert!(!claims_action(t), "{t}");
+        }
+    }
     #[test]
     fn speak_only_a_stable_clause() {
         assert_eq!(

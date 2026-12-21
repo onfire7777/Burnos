@@ -143,7 +143,11 @@ pub(in crate::harness) struct Observation {
 }
 
 impl Harness {
-    pub(super) fn review_desktop(&mut self, proposal: Proposal, inspect: Option<Inspect>) -> Reply {
+    pub(in crate::harness) fn review_desktop(
+        &mut self,
+        proposal: Proposal,
+        inspect: Option<Inspect>,
+    ) -> Reply {
         let mut summary = proposal.summary();
         if let Some(check) = &inspect {
             summary += &check.hint();

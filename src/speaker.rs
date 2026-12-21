@@ -17,9 +17,9 @@ pub const NAMES: [&str; 11] = [
     "Original", "Bella", "Nicole", "Sarah", "Sky", "Adam", "Michael", "Emma", "Isabella", "George",
     "Lewis",
 ];
-pub const HELLO: &str = "Welcome to BurnOS! Say I'm ready, or ask me anything.";
-pub const READY: &str = "I hear you. You’re ready to go. Say open settings or start a task.";
-pub const SETUP: &str = "Voice is running locally. Say I’m ready, or ask me anything.";
+pub const HELLO: &str = "Hi, I’m BurnOS. I’m running on this computer. What can I help with?";
+pub const READY: &str = "I hear you. What would you like to do first?";
+pub const SETUP: &str = "We can start here without an account. You can change my voice or connect another model whenever you like.";
 pub const SETTINGS: &str = "You can change my voice, volume, or how long I wait when you pause.";
 pub const PREVIEW: &str = "Here’s how I sound. Would you like to keep this voice?";
 pub const CONFIRM: &str = "I'll use this voice from now on.";

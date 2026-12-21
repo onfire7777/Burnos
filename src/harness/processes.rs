@@ -57,6 +57,10 @@ pub(super) fn version_request(line: &str) -> Option<&'static str> {
                 .unwrap_or(request)
                 .strip_suffix(" version")
         })?;
+    version_command(tool)
+}
+
+pub(super) fn version_command(tool: &str) -> Option<&'static str> {
     match tool {
         "rust" | "rust c" | "rustc" => Some("rustc --version"),
         "git" => Some("git --version"),
@@ -146,7 +150,7 @@ impl Harness {
         true
     }
 
-    fn active_terminal_job(&self, terminal: u64) -> Result<Option<&Job>> {
+    pub(super) fn active_terminal_job(&self, terminal: u64) -> Result<Option<&Job>> {
         let mut active = self.profile().jobs.iter().rev().filter(|j| {
             j.terminal == Some(terminal)
                 && j.status == Status::Running

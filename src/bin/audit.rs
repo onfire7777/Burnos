@@ -534,6 +534,12 @@ BurnOS uses Telmo to convert NVIDIA's Q8_0 GGUF and tokenizer to a local
 inference pack. The weights are repackaged, with no new training.
 See telmo-0.5.2/NOTICE for further details.
 
+English speech intent uses sentence-transformers/all-MiniLM-L6-v2.
+GGUF Q8_0 conversion by Second State. See Apache-2.0.txt.
+https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2
+https://huggingface.co/second-state/All-MiniLM-L6-v2-Embedding-GGUF/tree/544f204f2eaa2d71361ffc74d6df7170285b286a
+BurnOS fits separate intent and span weights on synthetic examples.
+
 For local Qwen3-0.6B or Qwen3-1.7B data, the Qwen team's model license is
 Apache License 2.0. See Apache-2.0.txt. The GGUF files are external data assets.
 https://huggingface.co/Qwen/Qwen3-0.6B

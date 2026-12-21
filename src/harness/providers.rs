@@ -34,11 +34,7 @@ pub(super) struct Providers {
 }
 
 pub(super) fn local_read(task: &str) -> bool {
-    matches!(
-        task,
-        "list files" | "list the files" | "count files" | "count the files"
-    ) || task.starts_with("find ")
-        || task.starts_with("read file ")
+    decision::literal_read(task, task).is_some()
 }
 
 const SIZE: usize = 4;

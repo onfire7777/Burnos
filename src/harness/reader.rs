@@ -145,7 +145,7 @@ impl Drop for Transfer {
     }
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Items {
+pub(super) enum Items {
     Links,
     Headings,
     Controls,
@@ -301,7 +301,7 @@ impl Reader {
         };
         Ok(r)
     }
-    fn list(&mut self, kind: Items, filter: Option<&str>) -> Result<Reply> {
+    pub(super) fn list(&mut self, kind: Items, filter: Option<&str>) -> Result<Reply> {
         let page = self.current()?;
         let matched = |s: &str| filter.is_none_or(|q| normal(s).contains(q));
         let indices: Vec<usize> = match kind {
@@ -458,7 +458,7 @@ impl Reader {
             .copied()
             .ok_or(CHOOSE.into())
     }
-    fn read(&self, section: Option<usize>) -> Result<Reply> {
+    pub(super) fn read(&self, section: Option<usize>) -> Result<Reply> {
         let page = self.current()?;
         let body = if let Some(i) = section {
             let start = page.headings.get(i).ok_or(CHOOSE)?.1;

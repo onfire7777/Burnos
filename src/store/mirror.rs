@@ -125,6 +125,94 @@ fn spoken_numbers(a: &str, b: &str) -> bool {
     }
 }
 
+/// The exact same positive naming statement supports both referent lookup
+/// and the speaker check. The caller normalizes punctuation and casing first.
+pub(crate) fn named(text: &str) -> Option<(&str, &str)> {
+    let own = text.strip_prefix("my ")?;
+    let (item, name) = [" is named ", " is called ", "s name is ", " name is "]
+        .iter()
+        .find_map(|sep| own.split_once(sep))?;
+    if !(1..=5).contains(&item.split_whitespace().count())
+        || !(1..=5).contains(&name.split_whitespace().count())
+        || !item
+            .chars()
+            .chain(name.chars())
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-'))
+        || text.split_whitespace().any(|word| {
+            matches!(
+                word,
+                "and" | "or" | "maybe" | "not" | "never" | "if" | "but" | "instead" | "might"
+            )
+        })
+    {
+        return None;
+    }
+    Some((item, name))
+}
+
+// Some decoders add a clause to a copied statement, or exchange "is
+// named" for the possessive form. Never match a partial word, a changed
+// quantity, a different name or a sentence spoken from a new perspective.
+fn appropriated(source: &str, answer: &str) -> bool {
+    if !matches!(
+        source.split_whitespace().next(),
+        Some("i" | "im" | "ive" | "my" | "we" | "our")
+    ) {
+        return false;
+    }
+    if source.split_whitespace().count() >= 4
+        && let Some(extra) = answer.strip_prefix(source)
+        && [
+            " and ",
+            " which ",
+            " because ",
+            " especially ",
+            " so ",
+            " its ",
+            " thats ",
+            " but ",
+        ]
+        .iter()
+        .any(|s| extra.starts_with(s))
+    {
+        return true;
+    }
+    let Some((item, name)) = named(source) else {
+        return false;
+    };
+    let clause = answer.split_once(" and ").map_or(answer, |(head, _)| head);
+    named(clause) == Some((item, name))
+}
+
+/// Respond to a personal introduction only when the model returned the
+/// speaker's own fact without a useful sentence of its own. Use the original
+/// spelling. Never substitute a name pulled from a completion or prior chat.
+pub(crate) fn name_follow_up(goal: &str, answer: &str) -> Option<String> {
+    if goal.len() > 180 || !goal.trim_start().to_ascii_lowercase().starts_with("my ") {
+        return None;
+    }
+    let normalized = normal(goal);
+    let (_, name) = named(&normalized)?;
+    if !crate::harness::is_statement(goal) || !copied_request(goal, answer) {
+        return None;
+    }
+    let raw = goal.trim_end().trim_end_matches(['.', '!', ',', ':']);
+    let name_at = raw
+        .rmatch_indices(char::is_whitespace)
+        .nth(name.split_whitespace().count().checked_sub(1)?)?
+        .0;
+    let original = raw[name_at..].trim_start();
+    if original.len() > 64
+        || normal(original) != name
+        || !original
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '’' | '\''))
+    {
+        return None;
+    }
+    Some(format!("What inspired the name {original}?"))
+}
+
 fn matches_copy(goal: &str, answer: &str, older: bool) -> bool {
     if goal.is_empty() || answer.is_empty() {
         return false;
@@ -161,8 +249,20 @@ fn matches_copy(goal: &str, answer: &str, older: bool) -> bool {
     {
         return true;
     }
-    if a == b || same_answer(a, b) || mirrored(a, b) || (count >= 3 && spoken_numbers(a, b)) {
+    if a == b
+        || same_answer(a, b)
+        || mirrored(a, b)
+        || appropriated(a, b)
+        || (count >= 3 && spoken_numbers(a, b))
+    {
         return true;
+    }
+    // A short name change after a long shared subject can clear the
+    // similarity threshold. The two explicit name records still disagree.
+    if let (Some(first), Some(second)) = (named(a), named(b))
+        && first != second
+    {
+        return false;
     }
     // Substrings catch a truncated recollection. Require word boundaries
     // and enough text that a concise factual answer remains valid.
@@ -367,6 +467,55 @@ pub(crate) fn usable(turn: &Dialogue, earlier: &[Dialogue]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_facts_are_not_first_person_voice_openings_or_future_examples() {
+        for (request, answer) in [
+            (
+                "My telescope is named Comet.",
+                "My telescope is named Comet, and it's a great tool for observing celestial objects.",
+            ),
+            ("My cat is named Pepper.", "My cat's name is Pepper."),
+            ("My dog’s name is Lilac.", "My dog is called Lilac."),
+            (
+                "I’ve been thinking about telescopes lately.",
+                "I've been thinking about telescopes lately, especially refractors.",
+            ),
+            (
+                "I live in Rhode Island.",
+                "I live in Rhode Island and enjoy walking on the coast.",
+            ),
+        ] {
+            assert!(copied_request(request, answer), "{request} -> {answer}");
+            assert!(!opening(request, answer, std::iter::empty()));
+            let turn = Dialogue {
+                request: request.into(),
+                answer: answer.into(),
+                ..Default::default()
+            };
+            assert!(!usable(&turn, &[]));
+        }
+        for (request, answer) in [
+            ("My flight is at 9.", "My flight is at 9:30."),
+            (
+                "My cat is named Pepper.",
+                "What made you choose the name Pepper?",
+            ),
+            ("My cat is named Pepper.", "Your cat is not named Pepper."),
+            ("What is my telescope called?", "You called it Comet."),
+            ("My train arrives at 7.", "Your train arrives at 7 or 8."),
+            ("My dog is called Gem", "My dog is called Gemini."),
+            (
+                "Repeat after me, my cat is named Pepper.",
+                "My cat is named Pepper.",
+            ),
+            ("My project", "My project timeline depends on testing."),
+            ("How do I introduce myself?", "My name is Pat."),
+        ] {
+            assert!(!copied_request(request, answer), "{request} -> {answer}");
+        }
+    }
+
     #[test]
     fn distinguish_an_answer_from_an_utterance() {
         for (q, a) in [

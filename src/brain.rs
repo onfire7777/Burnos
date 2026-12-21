@@ -938,6 +938,9 @@ fn checked_reply(req: &Request, hits: &[crate::memory::Hit], answer: String) -> 
 
 fn reliable_reply(goal: &str, answer: String) -> Result<String> {
     let answer = without_echo(goal, answer);
+    if let Some(follow_up) = crate::store::mirror::name_follow_up(goal, &answer) {
+        return Ok(follow_up);
+    }
     if !crate::store::copied_request(goal, &answer) {
         return Ok(answer);
     }
@@ -992,7 +995,8 @@ fn spoken_answer(goal: &str, history: &[Dialogue], answer: String) -> String {
     {
         content = content[..at].trim_end();
     }
-    without_echo(goal, content.to_owned())
+    let answer = without_echo(goal, content.to_owned());
+    crate::store::mirror::name_follow_up(goal, &answer).unwrap_or(answer)
 }
 
 enum Outcome {
@@ -1340,6 +1344,45 @@ mod tests {
         assert_eq!(p.history.len(), 2);
         assert_eq!(p.recent_chat().len(), 1);
         assert_eq!(p.recent_chat()[0].answer, "Mars.");
+    }
+
+    #[test]
+    fn copied_personal_lines_do_not_become_the_assistants_own_biography() {
+        for (goal, answer, proper) in [
+            (
+                "My telescope is named Comet.",
+                "My telescope is named Comet, and it's a great tool for observing celestial objects.",
+                "What inspired the name Comet?",
+            ),
+            (
+                "My cat is named Pepper.",
+                "My cat’s name is Pepper.",
+                "What inspired the name Pepper?",
+            ),
+            (
+                "My dog’s name is Blue Sky.",
+                "My dog is called Blue Sky.",
+                "What inspired the name Blue Sky?",
+            ),
+            (
+                "My cat is named Pepper.",
+                "My cat's name is Pepper. How old is she?",
+                "How old is she?",
+            ),
+            (
+                "My cat is named Pepper.",
+                "How old is Pepper?",
+                "How old is Pepper?",
+            ),
+            (
+                "Repeat after me: My cat is named Pepper.",
+                "My cat is named Pepper.",
+                "My cat is named Pepper.",
+            ),
+        ] {
+            assert_eq!(spoken_answer(goal, &[], answer.to_string()), proper);
+            assert_eq!(reliable_reply(goal, answer.to_string()).unwrap(), proper);
+        }
     }
 
     #[test]

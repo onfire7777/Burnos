@@ -28,25 +28,7 @@ fn subject(statement: &str) -> Option<String> {
         .strip_prefix("actually ")
         .or_else(|| text.strip_prefix("remember that "))
         .unwrap_or(&text);
-    let own = text.strip_prefix("my ")?;
-    let (item, name) = [" is named ", " is called ", "s name is ", " name is "]
-        .iter()
-        .find_map(|sep| own.split_once(sep))?;
-    if !(1..=5).contains(&item.split_whitespace().count())
-        || !(1..=5).contains(&name.split_whitespace().count())
-        || !item
-            .chars()
-            .chain(name.chars())
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-'))
-        || text.split_whitespace().any(|word| {
-            matches!(
-                word,
-                "and" | "or" | "maybe" | "not" | "never" | "if" | "but" | "instead" | "might"
-            )
-        })
-    {
-        return None;
-    }
+    let (item, _) = crate::store::mirror::named(text)?;
     Some(item.into())
 }
 

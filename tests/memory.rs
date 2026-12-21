@@ -4,7 +4,7 @@ mod common;
 use burnos::{
     Result,
     desktop::{Desktop, Detached},
-    harness::{Card, Harness, Reply},
+    harness::{Card, Harness, Reply, View},
 };
 use common::{ProfileDir, approval};
 use std::{
@@ -180,7 +180,10 @@ fn voice_to_memory_to_voice_with_real_models() -> Result<()> {
     );
     let initial = round(&mut h, "My cat is named Pepper.")?;
     assert_eq!(initial.card, Card::Caption);
-    assert_ne!(initial.spoken, "My cat is named Pepper.");
+    assert!(
+        !initial.spoken.to_lowercase().contains("my cat"),
+        "{initial:?}"
+    );
     assert!(
         round(&mut h, "What is my cat called?")?
             .spoken
@@ -403,25 +406,37 @@ fn unavailable_service_recovers_once_without_reviving_erased_evidence() -> Resul
         "1. My telescope is named Comet."
     );
     assert_eq!(hear(&mut h, "Show sources").text, original);
-    let review = hear(&mut h, "Forget about telescope");
+    let mut review = hear(&mut h, "Forget about telescope");
+    // Inspect all evidence before accepting a confirmation. Only the
+    // final page can contain valid approval words.
+    let mut preview = String::new();
+    while let View::Page { number, more: true } = review.view {
+        assert_eq!(review.card, Card::Approval);
+        assert!(number <= 32 && !review.text.contains("Say confirm "));
+        preview.push_str(
+            review
+                .text
+                .strip_suffix("\nSay read more, or cancel.")
+                .unwrap(),
+        );
+        review = hear(&mut h, "Read more");
+    }
+    preview.push_str(&review.text);
     // The corrected spoken acknowledgment can repeat the topic with the
     // right pronoun. Mnemosyne stores that as separate assistant evidence.
     // Recall above must cite only the user. Erasure must include each side
     // exactly once, even after replaying the lost receipt.
     let answer = snapshot["history"][0]["answer"].as_str().unwrap();
-    assert_ne!(answer, "My telescope is named Comet.");
+    assert!(!answer.to_lowercase().contains("my telescope"), "{answer}");
     let expected = 1 + usize::from(answer.to_lowercase().contains("telescope"));
     assert!(
-        review.text.contains(&format!("{expected} matching record"))
-            && review.text.contains("across all memory branches"),
+        preview.contains(&format!("{expected} matching record"))
+            && preview.contains("across all memory branches"),
         "{review:?}"
     );
-    assert_eq!(
-        review.text.matches("My telescope is named Comet.").count(),
-        1
-    );
+    assert_eq!(preview.matches("My telescope is named Comet.").count(), 1);
     if expected == 2 {
-        assert_eq!(review.text.matches(answer).count(), 1);
+        assert_eq!(preview.matches(answer).count(), 1);
     }
     assert!(
         hear(&mut h, &approval(&review))

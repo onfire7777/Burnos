@@ -48,6 +48,7 @@ fn main() -> Result<()> {
             "{}",
             burnos::brain::Brain::load(Path::new(path))?.ask(&text.join(" "))?
         ),
+        ["cards", dir] => burnos::ui::preview(Path::new(dir))?,
         ["preview", out] => burnos::orb::preview(Path::new(out))?,
         ["pack", source, out] => speech::prepare(Path::new(source), Path::new(out))?,
         ["synthesize", name, out, words @ ..] if !words.is_empty() => {

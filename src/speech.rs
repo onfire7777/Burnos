@@ -168,7 +168,12 @@ pub fn recognize(
         && let Some(object) = crate::commands::ambiguous_stop(&original, name)
         && let Some(tail) = trailing_request(samples)
     {
-        let Ok(alt) = model.transcribe(tail) else {
+        // Give Parakeet a full final blank region even with a short live endpoint.
+        // This adds no capture delay. It never relaxes the exact command check.
+        let mut padded = Vec::with_capacity(tail.len() + 1600);
+        padded.extend_from_slice(tail);
+        padded.resize(tail.len() + 1600, 0.);
+        let Ok(alt) = model.transcribe(&padded) else {
             return Ok(original);
         };
         let alt = alt.text;

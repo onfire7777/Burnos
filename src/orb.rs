@@ -16,6 +16,9 @@ pub struct State {
     pub speaking: bool,
     pub stopped: bool,
     pub working: bool,
+    pub thinking: bool,
+    pub preparing: bool,
+    pub error: bool,
     pub mic: f32,
     pub voice: f32,
 }

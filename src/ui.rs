@@ -1,0 +1,480 @@
+//! Native layers share this premultiplied BGRA surface. The model can provide
+//! content, never HTML, view code, approval controls, or custom event handlers.
+use crate::{
+    Result,
+    harness::{Card, Reply},
+    orb::{Orb, State},
+    store::Profile,
+};
+use fontdue::{Font, FontSettings};
+use std::path::{Path, PathBuf};
+
+pub type Pixel = [u8; 4];
+type Rgb = [u8; 3];
+const WHITE: Rgb = [244, 248, 255];
+const DIM: Rgb = [177, 192, 213];
+const ICE: Rgb = [133, 225, 255];
+const AMBER: Rgb = [255, 201, 114];
+
+#[derive(Default, Clone)]
+pub struct Surface {
+    pub w: usize,
+    pub h: usize,
+    pub scale: f32,
+    pub pixels: Vec<Pixel>,
+}
+impl Surface {
+    fn new(w: usize, h: usize, scale: f32) -> Self {
+        Self {
+            w,
+            h,
+            scale,
+            pixels: vec![[0; 4]; w * h],
+        }
+    }
+    fn px(&self, v: f32) -> usize {
+        (v * self.scale).round() as usize
+    }
+    fn put(&mut self, x: usize, y: usize, rgb: Rgb, a: u8) {
+        if x >= self.w || y >= self.h {
+            return;
+        }
+        let p = &mut self.pixels[y * self.w + x];
+        let opacity = a as u32;
+        let top = [rgb[2], rgb[1], rgb[0], 255];
+        for i in 0..4 {
+            p[i] = ((top[i] as u32 * opacity + p[i] as u32 * (255 - opacity) + 127) / 255) as u8;
+        }
+    }
+    fn rect(&mut self, [x, y, w, h]: [f32; 4], r: f32, c: Rgb, a: u8) {
+        let scale = self.scale;
+        let (w, h) = (w * scale, h * scale);
+        let r = (r * scale).min(w / 2.).min(h / 2.);
+        let (left, top) = (self.px(x), self.px(y));
+        for j in 0..h.ceil() as usize {
+            let dy = ((j as f32 + 0.5 - h * 0.5).abs() - (h * 0.5 - r)).max(0.);
+            for i in 0..w.ceil() as usize {
+                let dx = ((i as f32 + 0.5 - w * 0.5).abs() - (w * 0.5 - r)).max(0.);
+                let alpha = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+                self.put(left + i, top + j, c, (alpha * a as f32) as u8)
+            }
+        }
+    }
+    fn blit(&mut self, pixels: &[Pixel], w: usize, x: usize, y: usize) {
+        for (j, row) in pixels.chunks_exact(w).enumerate() {
+            let start = (j + y) * self.w + x;
+            self.pixels[start..start + w].copy_from_slice(row)
+        }
+    }
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let mut data = Vec::with_capacity(self.pixels.len() * 4);
+        for &[b, g, r, a] in &self.pixels {
+            let unpremultiply = |v: u8| {
+                if a == 0 {
+                    0
+                } else {
+                    (v as u32 * 255 / a as u32).min(255) as u8
+                }
+            };
+            data.extend([unpremultiply(r), unpremultiply(g), unpremultiply(b), a]);
+        }
+        let mut enc = png::Encoder::new(std::fs::File::create(path)?, self.w as u32, self.h as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()?.write_image_data(&data)?;
+        Ok(())
+    }
+}
+fn font(mono: bool) -> Result<Font> {
+    #[cfg(target_os = "macos")]
+    let (root, options) = (
+        PathBuf::from("/System/Library/Fonts"),
+        if mono {
+            ["SFNSMono.ttf", "Menlo.ttc"]
+        } else {
+            ["SFNS.ttf", "Helvetica.ttc"]
+        },
+    );
+    #[cfg(windows)]
+    let (root, options) = (
+        PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into()))
+            .join("Fonts"),
+        if mono {
+            ["consola.ttf", "cour.ttf"]
+        } else {
+            ["segoeui.ttf", "arial.ttf"]
+        },
+    );
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let (root, options) = (
+        PathBuf::from("/usr/share/fonts/truetype/dejavu"),
+        if mono {
+            ["DejaVuSansMono.ttf"; 2]
+        } else {
+            ["DejaVuSans.ttf"; 2]
+        },
+    );
+    for name in options {
+        if let Ok(data) = std::fs::read(root.join(name))
+            && let Ok(font) = Font::from_bytes(data, FontSettings::default())
+        {
+            return Ok(font);
+        }
+    }
+    Err("No supported system font is available".into())
+}
+fn width(f: &Font, text: &str, size: f32) -> f32 {
+    text.chars()
+        .map(|ch| f.metrics(ch, size).advance_width)
+        .sum()
+}
+fn draw(f: &Font, layer: &mut Surface, text: &str, origin: [f32; 2], size: f32, color: Rgb) {
+    let px = size * layer.scale;
+    let mut pen = origin[0] * layer.scale;
+    let base = (origin[1] * layer.scale).round() as i32;
+    for ch in text.chars() {
+        if pen >= layer.w as f32 {
+            break;
+        }
+        let (m, ink) = f.rasterize(ch, px);
+        let x = pen.round() as i32 + m.xmin;
+        let y = base - m.ymin - m.height as i32;
+        for (i, &a) in ink.iter().enumerate() {
+            if a == 0 {
+                continue;
+            }
+            layer.put(
+                (x + (i % m.width) as i32) as usize,
+                (y + (i / m.width) as i32) as usize,
+                color,
+                a,
+            )
+        }
+        pen += m.advance_width;
+    }
+}
+fn wrap(f: &Font, text: &str, size: f32, max: f32) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut line = String::new();
+    let mut len = 0.;
+    for para in text.lines() {
+        for word in para.split_whitespace() {
+            let space = f.metrics(' ', size).advance_width;
+            if !line.is_empty() {
+                if len + space + width(f, word, size) > max {
+                    rows.push(std::mem::take(&mut line));
+                    len = 0.;
+                } else {
+                    line.push(' ');
+                    len += space;
+                }
+            }
+            for ch in word.chars().filter(|c| !c.is_control()) {
+                let advance = f.metrics(ch, size).advance_width;
+                if len + advance > max {
+                    rows.push(std::mem::take(&mut line));
+                    len = 0.
+                }
+                line.push(ch);
+                len += advance;
+            }
+        }
+        rows.push(std::mem::take(&mut line));
+        len = 0.;
+    }
+    rows
+}
+
+pub struct Painter {
+    orb: Orb,
+    face: Font,
+    mono: Font,
+    frame: Surface,
+    panel: Option<Surface>,
+    key: Option<(Reply, u8, u32)>,
+}
+impl Painter {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            orb: Orb::default(),
+            face: font(false)?,
+            mono: font(true)?,
+            frame: Surface::default(),
+            panel: None,
+            key: None,
+        })
+    }
+    pub fn compose(
+        &mut self,
+        state: State,
+        elapsed: f32,
+        scale: f32,
+        profile: &Profile,
+        reply: Option<&Reply>,
+    ) -> &Surface {
+        let scale = scale.clamp(1., 3.);
+        let reply = reply.filter(|r| !r.text.is_empty());
+        let n = (profile.size as f32 * scale).round() as usize;
+        if let Some(r) = reply {
+            if !self
+                .key
+                .as_ref()
+                .is_some_and(|(cached, volume, old_scale)| {
+                    cached == r && *volume == profile.volume && *old_scale == scale.to_bits()
+                })
+            {
+                self.panel = Some(self.card(r, scale, profile));
+                self.key = Some((r.clone(), profile.volume, scale.to_bits()));
+            }
+        } else {
+            self.key = None;
+            self.panel = None;
+        }
+        let w = n.max(self.panel.as_ref().map_or(0, |p| p.w));
+        let panel_h = self.panel.as_ref().map_or(0, |p| p.h);
+        if self.frame.w != w || self.frame.h != n + panel_h || self.frame.scale != scale {
+            self.frame = Surface::new(w, n + panel_h, scale)
+        }
+        if let Some(p) = self.panel.as_ref() {
+            if p.w < w {
+                self.frame.pixels[..panel_h * w].fill([0; 4]);
+            }
+            self.frame.blit(&p.pixels, p.w, (w - p.w) / 2, 0)
+        }
+        self.orb.update(state, elapsed);
+        self.frame
+            .blit(self.orb.frame(n, state.muted), n, (w - n) / 2, panel_h);
+        if !state.speaking && !state.stopped {
+            let hint = if state.error {
+                "Error"
+            } else if state.preparing {
+                "Preparing"
+            } else if state.muted {
+                "Muted"
+            } else if state.mic > 0.05 {
+                "Listening"
+            } else if state.thinking {
+                if state.dictating {
+                    "Typing"
+                } else {
+                    "Thinking"
+                }
+            } else {
+                ""
+            };
+            if !hint.is_empty() {
+                let size = 13.;
+                let origin = [
+                    (w as f32 / scale - width(&self.face, hint, size)) / 2.,
+                    (panel_h as f32 + n as f32 / 2.) / scale + 4.5,
+                ];
+                draw(
+                    &self.face,
+                    &mut self.frame,
+                    hint,
+                    origin,
+                    size,
+                    [80, 96, 116],
+                );
+            }
+        }
+        &self.frame
+    }
+
+    fn card(&self, r: &Reply, scale: f32, p: &Profile) -> Surface {
+        use Card::*;
+        let terminal = r.card == Terminal;
+        let review = r.card == Approval;
+        let face = if terminal { &self.mono } else { &self.face };
+        let (body_size, pitch) = if terminal { (13., 19.) } else { (16., 22.) };
+        let (body, action) = if review {
+            r.text
+                .rsplit_once("\nSay ")
+                .map(|(body, prompt)| (body, Some(format!("Say {prompt}"))))
+                .unwrap_or((&r.text, None))
+        } else {
+            (r.text.as_str(), None)
+        };
+        let compact = r.card == Caption;
+        let w = if terminal || review {
+            414.
+        } else if compact {
+            (width(face, body, body_size) + 44.).clamp(122., 378.)
+        } else {
+            362.
+        };
+        let mut rows = wrap(face, body, body_size, w - 44.);
+        let limit = if terminal { 10 } else { 8 };
+        let more = rows.len() > limit;
+        if more {
+            rows.truncate(limit);
+            if let Some(last) = rows.last_mut() {
+                while width(face, last, body_size) > w - 64. {
+                    last.pop();
+                }
+                last.push('…');
+            }
+        }
+        let meter = r.card == Volume;
+        let hint = if let Some(a) = action {
+            a
+        } else if more {
+            "Say “Read more”".to_string()
+        } else {
+            match r.card {
+                Welcome => "Try “Open settings”",
+                Terminal => "Say “Read the output” or “Close terminal”",
+                Voice => "Say “Open settings”",
+                Memory => "Say “What do you remember?”",
+                Task => "Say “Review task” or “Show tasks”",
+                Skill => "Say “Show skills”",
+                Note => "Say “List files”",
+                Settings => "Say “Change voice” or “Set volume to 50”",
+                Privacy | Credential => "Say “Use local”",
+                _ => "",
+            }
+            .to_string()
+        };
+        let offset = if compact { 16. } else { 48. };
+        let mut h = offset + rows.len() as f32 * pitch + 14.;
+        if meter {
+            h += 30.
+        }
+        if !hint.is_empty() {
+            h += 38.
+        }
+        let mut surface = Surface::new(
+            (w * scale).round() as usize,
+            (h * scale).round() as usize,
+            scale,
+        );
+        let paper = &mut surface;
+        paper.rect([0., 0., w, h], 20., [101, 127, 158], 164);
+        paper.rect([1., 1., w - 2., h - 2.], 19., [13, 20, 32], 246);
+        let accent = match r.card {
+            Approval => AMBER,
+            Error => [255, 161, 159],
+            Memory | Note | Skill => [143, 246, 202],
+            Task => [180, 168, 255],
+            _ => ICE,
+        };
+        if !compact {
+            if terminal {
+                draw(&self.mono, paper, ">_", [19., 29.], 14., accent)
+            } else {
+                for (i, length) in [6., 12., 18., 10., 5.].into_iter().enumerate() {
+                    paper.rect(
+                        [20. + i as f32 * 3.5, 24. - length / 2., 2.2, length],
+                        1.1,
+                        accent,
+                        255,
+                    );
+                }
+            }
+            draw(&self.face, paper, r.card.title(), [44., 29.], 14., accent);
+            if review && !hint.is_empty() {
+                let label = "30 seconds";
+                draw(
+                    &self.face,
+                    paper,
+                    label,
+                    [w - width(&self.face, label, 12.) - 21., 29.],
+                    12.,
+                    DIM,
+                )
+            }
+        }
+        for (i, row) in rows.iter().enumerate() {
+            draw(
+                face,
+                paper,
+                row,
+                [21., offset + body_size - 1. + pitch * i as f32],
+                body_size,
+                WHITE,
+            );
+        }
+        if meter {
+            paper.rect([22., h - 30., w - 44., 5.], 2.5, [61, 78, 99], 255);
+            let filled = (w - 44.) * p.volume as f32 / 100.;
+            paper.rect([22., h - 30., filled, 5.], 2.5, ICE, 255);
+            paper.rect([16. + filled, h - 34., 13., 13.], 6.5, WHITE, 255);
+        }
+        if !hint.is_empty() {
+            paper.rect([20., h - 46., w - 40., 1.], 0., [81, 106, 138], 110);
+            draw(
+                &self.face,
+                paper,
+                &hint,
+                [21., h - 17.],
+                if review { 14. } else { 13. },
+                if review { accent } else { DIM },
+            );
+        }
+        surface
+    }
+}
+
+pub fn preview(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut painter = Painter::new()?;
+    let p = Profile::default();
+    for (name, card, text) in [
+        (
+            "welcome",
+            Card::Welcome,
+            "I’m ready on this computer. Ask me a question or say “What can I say?”",
+        ),
+        (
+            "approval",
+            Card::Approval,
+            "Task 2. Run cargo test --locked in terminal 1, workspace/? The project will have your account's access.\nSay confirm silver blue, or cancel.",
+        ),
+        ("volume", Card::Volume, "Volume 72 percent."),
+        (
+            "terminal",
+            Card::Terminal,
+            "Terminal 1\nsrc/\nCargo.toml\nCargo.lock\nREADME.md",
+        ),
+        ("answer", Card::Caption, "The last test passed."),
+        (
+            "tasks",
+            Card::Task,
+            "Task 2. Searching for the release notes.\nTask 1. Finished checking the build.",
+        ),
+    ] {
+        let r = Reply::new(card, text);
+        let state = State {
+            working: card == Card::Task,
+            ..Default::default()
+        };
+        painter
+            .compose(state, 0.8, 2., &p, Some(&r))
+            .write(&dir.join(format!("{name}.png")))?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mixed_scale_and_long_content_stay_bounded() {
+        let mut painter = Painter::new().unwrap();
+        let p = Profile::default();
+        let mut reply = Reply::new(Card::Terminal, "π日😀.foo/".repeat(145));
+        for scale in [1., 1.25, 1.5, 2., 3.] {
+            let frame = painter.compose(State::default(), 0.1, scale, &p, Some(&reply));
+            assert_eq!(frame.pixels.len(), frame.w * frame.h);
+            assert!(frame.h <= (540. * scale) as usize);
+            assert!(
+                frame
+                    .pixels
+                    .iter()
+                    .all(|p| p[..3].iter().all(|v| *v <= p[3]))
+            );
+            reply.card = Card::Caption;
+            let frame = painter.compose(State::default(), 0.1, scale, &p, None);
+            assert_eq!(frame.w, frame.h);
+        }
+    }
+}

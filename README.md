@@ -26,6 +26,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Show voices” · “Preview Bella” · “Keep this voice” | Hear one of the eleven original neural voices before saving a change. |
 | “Open settings” · “Set volume to fifty” | Change the local voice or orb and see the result. |
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |
+| “Watch the terminal” · “Read the last lines” · “Stop terminal one” | [Follow live output](docs/v2/TERMINAL.md) from an approved command or interrupt it. |
 | “Start an agent to count the files” · “Show tasks” | Give a local worker a goal and follow its progress. |
 | “Start an agent to answer this question. Why is the sky blue?” | Ask a background question without granting access to tools. Ask another question while it works. [See the timing checks](docs/v2/LATENCY.md#voice-priority-during-agent-work). |
 | “Remember that the test color is blue” | Save an explicit fact in this profile. |

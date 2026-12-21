@@ -4,6 +4,7 @@ mod foreground;
 mod lifecycle;
 mod model_picker;
 mod personal;
+mod processes;
 mod providers;
 pub(crate) use personal::declarative as is_statement;
 mod reading;
@@ -147,6 +148,7 @@ struct Pending {
     pages: reading::Pages,
 }
 pub struct Harness {
+    terminal_workers: processes::Workers,
     memory: recall::Recall,
     early_speech: bool,
     session: brain::window::Window,
@@ -169,6 +171,7 @@ pub struct Harness {
     picker: model_picker::Picker,
     providers: providers::Providers,
     running: BTreeMap<u64, Cancel>,
+    monitors: BTreeMap<u64, tools::Monitor>,
     waiting: foreground::Waiting,
     pending: Option<Pending>,
     last_challenge: String,
@@ -203,6 +206,7 @@ impl Harness {
         let (tx, rx) = mpsc::channel();
         let library = crate::models::Library::new(model, &store.dir);
         Ok(Self {
+            terminal_workers: Default::default(),
             memory: recall::Recall::default(),
             early_speech: false,
             session: brain::window::Window::default(),
@@ -216,6 +220,7 @@ impl Harness {
             tx,
             rx,
             running: BTreeMap::new(),
+            monitors: BTreeMap::new(),
             waiting: foreground::Waiting::default(),
             workspace: root,
             pending: None,
@@ -387,7 +392,7 @@ impl Harness {
             .jobs
             .iter()
             .rev()
-            .filter(|j| !active || j.status == Status::Running);
+            .filter(|j| j.role != Role::Talk && (!active || j.status == Status::Running));
         let first = jobs.next().ok_or(if active {
             "Nothing is running."
         } else {
@@ -531,6 +536,9 @@ impl Harness {
         job.evidence.clear();
         let id = job.id;
         let p = self.data();
+        if let Some(t) = job.terminal.and_then(|n| p.terminals.get_mut(&n)) {
+            t.last = "Command started. No final output confirmed yet.".into();
+        }
         if let Some(slot) = p.jobs.iter_mut().find(|j| j.id == id) {
             *slot = job.clone()
         } else {
@@ -573,10 +581,18 @@ impl Harness {
         };
         let task = normal(&job.goal);
         if let Some(program) = program {
-            std::thread::spawn(move || {
+            let monitor = tools::Monitor::default();
+            self.monitors.insert(id, monitor.clone());
+            self.terminal_workers.spawn(move || {
                 req.step("Running");
-                let res = tools::execute(&program, &req.root, &req.job.cwd, &req.cancel)
-                    .and_then(|(ok, text)| if ok { Ok(text) } else { Err(text.into()) });
+                let res = tools::execute_with_output(
+                    &program,
+                    &req.root,
+                    &req.job.cwd,
+                    &req.cancel,
+                    &monitor,
+                )
+                .and_then(|(ok, text)| if ok { Ok(text) } else { Err(text.into()) });
                 req.finish(res, vec![format!("Program: {}", program.display())])
             });
         } else if let Some(route) = remote {
@@ -624,7 +640,7 @@ impl Harness {
         }
         Ok(match job.role {
             Role::Talk => Reply::silent(Card::Caption, "Thinking"),
-            Role::Terminal => Reply::new(Card::Terminal, format!("Running task {id}.")),
+            Role::Terminal => self.watched(&job)?,
             Role::Agent => Reply::new(Card::Task, format!("Started task {id}.")),
         })
     }
@@ -725,6 +741,7 @@ impl Harness {
                 ..
             } => {
                 self.running.remove(&id);
+                self.monitors.remove(&id);
                 job.status = if success {
                     Status::Finished
                 } else {
@@ -1049,7 +1066,8 @@ impl Harness {
     fn terminal(&mut self, line: &str) -> Result<Reply> {
         let card = |s: String| Reply::new(Card::Terminal, s);
         match line {
-            "open a terminal"
+            "terminal"
+            | "open a terminal"
             | "open terminal"
             | "open another terminal"
             | "new terminal"
@@ -1209,6 +1227,9 @@ impl Harness {
                 .iter()
                 .rev()
                 .filter(|j| {
+                    j.role != Role::Talk && (!line.contains("agents") || j.role == Role::Agent)
+                })
+                .filter(|j| {
                     matches!(
                         j.status,
                         Status::Running | Status::Review | Status::Waiting | Status::Applying
@@ -1304,6 +1325,16 @@ impl Harness {
                 }
                 "read" | "review" | "show" => {
                     let job = self.select(id, false)?;
+                    if job.role == Role::Terminal
+                        && job.status == Status::Running
+                        && action != "review"
+                    {
+                        return if action == "read" {
+                            self.running_output(job, true).map(Some)
+                        } else {
+                            self.watched(job).map(Some)
+                        };
+                    }
                     let data = if action == "review" {
                         job.evidence.join(". ")
                     } else {
@@ -1318,7 +1349,7 @@ impl Harness {
                             .iter()
                             .rev()
                             .find(|j| {
-                                j.role != Role::Terminal
+                                j.role == Role::Agent
                                     && matches!(
                                         j.status,
                                         Status::Paused | Status::Cancelled | Status::Failed
@@ -1538,7 +1569,7 @@ impl Harness {
                         "set volume ",
                     ],
                 ) {
-                    let v = amount(s.trim_end_matches(" percent").trim_end_matches('%'))
+                    let v = number(s.trim_end_matches(" percent").trim_end_matches('%'))
                         .ok_or("Say a volume from zero to one hundred")?;
                     self.data().volume = v.min(100) as u8;
                 } else if let Some(s) = suffix(
@@ -1558,7 +1589,7 @@ impl Harness {
                     self.store.save()?;
                     return Ok(settings(format!("Switching to {name}.")));
                 } else if let Some(s) = suffix(line, &["set orb size to ", "orb size "]) {
-                    self.data().size = amount(s)
+                    self.data().size = number(s)
                         .ok_or("Use a size from 140 to 320")?
                         .clamp(140, 320) as u32;
                 } else if let Some(s) = suffix(
@@ -1595,7 +1626,7 @@ impl Harness {
                     line,
                     &["set voice speed to ", "set speed to ", "speech speed "],
                 ) {
-                    let n = amount(s.trim_end_matches(" percent").trim_end_matches('%'))
+                    let n = number(s.trim_end_matches(" percent").trim_end_matches('%'))
                         .ok_or("Say a speed from seventy to one hundred fifty percent.")?;
                     self.data().speed = n.clamp(70, 150) as u16;
                 } else if let Some(s) = suffix(
@@ -1613,11 +1644,11 @@ impl Harness {
                 } else if let Some(s) =
                     suffix(line, &["set pause to ", "set pause ", "pause length "])
                 {
-                    self.data().pause_ms = amount(s.trim_end_matches(" milliseconds"))
+                    self.data().pause_ms = number(s.trim_end_matches(" milliseconds"))
                         .ok_or("Say the pause in milliseconds")?
                         .clamp(300, 3000) as u32;
                 } else if let Some(s) = suffix(line, &["set sensitivity to ", "sensitivity "]) {
-                    let value = amount(s.trim_end_matches(" percent").trim_end_matches('%'))
+                    let value = number(s.trim_end_matches(" percent").trim_end_matches('%'))
                         .ok_or("Say sensitivity from zero to one hundred")?
                         .min(100);
                     self.data().threshold = (0.85 - 0.005 * value as f32).clamp(0.35, 0.85);
@@ -2156,6 +2187,12 @@ impl Harness {
         if let Some(r) = self.records(line, raw)? {
             return Ok(r);
         }
+        if let Some(reply) = self.process_command(line)? {
+            return Ok(reply);
+        }
+        if let Some(program) = processes::version_request(line) {
+            return self.terminal(program);
+        }
         let task_line = match line {
             "pick up where we left off" | "resume" | "resume last task" => "resume task",
             "read the result back" => "read the result",
@@ -2164,7 +2201,27 @@ impl Harness {
         if let Some(r) = self.tasks(task_line)? {
             return Ok(r);
         }
-        if line.contains("terminal")
+        if line.starts_with("terminal ")
+            || matches!(
+                line,
+                "terminal"
+                    | "open a terminal"
+                    | "open terminal"
+                    | "open another terminal"
+                    | "new terminal"
+                    | "start terminal"
+                    | "start a terminal"
+                    | "close terminal"
+                    | "close the terminal"
+                    | "switch terminal"
+                    | "show terminals"
+                    | "list terminals"
+            )
+            || suffix(
+                line,
+                &["switch to terminal ", "select terminal ", "use terminal "],
+            )
+            .is_some()
             || matches!(
                 line,
                 "list files"
@@ -2291,38 +2348,6 @@ fn suffix<'a>(s: &'a str, options: &[&str]) -> Option<&'a str> {
         .find_map(|p| s.strip_prefix(p))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-fn amount(s: &str) -> Option<u64> {
-    let words = s.replace('-', " ");
-    let s = words.as_str();
-    if let Some((count, tail)) = s.split_once(" hundred") {
-        let count = number(count).filter(|n| (1..=9).contains(n))?;
-        if !tail.is_empty() && !tail.starts_with(' ') {
-            return None;
-        }
-        let rest = tail.trim().trim_start_matches("and ");
-        let low = if rest.is_empty() {
-            0
-        } else {
-            amount(rest).filter(|&n| n < 100)?
-        };
-        return Some(count * 100 + low);
-    }
-    if let Some((tens, ones)) = s.split_once(' ') {
-        let tens = amount(tens).filter(|&n| (20..=90).contains(&n) && n % 10 == 0)?;
-        return Some(tens + number(ones).filter(|&n| n < 10)?);
-    }
-    number(s).or(match s {
-        "thirty" => Some(30),
-        "forty" => Some(40),
-        "fifty" => Some(50),
-        "sixty" => Some(60),
-        "seventy" => Some(70),
-        "eighty" => Some(80),
-        "ninety" => Some(90),
-        "one hundred" => Some(100),
-        _ => None,
-    })
 }
 #[cfg(test)]
 mod tests {

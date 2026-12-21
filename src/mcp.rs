@@ -1,11 +1,11 @@
 //! A single-owner MCP stdio connection. Only the app constructs a transport.
 //! The two pipe threads bound both frames and queues. A stalled server cannot
 //! block a window event, and an expired call is never replayed automatically.
-use crate::Result;
+use crate::{Result, platform::process::Process};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender},
     time::{Duration, Instant},
 };
@@ -14,7 +14,7 @@ const MAX_FRAME: u64 = 2 * 1024 * 1024;
 const PROTOCOL: &str = "2025-11-25";
 
 pub(crate) struct Connection {
-    child: Child,
+    process: Process,
     write: Option<SyncSender<Vec<u8>>>,
     read: Receiver<Value>,
     serial: u64,
@@ -37,18 +37,19 @@ fn frame(input: &mut impl BufRead) -> Option<Value> {
 
 impl Connection {
     pub fn launch(command: &mut Command) -> Result<Self> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut output = child.stdin.take().ok_or("MCP input unavailable")?;
-        let mut input = BufReader::new(child.stdout.take().ok_or("MCP output unavailable")?);
+            .stderr(Stdio::null());
+        let mut process = Process::launch(command)?;
+        let mut output = process.child.stdin.take().ok_or("MCP input unavailable")?;
+        let mut input = BufReader::new(
+            process
+                .child
+                .stdout
+                .take()
+                .ok_or("MCP output unavailable")?,
+        );
         let (write, outgoing) = mpsc::sync_channel::<Vec<u8>>(3);
         let (incoming, read) = mpsc::sync_channel(4);
         std::thread::spawn(move || {
@@ -70,7 +71,7 @@ impl Connection {
             }
         });
         let mut connection = Self {
-            child,
+            process,
             write: Some(write),
             read,
             serial: 0,
@@ -177,13 +178,12 @@ impl Drop for Connection {
         self.write.take();
         let end = Instant::now() + Duration::from_millis(450);
         while Instant::now() < end {
-            if self.child.try_wait().is_ok_and(|s| s.is_some()) {
+            if self.process.try_exit().is_ok_and(|s| s.is_some()) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Process::drop closes the whole service group on timeout.
     }
 }
 

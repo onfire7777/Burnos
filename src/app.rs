@@ -49,6 +49,7 @@ struct App {
     h: Harness,
     reply: Option<Reply>,
     until: Instant,
+    refresh_output: Instant,
     recently_stopped: Instant,
     boot: Instant,
     active: Instant,
@@ -373,6 +374,15 @@ impl App {
         if let Some(r) = self.h.poll_voice(self.voice.occupied() || reading) {
             self.show(r)
         }
+        if Instant::now() >= self.refresh_output
+            && let Some(reply) = self.reply.as_mut()
+            && matches!(reply.view, crate::harness::View::Process { .. })
+        {
+            self.refresh_output = Instant::now() + Duration::from_millis(250);
+            if !self.h.refresh_process(reply) {
+                self.reply = None;
+            }
+        }
         if self.voice.occupied() || self.h.busy() || self.h.has_pending() {
             self.active = Instant::now()
         }
@@ -467,6 +477,7 @@ pub fn run(options: Launch) -> Result<()> {
         voice,
         reply: None,
         until: boot,
+        refresh_output: boot,
         recently_stopped: boot,
         active: boot,
         boot,

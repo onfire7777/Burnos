@@ -13,6 +13,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+mod output;
+pub(crate) use output::Monitor;
 pub const OUTPUT: usize = 12 * 1024;
 pub fn clip(text: &str, max: usize) -> String {
     if text.len() <= max {
@@ -33,9 +35,38 @@ pub fn normal(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+// Task, terminal and conversation numbers can grow past twenty. Accept
+// ordinary English cardinals and exact unsigned digits. Do not turn a
+// negative number or trailing instructions into a positive selection.
 pub fn number(word: &str) -> Option<u64> {
-    let w = word.trim_matches(|c: char| c.is_ascii_punctuation());
-    [
+    let word = word
+        .trim()
+        .trim_start_matches('#')
+        .trim_end_matches(['.', ',', ':', '?', '!']);
+    if word.is_empty() || word.len() > 128 {
+        return None;
+    }
+    if word.as_bytes().iter().all(u8::is_ascii_digit) {
+        return word.parse().ok();
+    }
+    if word.starts_with('-') || word.ends_with('-') {
+        return None;
+    }
+    let word = word.replace('-', " ");
+    let (high, tail) = if let Some((thousands, rest)) = word.split_once(" thousand") {
+        let high = under_thousand(thousands).filter(|&n| n > 0)?;
+        if rest.is_empty() {
+            return Some(high * 1000);
+        }
+        let rest = rest.strip_prefix(' ')?;
+        (high * 1000, rest.strip_prefix("and ").unwrap_or(rest))
+    } else {
+        (0, word.as_str())
+    };
+    Some(high + under_thousand(tail)?)
+}
+fn under_thousand(s: &str) -> Option<u64> {
+    const SMALL: [&str; 20] = [
         "zero",
         "one",
         "two",
@@ -56,12 +87,32 @@ pub fn number(word: &str) -> Option<u64> {
         "seventeen",
         "eighteen",
         "nineteen",
-        "twenty",
-    ]
-    .iter()
-    .position(|s| *s == w)
-    .map(|n| n as u64)
-    .or_else(|| w.parse().ok())
+    ];
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    let small = |n: &str| SMALL.iter().position(|x| *x == n).map(|i| i as u64);
+    let digit = |n: &str| small(n).filter(|n| (1..=9).contains(n));
+    let (base, rest) = if let Some((count, rest)) = s.split_once(" hundred") {
+        let hundreds = digit(count)? * 100;
+        if rest.is_empty() {
+            return Some(hundreds);
+        }
+        let rest = rest.strip_prefix(' ')?;
+        (hundreds, rest.strip_prefix("and ").unwrap_or(rest))
+    } else {
+        (0, s)
+    };
+    if let Some(n) = small(rest) {
+        return Some(base + n);
+    }
+    let (tens, ones) = if let Some((a, b)) = rest.split_once(' ') {
+        (a, digit(b)?)
+    } else {
+        (rest, 0)
+    };
+    let n = TENS.iter().position(|x| *x == tens)?;
+    Some(base + (n as u64 + 2) * 10 + ones)
 }
 fn check_component(name: &std::ffi::OsStr) -> Result<()> {
     let name = name.to_str().ok_or("Use a Unicode file name")?;
@@ -404,8 +455,8 @@ impl Bundle {
 pub type Cancel = Arc<AtomicBool>;
 #[derive(Clone, Debug)]
 pub struct Program {
-    pub name: String,
-    pub args: Vec<String>,
+    name: String,
+    args: Vec<String>,
 }
 impl Program {
     pub fn parse(text: &str) -> Result<Self> {
@@ -453,96 +504,144 @@ impl Program {
             args,
         })
     }
+
+    /// A Finder launch has a small PATH. Use installed programs at absolute
+    /// locations and preserve the rustup proxy name. Never search "." or the
+    /// currently selected project for a program to launch.
+    fn command(&self, root: &Path) -> Result<Command> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut folders: Vec<_> = std::env::split_paths(&path)
+            .filter(|p| p.is_absolute() && !p.starts_with(root))
+            .collect();
+        if matches!(self.name.as_str(), "cargo" | "rustc")
+            && let Some(dir) = std::env::var_os("CARGO_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| std::env::home_dir().map(|d| d.join(".cargo")))
+        {
+            folders.push(dir.join("bin"));
+        }
+        #[cfg(target_os = "macos")]
+        folders.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+        #[cfg(windows)]
+        if self.name == "git"
+            && let Some(base) = std::env::var_os("ProgramFiles")
+        {
+            folders.push(PathBuf::from(base).join("Git/cmd"));
+        }
+        let filename = format!("{}{}", self.name, std::env::consts::EXE_SUFFIX);
+        let program = folders
+            .iter()
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join(&filename))
+            .find(|p| p.is_file() && p.canonicalize().is_ok_and(|t| !t.starts_with(root)))
+            .ok_or_else(|| {
+                format!(
+                    "I couldn't find {}. Install it on this computer and try again.",
+                    self.name
+                )
+            })?;
+        let mut command = Command::new(program);
+        let dirs = folders
+            .into_iter()
+            .filter(|dir| dir.is_absolute() && !dir.starts_with(root));
+        command.env_clear().env("PATH", std::env::join_paths(dirs)?);
+        for (name, value) in std::env::vars_os() {
+            if matches!(
+                name.to_string_lossy().to_ascii_uppercase().as_str(),
+                "HOME"
+                    | "USER"
+                    | "LOGNAME"
+                    | "TMPDIR"
+                    | "TEMP"
+                    | "TMP"
+                    | "LANG"
+                    | "LC_ALL"
+                    | "LC_CTYPE"
+                    | "TZ"
+                    | "SYSTEMROOT"
+                    | "WINDIR"
+                    | "PATHEXT"
+                    | "COMSPEC"
+                    | "USERPROFILE"
+                    | "USERNAME"
+                    | "APPDATA"
+                    | "LOCALAPPDATA"
+                    | "PROGRAMDATA"
+                    | "PROGRAMFILES"
+                    | "PROGRAMFILES(X86)"
+                    | "PROGRAMW6432"
+                    | "HOMEDRIVE"
+                    | "HOMEPATH"
+                    | "NUMBER_OF_PROCESSORS"
+                    | "PROCESSOR_ARCHITECTURE"
+                    | "RUSTUP_HOME"
+                    | "RUSTUP_TOOLCHAIN"
+                    | "CARGO_HOME"
+                    | "SDKROOT"
+                    | "DEVELOPER_DIR"
+                    | "MACOSX_DEPLOYMENT_TARGET"
+            ) {
+                command.env(name, value);
+            }
+        }
+        Ok(command)
+    }
     pub fn display(&self) -> String {
         format!("{} {}", self.name, self.args.join(" "))
     }
 }
-fn collect(mut out: impl Read) -> String {
-    let mut data = vec![];
-    let mut buf = [0; 4096];
-    let mut truncated = false;
-    while let Ok(n) = out.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        let keep = n.min(OUTPUT / 2 - data.len());
-        data.extend_from_slice(&buf[..keep]);
-        truncated |= keep != n;
-    }
-    let mut text = String::from_utf8_lossy(&data)
-        .replace(|c: char| c.is_control() && !['\n', '\t'].contains(&c), " ");
-    if truncated {
-        text.push_str("… output truncated")
-    }
-    text
-}
 pub fn execute(p: &Program, root: &Path, cwd: &Path, cancel: &Cancel) -> Result<(bool, String)> {
+    execute_with_output(p, root, cwd, cancel, &Monitor::default())
+}
+pub(crate) fn execute_with_output(
+    p: &Program,
+    root: &Path,
+    cwd: &Path,
+    cancel: &Cancel,
+    monitor: &Monitor,
+) -> Result<(bool, String)> {
     if cancel.load(Ordering::Acquire) {
         return Err("Stopped before launch".into());
     }
-    let mut cmd = Command::new(&p.name);
+    let mut cmd = p.command(root)?;
     cmd.args(&p.args)
         .current_dir(resolve(root, cwd)?)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().to_uppercase().contains("KEY")
-            || key.to_string_lossy().to_uppercase().contains("TOKEN")
-            || key.to_string_lossy().starts_with("BURNOS_")
-        {
-            cmd.env_remove(key);
-        }
-    }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("CARGO_TERM_COLOR", "never");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let a = std::thread::spawn(move || collect(stdout));
-    let b = std::thread::spawn(move || collect(stderr));
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let output = format!(
-                "{status}\n{}\n{}",
-                a.join().unwrap_or_default(),
-                b.join().unwrap_or_default()
-            );
-            return Ok((status.success(), clip(&output, OUTPUT)));
-        }
-        if cancel.load(Ordering::Acquire) || start.elapsed() > Duration::from_secs(180) {
-            #[cfg(unix)]
-            {
-                unsafe extern "C" {
-                    fn kill(pid: i32, signal: i32) -> i32;
-                }
-                // This child was created as its own process group.
-                unsafe {
-                    kill(-(child.id() as i32), 9);
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Process stopped. Check any effects already made.".into());
-        }
-        std::thread::sleep(Duration::from_millis(20))
-    }
+    output::run(&mut cmd, cancel, monitor, Duration::from_secs(180))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spoken_selections_remain_unambiguous_after_twenty() {
+        for (spoken, n) in [
+            ("twenty-five", 25),
+            ("forty three", 43),
+            ("one hundred and three", 103),
+            ("400", 400),
+            ("two thousand six hundred and fifty-one", 2651),
+        ] {
+            assert_eq!(number(spoken), Some(n));
+        }
+        for spoken in [
+            "-1",
+            "two or three",
+            "1 2",
+            "one and four",
+            "twenty-one more",
+            "three hundred nine twelve",
+            "plus one",
+            "+3",
+        ] {
+            assert_eq!(number(spoken), None, "{spoken}")
+        }
+    }
     #[test]
     fn disallow_shell_and_arbitrary_subcommands() {
         for s in [

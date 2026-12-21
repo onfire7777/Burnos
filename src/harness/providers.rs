@@ -199,7 +199,7 @@ impl Providers {
         {
             return Err("Say show cloud models and choose again.".into());
         }
-        let n = amount(match which.trim_start_matches("number ") {
+        let n = number(match which.trim_start_matches("number ") {
             "too" => "two",
             s => s,
         })

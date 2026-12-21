@@ -15,7 +15,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 // Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
 // accept a new manifest automatically. The tool has no update or bypass switch.
-const LOCK: &str = "26ae23d3b31018f4c742f97ccf95087708cac5c9b308db88bcc3c05132f7312b";
+const LOCK: &str = "f057623c5cc3cd2e25240ca27aa1959291ac03a3069db46d4bfc659f2d526d62";
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
@@ -23,7 +23,7 @@ const TARGETS: [(&str, &str); 2] = [
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "bcd528e4ba34134416a71d4a57698292deaa7e468b5f455a7cb7f9855c8e2e70",
+        "e75f60e9a962fb7f2da98a3dc99897358b72d4e45219f7bb6c2ecfe19a1ce280",
     ),
 ];
 
@@ -430,6 +430,7 @@ fn os_import(name: &str) -> bool {
             | "combase.dll"
             | "credui.dll"
             | "user32.dll"
+            | "userenv.dll"
             | "gdi32.dll"
             | "winmm.dll"
             | "advapi32.dll"
@@ -646,6 +647,7 @@ mod tests {
     #[test]
     fn reject_unreviewed_native_code() {
         assert!(os_import("KERNEL32.dll"));
+        assert!(os_import("USERENV.dll"));
         assert!(os_import(
             "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
         ));

@@ -114,6 +114,61 @@ impl Painter {
                 }
                 Some(s)
             }
+            View::Process {
+                task,
+                terminal,
+                seconds,
+                program,
+                folder,
+                lines,
+            } => {
+                let aside = format!("Running  ·  {:02}:{:02}", seconds / 60, seconds % 60);
+                let mut s = self.sheet(
+                    scale,
+                    &format!("Terminal {terminal}"),
+                    &aside,
+                    MINT,
+                    174.,
+                    &format!("Say “Read the last lines” or “Stop task {task}”"),
+                );
+                draw(
+                    self.face,
+                    &mut s,
+                    &format!("Task {task}"),
+                    [EDGE, 66.],
+                    14.,
+                    WHITE,
+                );
+                let location = fit(self.face, folder, 14., 214.);
+                right(self.face, &mut s, &location, W - EDGE, 66., 14., DIM);
+                s.rect([13., 79., W - 26., 136.], 11., [6, 13, 24], 220);
+                draw(self.mono, &mut s, "›", [EDGE + 3., 103.], 16., MINT);
+                let command = fit(self.mono, program, 14., W - EDGE * 2. - 28.);
+                draw(self.mono, &mut s, &command, [EDGE + 21., 103.], 14., WHITE);
+                if lines.is_empty() {
+                    draw(
+                        self.face,
+                        &mut s,
+                        "Waiting for output…",
+                        [EDGE + 3., 133.],
+                        14.,
+                        DIM,
+                    );
+                } else {
+                    for (index, line) in lines.iter().take(5).enumerate() {
+                        let text = fit(self.mono, line, 12.5, W - EDGE * 2. - 8.);
+                        draw(
+                            self.mono,
+                            &mut s,
+                            &text,
+                            [EDGE + 3., 128. + index as f32 * 18.5],
+                            12.5,
+                            if index + 1 == lines.len() { WHITE } else { DIM },
+                        );
+                    }
+                }
+                Some(s)
+            }
             View::Models { items, total } => {
                 let lo = items.first()?.number;
                 let hi = items.last()?.number;
@@ -239,6 +294,14 @@ mod tests {
                 View::settings(&p),
                 View::voices(&p, Some(10)),
                 choices.clone(),
+                View::Process {
+                    task: 938,
+                    terminal: 12,
+                    seconds: 126,
+                    program: "cargo ".repeat(50),
+                    folder: "Project/".repeat(40),
+                    lines: vec!["sample output".repeat(40); 5],
+                },
                 View::context(713, 38, 40, "Mnemosyne for explicit saves"),
             ] {
                 let r = Reply {

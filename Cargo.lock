@@ -86,6 +86,7 @@ dependencies = [
  "frink-inference",
  "getrandom",
  "hmac",
+ "libc",
  "loqui-g2p",
  "matrixmultiply",
  "objc2",

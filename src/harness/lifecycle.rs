@@ -139,6 +139,11 @@ impl Harness {
         j.progress.clear();
         j.result = detail.into();
         let parent = j.parent;
+        let terminal = j.terminal;
+        self.monitors.remove(&id);
+        if let Some(t) = terminal.and_then(|key| self.data().terminals.get_mut(&key)) {
+            t.last = detail.into();
+        }
         if let Some(flag) = self.running.remove(&id) {
             flag.store(true, Ordering::Release)
         }
@@ -150,12 +155,14 @@ impl Harness {
 
     pub(super) fn stop_all_jobs(&mut self) {
         self.waiting = Default::default();
+        self.monitors.clear();
         for (_, flag) in std::mem::take(&mut self.running) {
             flag.store(true, Ordering::Release)
         }
         self.pending = None;
         let mut parents = Vec::new();
-        for job in &mut self.data().jobs {
+        let data = self.data();
+        for job in &mut data.jobs {
             match job.status {
                 Status::Running | Status::Review => {
                     let uncertain = job.role == Role::Terminal;
@@ -171,6 +178,9 @@ impl Harness {
                     }
                     .into();
                     job.progress.clear();
+                    if let Some(t) = job.terminal.and_then(|key| data.terminals.get_mut(&key)) {
+                        t.last = job.result.clone();
+                    }
                     if let Some(parent) = job.parent {
                         parents.push((
                             parent,

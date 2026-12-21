@@ -18,6 +18,14 @@ pub enum View {
         items: Vec<ModelRow>,
         total: usize,
     },
+    Process {
+        task: u64,
+        terminal: u64,
+        seconds: u64,
+        program: String,
+        folder: String,
+        lines: Vec<String>,
+    },
     Voices {
         selected: usize,
         preview: Option<usize>,

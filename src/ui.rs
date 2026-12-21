@@ -611,6 +611,7 @@ pub fn preview(dir: &Path) -> Result<()> {
             Card::Terminal,
             "Terminal 1\nsrc/\nCargo.toml\nCargo.lock\nREADME.md",
         ),
+        ("process", Card::Terminal, "Task 4 running in terminal 1."),
         ("answer", Card::Caption, "The last test passed."),
         (
             "tasks",
@@ -621,6 +622,22 @@ pub fn preview(dir: &Path) -> Result<()> {
         let mut r = Reply::new(card, text);
         use crate::{harness::ModelRow, models::Selection};
         r.view = match card {
+            Card::Terminal if text.starts_with("Task ") => View::Process {
+                task: 4,
+                terminal: 1,
+                seconds: 12,
+                program: "cargo test --locked".into(),
+                folder: "Workspace/calendar".into(),
+                lines: [
+                    "running 6 tests",
+                    "test dates::leap_year ... ok",
+                    "test events::weekly ... ok",
+                    "test zones::winter ... ok",
+                    "test zones::summer ...",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+            },
             Card::Models => {
                 let mut sample = p.clone();
                 sample.agent_model = Selection::Installed {

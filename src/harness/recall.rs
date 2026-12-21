@@ -13,6 +13,8 @@ mod remove;
 mod skills;
 mod when;
 
+pub(super) const OFFLINE: &str = "Mnemosyne MCP is unavailable. You can still chat locally. Say memory status to check the connection.";
+
 enum Inquiry {
     VoicePreferences,
     Personal(Question),
@@ -128,7 +130,7 @@ impl Harness {
             .memory
             .client
             .as_ref()
-            .ok_or("Mnemosyne is unavailable")?
+            .ok_or(OFFLINE)?
             .submit(action, Some(cancel.clone()))?;
         self.memory.pending.push_back(PendingRead {
             result,
@@ -349,16 +351,16 @@ impl Harness {
                     if warning.is_empty() {
                         r.view = View::Facts {
                             rows: vec![
-                                ("Service", "Mnemosyne".into()),
+                                ("Service", "Mnemosyne · MCP".into()),
                                 ("Recording", status.into()),
                                 ("Version", memory::VERSION.into()),
-                                ("Available tools", tools.to_string()),
+                                ("Server tools", tools.to_string()),
                             ],
                             hint: "Say “Show my preferences” or “Pause memory”",
                         }
                     }
                     r.text.push_str(&format!(
-                        "\nLocal  ·  {}  ·  {tools} tools",
+                        "\nLocal MCP  ·  {}  ·  {tools} server tools",
                         memory::VERSION
                     ));
                     r
@@ -581,18 +583,6 @@ impl Harness {
             .rev()
             .find(|d| !d.superseded && question.matches(&d.request))
             .map(|d| d.request.clone());
-        let legacy = self
-            .profile()
-            .memory_on
-            .then(|| {
-                self.profile()
-                    .facts
-                    .iter()
-                    .rev()
-                    .find(|f| f.source == "explicit user request" && question.matches(&f.text))
-                    .map(|f| f.text.clone())
-            })
-            .flatten();
         self.memory.sources.clear();
         if let Some(h) = hit
             && (current.is_none()
@@ -606,11 +596,6 @@ impl Harness {
             self.memory
                 .sources
                 .push("You said this in our current conversation.".into());
-            question.answer(Some(&text))
-        } else if let Some(text) = legacy {
-            self.memory
-                .sources
-                .push("You saved this in the local BurnOS 2 profile.".into());
             question.answer(Some(&text))
         } else {
             question.answer(None)
@@ -643,6 +628,11 @@ impl Harness {
                 | "is memory on"
                 | "is memory working"
                 | "is mnemosyne connected"
+                | "is mnemosyne mcp connected"
+                | "mnemosyne status"
+                | "mnemosyne mcp status"
+                | "memory connection"
+                | "check my memory connection"
         ) {
             if !self.profile().memory_on {
                 return Ok(card(
@@ -650,9 +640,7 @@ impl Harness {
                 ));
             }
             if !self.memory.connected() {
-                return Ok(card(
-                    "Mnemosyne is not packaged here. Only this local profile is available.",
-                ));
+                return Ok(card(OFFLINE));
             }
             return self.request_memory(Op::Status, None, None).map(Some);
         }
@@ -674,7 +662,11 @@ impl Harness {
         }
         if matches!(
             line,
-            "turn on memory" | "resume memory" | "enable memory" | "use mnemosyne"
+            "turn on memory"
+                | "resume memory"
+                | "enable memory"
+                | "use mnemosyne"
+                | "use mnemosyne mcp"
         ) {
             self.data().memory_on = true;
             self.store.save()?;
@@ -784,7 +776,7 @@ impl Harness {
             ));
         }
         if !self.memory.connected() {
-            return Ok(None);
+            return Ok(card(OFFLINE));
         }
         self.stop_chat()?;
         self.request_memory(op, None, None).map(Some)

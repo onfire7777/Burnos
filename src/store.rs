@@ -201,6 +201,9 @@ pub struct Profile {
     pub terminals: BTreeMap<u64, Terminal>,
     pub current: Option<u64>,
     pub next_terminal: u64,
+    /// Preserve early preview records for user-directed erasure only.
+    /// Long-term reads and writes must go through the Mnemosyne MCP server.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub facts: Vec<Fact>,
     pub history: Vec<Dialogue>,
     /// First turn of the active conversation in the bounded history.

@@ -25,7 +25,7 @@ use crate::{
     commands,
     kokoro::VOICES,
     speaker::{self, NAMES},
-    store::{Dialogue, Fact, FollowUp, Job, Profile, Role, Status, Store, Terminal, now},
+    store::{Dialogue, FollowUp, Job, Profile, Role, Status, Store, Terminal, now},
     tools::{self, Bundle, Cancel, Edit, Program, clip, normal, number},
 };
 use std::{
@@ -141,7 +141,6 @@ enum Action {
     Delegate(String),
     Remember(String),
     Execute(Program, u64, PathBuf, Option<FollowUp>),
-    Forget(String),
     EraseMemory(crate::memory::Erasure),
     EraseSelected(crate::memory::Hit),
     ReviseMemory(crate::memory::Revision),
@@ -492,16 +491,11 @@ impl Harness {
             .route(&role)
             .filter(|_| !direct)
             .map(|route| JobInput::Hosted(route.label(), route.grant));
-        let context = if provider.is_none() && role == Role::Talk {
-            self.context(goal)
-        } else {
-            String::new()
-        };
         self.create_job(
             goal,
             role,
             None,
-            context,
+            String::new(),
             provider.unwrap_or(JobInput::Local),
         )
     }
@@ -1111,7 +1105,13 @@ impl Harness {
             Tool::Remember { text }
                 if !text.trim().is_empty() && text.len() <= 220 && !sensitive(&normal(&text)) =>
             {
-                let msg = format!("Remember “{text}” on this device?");
+                if !self.profile().memory_on {
+                    return Err("Memory is paused. Say turn on memory first.".into());
+                }
+                if !self.memory.connected() {
+                    return Err(recall::OFFLINE.into());
+                }
+                let msg = format!("Save “{text}” as an assistant suggestion in Mnemosyne?");
                 Ok((Action::Remember(text), msg))
             }
             _ => Err("That request is outside the task's scope.".into()),
@@ -1150,9 +1150,7 @@ impl Harness {
         if let Some(owner) = p.owner {
             self.begin_action(owner)?
         }
-        if let Action::Remember(text) = &p.action
-            && self.memory.connected()
-        {
+        if let Action::Remember(text) = &p.action {
             let result = self.save_approved(text.clone(), p.owner);
             if let Err(e) = &result
                 && let Some(owner) = p.owner
@@ -1215,18 +1213,8 @@ impl Harness {
             Action::QuickSearch(engine) => self.set_quick_search(Some(engine)),
             Action::Plan(review) => self.apply_plan(*review),
             Action::Project(action) => self.apply_project(action),
-            Action::Remember(text) => {
-                if self.profile().facts.len() >= 500 {
-                    return Err("Memory is full".into());
-                }
-                self.data().facts.push(Fact {
-                    text,
-                    created: now(),
-                    source: "reviewed agent proposal".into(),
-                });
-                self.store.save()?;
-                Ok(Reply::new(Card::Memory, "Saved the approved memory."))
-            }
+            // Only confirm() can submit this asynchronous request and settle its owner.
+            Action::Remember(_) => Err("Memory review requires Mnemosyne.".into()),
             Action::Delegate(goal) => self.new_job(&goal, Role::Agent, None, String::new()),
             Action::Edit(edit) => {
                 self.projects.check()?;
@@ -1256,19 +1244,6 @@ impl Harness {
             Action::EraseMemory(preview) => self.erase_approved(preview),
             Action::EraseSelected(prior) => self.erase_selected(prior),
             Action::ReviseMemory(change) => self.revise_approved(change),
-            Action::Forget(needle) => {
-                self.session.clear();
-                let before = self.profile().facts.len();
-                self.data()
-                    .facts
-                    .retain(|f| !normal(&f.text).contains(&needle));
-                let count = before - self.profile().facts.len();
-                self.store.save()?;
-                Ok(Reply::new(
-                    Card::Memory,
-                    format!("Forgot {count} saved facts."),
-                ))
-            }
             Action::Clear => {
                 self.hard_stop();
                 self.abandon_delivery();
@@ -1460,24 +1435,6 @@ impl Harness {
         self.data().terminals.get_mut(&id).unwrap().last = text.clone();
         self.store.save()?;
         Ok(card(text))
-    }
-    fn context(&self, goal: &str) -> String {
-        if !self.profile().memory_on {
-            return String::new();
-        }
-        self.profile()
-            .facts
-            .iter()
-            .rev()
-            .filter(|f| {
-                f.source == "explicit user request"
-                    && !sensitive(&normal(&f.text))
-                    && crate::memory::pertinent(goal, &f.text)
-            })
-            .take(8)
-            .map(|f| clip(&f.text, 150))
-            .collect::<Vec<_>>()
-            .join("\n")
     }
     fn save_voice(&mut self, index: usize) -> Result<Option<Reply>> {
         self.preview_voice = None;
@@ -1798,60 +1755,6 @@ impl Harness {
     }
     fn records(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
         let card = |c, s: String| Some(Reply::new(c, s));
-        if let Some(text) = suffix(line, &["remember that ", "remember "]) {
-            if self.profile().facts.len() >= 500 {
-                return Err("Memory is full. Forget a fact first.".into());
-            }
-            if !self.profile().facts.iter().any(|f| normal(&f.text) == text) {
-                self.data().facts.push(Fact {
-                    text: text.into(),
-                    created: now(),
-                    source: "explicit user request".into(),
-                });
-                self.store.save()?;
-            }
-            return Ok(card(Card::Memory, "Remembered on this device.".into()));
-        }
-        if let Some(text) = suffix(line, &["forget about ", "forget "]) {
-            let n = self
-                .profile()
-                .facts
-                .iter()
-                .filter(|f| normal(&f.text).contains(text))
-                .count();
-            if n == 0 {
-                return Err("No saved fact matches".into());
-            }
-            return Ok(Some(self.review(
-                Action::Forget(text.into()),
-                format!("Forget {n} saved facts matching {text}?"),
-            )));
-        }
-        if matches!(
-            line,
-            "what do you remember" | "show memory" | "list memories"
-        ) || line.starts_with("recall ")
-            || line.starts_with("what do you remember about ")
-        {
-            let needle = suffix(line, &["recall ", "what do you remember about "]).unwrap_or("");
-            let text = self
-                .profile()
-                .facts
-                .iter()
-                .rev()
-                .filter(|f| normal(&f.text).contains(needle))
-                .map(|f| f.text.as_str())
-                .collect::<Vec<_>>()
-                .join(". ");
-            return Ok(card(
-                Card::Memory,
-                if text.is_empty() {
-                    "No matching memories.".into()
-                } else {
-                    clip(&text, tools::OUTPUT)
-                },
-            ));
-        }
         if line == "clear history" {
             return Ok(Some(self.review(
                 Action::Clear,
@@ -3142,28 +3045,44 @@ mod tests {
     }
 
     #[test]
-    fn restart_isolation_and_erasure() {
+    fn restart_does_not_enable_a_second_memory_store() {
         let dir = fixture();
-        let other = fixture();
         let mut h = open(&dir, Fake::default());
-        h.hear("remember that Aurora is a workshop");
+        for phrase in [
+            "remember that Aurora is a workshop",
+            "recall Aurora",
+            "forget Aurora",
+            "show memory",
+        ] {
+            let r = h.hear(phrase);
+            assert_eq!(r.card, Card::Memory, "{r:?}");
+            assert!(r.text.contains("Mnemosyne MCP is unavailable"));
+            assert!(!h.has_pending() && h.profile().facts.is_empty());
+        }
+        assert!(
+            h.propose_tool(
+                brain::Tool::Remember {
+                    text: "Aurora is a workshop".into()
+                },
+                false
+            )
+            .is_err()
+        );
+        // Older previews could have stored these. Preserve them for erasure
+        // without injecting them into chat or treating them as MCP evidence.
+        h.data().facts.push(crate::store::Fact {
+            text: "My name is Aurora".into(),
+            created: 1,
+            source: "explicit user request".into(),
+        });
         h.hear("start a subagent to list files");
         drop(h);
         let mut h = open(&dir, Fake::default());
         assert_eq!(h.profile().jobs[0].status, Status::Paused);
-        assert_eq!(h.profile().facts[0].source, "explicit user request");
-        assert!(h.hear("recall aurora").text.contains("workshop"));
-        let mut alt = open(&other, Fake::default());
-        assert!(!alt.hear("recall aurora").text.contains("workshop"));
-        drop(alt);
-        h.hear("forget aurora");
-        let key = h.pending.as_ref().unwrap().words.clone();
-        h.hear(&key);
-        drop(h);
-        let h = open(&dir, Fake::default());
-        assert!(h.profile().facts.is_empty());
+        assert_eq!(h.profile().facts.len(), 1);
+        assert!(!h.hear("What is my name?").text.contains("Aurora"));
+        assert!(!h.hear("recall aurora").text.contains("Aurora"));
         drop(h);
         fs::remove_dir_all(dir).unwrap();
-        fs::remove_dir_all(other).unwrap();
     }
 }

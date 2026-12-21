@@ -6,7 +6,7 @@ BurnOS keeps the active conversation in Rust and uses [Mnemosyne](https://github
 
 | Say | What happens |
 |---|---|
-| “Memory status” | Check the packaged service, its version and the current recording mode. |
+| “Memory status” · “Check my memory connection” | Ask the local Mnemosyne MCP server for a signed read. See the version, tool count and recording mode. |
 | “Remember that my notebook is blue” | Save your words. “What color is my notebook?” asks for the original statement. |
 | “What do you remember about my notebook?” | Look up matching statements. “Show sources” gives dates and short evidence identifiers. |
 | “Always call me Captain” · “Keep your answers short” | [Personalize local chat](#local-voice-preferences). Say “Show my voice preferences” to see the settings. |
@@ -176,7 +176,9 @@ cargo test --locked --release --test memory -- --include-ignored --test-threads=
 cargo run --release --locked --bin burnos -- replay-memory ../fictional-profile "$BURNOS_QWEN" "$BURNOS_TEST_MEMORY" "memory status" "remember that my notebook is cobalt" "new conversation" "what color is my notebook" "show sources"
 ```
 
-The offline `replay` command without a service remains a developer fixture with a simple local fact list. Use `replay-memory` or the full bundle to test Mnemosyne. [The integration tests](../../tests/memory.rs) create temporary stores and fictional conversations. The synthetic voice test uses Kokoro, Silero and Parakeet without microphone or speaker access. Spoken recognition and playback on a physical Windows device require a separate check.
+All durable memory operations use the [Rust MCP client](../../src/mcp.rs). BurnOS starts the [packaged server](../../src/memory.rs) over private standard input and output, checks its identity and required tools, then signs each request. The tool count in “Memory status” is the number the server advertises. The app only calls the operations its integration supports.
+
+When the server is missing, including in the developer `replay` command, chat and task history still work. BurnOS reports unavailable memory and never acknowledges a save through a second fact store. Early preview records in profile.json are preserved for erasure. They stay out of new prompts and personal answers. Use `replay-memory` or the full bundle to test Mnemosyne. [The integration tests](../../tests/memory.rs) create temporary stores and fictional conversations. The synthetic voice test uses Kokoro, Silero and Parakeet without microphone or speaker access. Spoken recognition and playback on a physical Windows device require a separate check.
 
 ## Bring forward a stopped BurnOS database
 

@@ -647,10 +647,11 @@ fn changing_wake_phrase_excludes_the_previous_name() {
             assert!(h.profile().facts.is_empty());
             assert!(h.profile().jobs.is_empty());
         }
-        h.hear("Silver comet, remember that blue is the test color.");
+        let reply = h.hear("Silver comet, remember that blue is the test color.");
         assert!(h.awake);
-        assert_eq!(h.profile().facts.len(), 1);
-        assert_eq!(h.profile().facts[0].text, "blue is the test color");
+        assert_eq!(reply.card, Card::Memory);
+        assert!(reply.text.contains("Mnemosyne MCP is unavailable"));
+        assert!(h.profile().facts.is_empty());
     });
 }
 

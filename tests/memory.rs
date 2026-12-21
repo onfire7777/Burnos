@@ -50,11 +50,13 @@ fn memory_permissions_sources_approval_and_restart() -> Result<()> {
         assert!(h.poll().is_none());
         std::thread::sleep(Duration::from_millis(2));
     }
+    let status = hear(&mut h, "Memory status");
+    assert!(status.text.contains(burnos::memory::VERSION) && status.text.contains("MCP"));
     assert!(
-        hear(&mut h, "Memory status")
-            .text
-            .contains(burnos::memory::VERSION)
+        matches!(&status.view, burnos::harness::View::Facts { rows, .. }
+        if rows.iter().any(|(_, value)| value == "Mnemosyne · MCP"))
     );
+    assert_eq!(hear(&mut h, "Check my memory connection").text, status.text);
     assert!(
         hear(&mut h, "Remember that my notebook is cobalt.")
             .spoken

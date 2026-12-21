@@ -133,6 +133,13 @@ impl Native {
 }
 
 impl Backend for Native {
+    fn calculator(
+        &mut self,
+        step: &crate::desktop::calculator::Step,
+    ) -> Result<crate::desktop::calculator::Progress> {
+        let step = step.clone();
+        self.call(move |session, ticket| session.calculator(ticket, &step))
+    }
     fn browser(&self, pid: i32) -> bool {
         win32::browser(pid)
     }

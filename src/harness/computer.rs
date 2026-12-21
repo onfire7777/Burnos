@@ -223,6 +223,7 @@ impl Harness {
         self.launch_with(AppRequest::Open(app), check)
     }
     pub(super) fn interrupt_computer(&mut self) -> bool {
+        self.calculation = None;
         self.observation = None;
         self.applications.cancel();
         let Some(flight) = self.desktop_task.take() else {

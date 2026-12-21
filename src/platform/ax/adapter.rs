@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+mod calculator;
 type Resolved<'a, H> = (&'a Binding<H>, &'a Window<H>);
 
 // Unique across adapters too: an ID from a different client must not alias slot zero.
@@ -39,6 +40,7 @@ pub struct MacAxAdapter<P: AxProvider, C: AxClock = SystemClock> {
     pub(super) clock: C,
     pub(super) limits: AxLimits,
     windows: HashMap<WindowId, Window<P::Element>>,
+    calculator: Option<calculator::Pad<P::Element>>,
     pub(super) elements: HashMap<ElementId, Binding<P::Element>>,
 }
 fn optional<T>(op: &str, r: std::result::Result<T, AxStatus>) -> AxResult<Option<T>> {
@@ -108,6 +110,7 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
             clock,
             limits,
             windows: HashMap::new(),
+            calculator: None,
             elements: HashMap::new(),
         }
     }

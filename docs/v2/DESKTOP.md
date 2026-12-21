@@ -13,12 +13,15 @@ Focus a window in another app. Say **“Show controls.”** BurnOS reads up to f
 | “Click control five” | Choose a number shown on the current page. A new confirmation follows. |
 | “Type the word test in TextEdit” | Review just “test” in the focused editor. The foreground application, process and input field must still match at confirmation. Windows accepts Notepad. |
 | “Type Orbit café” | Review the literal text and field’s window. “Read more” reaches the end of a long review. |
+| “Use Calculator to enter 23 plus 19” | Start with the system Calculator in front, showing zero with no pending operation. Check the expression on the orb, then say the confirmation words. BurnOS checks the display between presses and reads back the verified result. Say “Stop” at any time. |
 | “Open Calculator and click Clear” | Locate a single exact label in the new app. Approve the click separately. If the app uses other names, say “Show controls.” |
 | “Start a local agent to open Discord and show controls” | Review the launch, then hear the numbered controls. Say “Read task one” using the assigned task number. |
 | “Open Discord and show controls” | Wait for the launched app to come forward, then read its first page of controls. |
 | “Click Save and tell me what changed” | Review one click and compare the window, focus and control names before and after. |
 | “Click control two then check for Done” | Check for a matching control in the same app. The result stays available as a numbered choice. |
 | “Read the screen” | Hear the app’s accessible control names. This is a limited description of the front window. |
+
+Calculator accepts a single whole-number operation with a positive first number and an integer result, up to six digits. BurnOS uses the accessible buttons in the reviewed window. It never clears a previous calculation. An unidentified app host, unavailable control, localized or grouped number it can't interpret, ambiguous press or unexpected display stops the sequence. Check for partial input before starting over. The current checks cover simulated macOS controls and Windows display strings. Both systems still need a live test.
 
 On macOS, allow BurnOS under System Settings → Privacy & Security → Accessibility if you want desktop actions. Windows uses UI Automation in the current interactive session. Apps may omit controls, run at a different privilege level or expose an incomplete tree. The orb cannot distinguish every element on a canvas or in an inaccessible web page.
 

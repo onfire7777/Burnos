@@ -58,6 +58,9 @@ impl Harness {
     }
 
     pub(crate) fn stop_focus(&mut self) -> Reply {
+        if let Some(reply) = self.stop_calculation() {
+            return reply;
+        }
         // A review is the voice focus. Cancelling its owner must not kill
         // unrelated work. "Stop everything" is always the global path.
         if let Some(pending) = &self.pending {

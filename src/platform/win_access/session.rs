@@ -29,6 +29,7 @@ use windows::{
     core::BSTR,
 };
 
+mod calculator;
 mod grid;
 type Node = IUIAutomationElement;
 const CHANGED: &str = "Focus changed or protected. No input sent.";
@@ -89,6 +90,7 @@ pub(super) struct Session {
     controls: Option<Vec<Control>>,
     pinned: Option<grid::Hit>,
     entry: Option<(Node, Node)>,
+    pad: Option<calculator::Pad>,
 }
 
 impl Session {
@@ -126,11 +128,13 @@ impl Session {
                 controls: None,
                 pinned: None,
                 entry: None,
+                pad: None,
             })
         }
     }
 
     pub fn clear(&mut self) {
+        self.pad = None;
         self.entry = None;
         self.pinned = None;
         self.controls = None;

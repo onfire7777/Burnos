@@ -2,6 +2,7 @@
 mod answers;
 mod applications;
 mod browser;
+mod calculator;
 mod clarify;
 mod computer;
 mod controls;
@@ -168,6 +169,7 @@ enum Action {
     Team(Box<decision::Team>),
     Capture(crate::desktop::Target),
     Desktop(crate::desktop::Proposal, Option<controls::Inspect>),
+    Calculate(Box<calculator::Calculation>),
     NamedEntry(
         crate::platform::applications::Running,
         crate::desktop::Proposal,
@@ -214,6 +216,7 @@ pub struct Harness {
     applications: applications::Menu,
     observation: Option<controls::Observation>,
     desktop_task: Option<computer::Flight>,
+    calculation: Option<calculator::Calculation>,
     reader: reader::Reader,
     readback: Option<reading::Pages>,
     replaying: bool,
@@ -291,6 +294,7 @@ impl Harness {
             applications: Default::default(),
             observation: None,
             desktop_task: None,
+            calculation: None,
             reader: Default::default(),
             pending: None,
             last_challenge: String::new(),
@@ -332,6 +336,7 @@ impl Harness {
             || !self.running.is_empty()
             || self.memory.busy()
             || self.applications.busy()
+            || self.calculation.is_some()
             || self.observation.is_some()
             || self.reader.busy()
             || self.projects.busy()
@@ -1117,6 +1122,11 @@ impl Harness {
         if let Some(reply) = self.poll_reader() {
             return Some(reply.unwrap_or_else(Reply::error));
         }
+        if self.calculation.is_some() {
+            return self
+                .poll_calculation(Instant::now(), occupied)
+                .unwrap_or_else(|e| Some(Reply::error(e)));
+        }
         match self.poll_computer() {
             Ok(None) => {}
             Ok(reply) => return reply,
@@ -1419,6 +1429,7 @@ impl Harness {
             Action::FocusApp(app, check) => self.focus_for_task(app, check),
             Action::Capture(target) => self.desktop.capture(&target, "").map(controls::display),
             Action::Desktop(proposal, inspect) => self.dispatch_desktop(proposal, inspect),
+            Action::Calculate(calculation) => self.start_calculation(*calculation),
             Action::NamedEntry(front, proposal) => self.perform_named_entry(front, proposal),
         }
     }
@@ -2166,6 +2177,16 @@ impl Harness {
             }
         }
         if !line.is_empty() {
+            let control = commands::address(&line, self.profile().wake.as_deref()).unwrap_or(&line);
+            if (commands::urgent_stop(control)
+                || matches!(
+                    control,
+                    "cancel" | "never mind" | "nevermind" | "cancel calculation"
+                ))
+                && let Some(reply) = self.stop_calculation()
+            {
+                return reply;
+            }
             let interrupted = self.interrupt_computer();
             if (self.interrupt_reader() || interrupted)
                 && let Err(e) = self.store.save()
@@ -2626,6 +2647,9 @@ impl Harness {
         }
         if let Some(r) = self.tasks(task_line, raw)? {
             return Ok(r);
+        }
+        if let Some(reply) = self.calculator_request(line)? {
+            return Ok(reply);
         }
         if let Some(reply) = self.named_entry(line, raw)? {
             return Ok(reply);

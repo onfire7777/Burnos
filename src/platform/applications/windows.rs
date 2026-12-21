@@ -208,6 +208,7 @@ fn foreground() -> Result<Running> {
         "msedge" => "Microsoft Edge",
         "code" => "Visual Studio Code",
         "taskmgr" => "Task Manager",
+        "calculatorapp" => "Calculator",
         "explorer" => "File Explorer",
         _ => stem,
     };

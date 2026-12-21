@@ -113,6 +113,13 @@ impl<P: AxProvider, C: AxClock> Native<P, C> {
     }
 }
 impl<P: AxProvider, C: AxClock> Backend for Native<P, C> {
+    fn calculator(
+        &mut self,
+        step: &crate::desktop::calculator::Step,
+    ) -> Result<crate::desktop::calculator::Progress> {
+        self.invalidate();
+        self.ax.calculate(step)
+    }
     fn browser(&self, pid: i32) -> bool {
         self.provider().is_known_browser(pid)
     }

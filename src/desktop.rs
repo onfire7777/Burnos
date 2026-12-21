@@ -1,5 +1,6 @@
 //! Keep the target stable from proposal to dispatch. Only this layer can grant input.
 use crate::{Result, tools::clip};
+pub mod calculator;
 mod controls;
 mod grid;
 pub(crate) mod shortcut;
@@ -172,6 +173,9 @@ pub(crate) const SELECTION_MAX: usize = 2048;
 pub(crate) const SELECT_TEXT: &str =
     "Highlight one short passage in the front app, then say read my selection.";
 pub trait Backend {
+    fn calculator(&mut self, _step: &calculator::Step) -> Result<calculator::Progress> {
+        Err("Calculator controls aren’t available here. No input sent.".into())
+    }
     fn browser(&self, _pid: i32) -> bool {
         false
     }

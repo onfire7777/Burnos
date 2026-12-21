@@ -37,6 +37,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |
 | “Watch the terminal” · “Read the last lines” · “Stop terminal one” | [Follow live output](docs/v2/TERMINAL.md) from an approved command or interrupt it. |
 | “Start two local agents, one to count files and one to list files” | [Track both workers](docs/v2/TASKS.md) by number. Try “Read the first agent” and “What did the other agent find?” |
+| “Show token usage” · “Show task two context” | Hear [model usage](docs/v2/REFORMED.md#model-usage-by-voice) for the latest reply or a specific task. |
 | “Show tasks” · “Explain task two” · “Review task three” | Ask a local agent about recorded output, then hear which task and attempt supplied it. |
 | “Start an agent to answer this question. Why is the sky blue?” | Ask a background question without granting access to tools. Ask another question while it works. [See the timing checks](docs/v2/LATENCY.md#voice-priority-during-agent-work). |
 | “Remember that the test color is blue” | Save an explicit fact in this profile. |

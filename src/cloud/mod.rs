@@ -171,7 +171,7 @@ impl Route {
         agent: bool,
         cancel: &Cancel,
         mut preview: impl FnMut(&str),
-    ) -> Result<String> {
+    ) -> Result<(String, Option<crate::usage::Sample>)> {
         let body = protocol::message(&self.model, instruction, history, question, agent)?;
         if self.connection.contains_key(std::str::from_utf8(&body)?) {
             return Err("Keep the provider key in the private field.".into());
@@ -185,11 +185,11 @@ impl Route {
                     }
                 })
             })?;
-        let text = stream.finish()?;
+        let (text, usage) = stream.finish()?;
         if self.connection.contains_key(&text) {
             return Err("The response may contain a credential.".into());
         }
-        Ok(text)
+        Ok((text, usage))
     }
 }
 

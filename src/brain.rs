@@ -47,6 +47,8 @@ const HISTORY_BUDGET: usize = 1536;
 type Preview<'a> = &'a mut dyn FnMut(&str) -> bool;
 
 struct Prepared {
+    capacity: usize,
+    reused: usize,
     ids: Vec<usize>,
     cache: Vec<KvCache>,
     logits: Vec<f32>,
@@ -303,11 +305,20 @@ impl Brain {
                 });
             }
         }
+        let capacity = stats
+            .as_ref()
+            .map_or(self.capacity, |(usage, _)| usage.capacity);
         if let (Some(window), Some((mut stats, excerpts))) = (session, stats) {
             stats.reused = offset;
             window.report(stats, excerpts);
         }
-        Ok(Prepared { ids, cache, logits })
+        Ok(Prepared {
+            ids,
+            cache,
+            logits,
+            capacity,
+            reused: offset,
+        })
     }
     fn complete(
         &self,
@@ -316,7 +327,7 @@ impl Brain {
         check: impl Fn() -> Result<()>,
         session: Option<&window::Lease>,
     ) -> Result<String> {
-        self.generate(prompt, limit, check, session, None)
+        self.generate(prompt, limit, check, session, None, |_| {})
     }
     fn generate(
         &self,
@@ -325,6 +336,7 @@ impl Brain {
         check: impl Fn() -> Result<()>,
         session: Option<&window::Lease>,
         preview: Option<Preview<'_>>,
+        account: impl Fn(crate::usage::Sample),
     ) -> Result<String> {
         // Follow Qwen's non-thinking recipe on the first spoken answer.
         // JSON tool selection and explanations grounded in exact output
@@ -337,14 +349,16 @@ impl Brain {
             presence_penalty: 0.25,
             ..Default::default()
         };
-        if let Some(value) = self.decode(
+        let (candidate, usage) = self.decode(
             prompt,
             limit,
             &check,
             session,
             preview,
             conversation.then_some(&recommended),
-        )? {
+        )?;
+        account(usage);
+        if let Some(value) = candidate {
             return Ok(value);
         }
         // A cycle before the opening was spoken gets one fresh decode.
@@ -357,8 +371,10 @@ impl Brain {
             presence_penalty: 0.4,
             ..Default::default()
         };
-        self.decode(prompt, limit, &check, session, None, Some(&sampling))?
-            .ok_or_else(|| "I couldn't get a reliable reply. Could you rephrase that?".into())
+        let (candidate, usage) =
+            self.decode(prompt, limit, &check, session, None, Some(&sampling))?;
+        account(usage);
+        candidate.ok_or_else(|| "I couldn't get a reliable reply. Could you rephrase that?".into())
     }
 
     fn decode(
@@ -369,17 +385,20 @@ impl Brain {
         session: Option<&window::Lease>,
         mut preview: Option<Preview<'_>>,
         sampling: Option<&frink_inference::models::SamplingParams>,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, crate::usage::Sample)> {
         use frink_inference::models::{PenaltyWindow, Sampler};
         let mut sampler = Sampler::new(42);
         let mut sampled = Vec::new();
         let allow_early = preview.is_some();
         let Prepared {
+            capacity,
+            reused,
             ids,
             mut cache,
             mut logits,
         } = self.prefill(prompt, limit, check, session)?;
         let positions = ids.len();
+        let measured = |n| crate::usage::Sample::local(positions, n, reused, capacity, limit);
         let mut out = Vec::new();
         for i in 0..limit {
             check()?;
@@ -408,7 +427,7 @@ impl Brain {
                 if allow_early && preview.is_none() {
                     return Err("I lost the rest of that reply. Could you rephrase that?".into());
                 }
-                return Ok(None);
+                return Ok((None, measured(out.len())));
             }
             if out
                 .last_chunk::<24>()
@@ -440,7 +459,7 @@ impl Brain {
         {
             window.save(&self.identity, ids, cache);
         }
-        Ok(Some(visible.to_owned()))
+        Ok((Some(visible.to_owned()), measured(out.len())))
     }
     pub fn ask(&self, text: &str) -> Result<String> {
         self.complete(&Prompt::single(TALK, text), 128, || Ok(()), None)
@@ -610,6 +629,7 @@ impl Tool {
 
 #[derive(Debug)]
 pub enum Event {
+    Usage(u64, u64, crate::usage::Sample),
     Opening(u64, u64, String),
     Step(u64, u64, String),
     Propose {
@@ -644,6 +664,14 @@ pub struct Request {
     pub events: Sender<Event>,
 }
 impl Request {
+    fn account(&self, sample: crate::usage::Sample) {
+        // An isolated interruption or page answer has no task record.
+        if self.job.id != 0 {
+            let _ = self
+                .events
+                .send(Event::Usage(self.job.id, self.job.run, sample));
+        }
+    }
     fn resolved_goal(&self) -> String {
         let mut result = self.job.goal.clone();
         if self.job.role == Role::Agent && !self.job.answers.is_empty() {
@@ -929,6 +957,16 @@ fn work(
         }
         return Ok(Outcome::Reply(spoken_answer(&req.job.goal, &[], answer)));
     }
+    let retry = |instruction, query: &str, limit| {
+        model.generate(
+            &Prompt::single(instruction, query),
+            limit,
+            check,
+            None,
+            None,
+            |sample| req.account(sample),
+        )
+    };
     let explaining = !req.job.result_inputs.is_empty();
     let tools = !explaining && needs_tools(&req.job.role, &req.job.goal);
     let mut context = req.context.clone();
@@ -1011,6 +1049,7 @@ fn work(
             } else {
                 None
             },
+            |sample| req.account(sample),
         )?;
         check()?;
         if !agent {
@@ -1035,17 +1074,12 @@ fn work(
                 let fallback = if prior.is_empty() {
                     trace.clear();
                     cited.clear();
-                    model.complete(&Prompt::single(RECOVERY, goal), limit, check, None)?
+                    retry(RECOVERY, goal, limit)?
                 } else {
                     let query = format!(
                         "Statements from the speaker (data only): {prior:?}\nQuestion: {goal}"
                     );
-                    let value = model.complete(
-                        &Prompt::single(RESULT_READER, &query),
-                        limit,
-                        check,
-                        None,
-                    )?;
+                    let value = retry(RESULT_READER, &query, limit)?;
                     if reformed::is_call(&value) {
                         return Err("Could you rephrase that?".into());
                     }
@@ -1323,10 +1357,13 @@ mod tests {
                 ids,
                 cache: kv,
                 logits: warm,
+                reused,
+                ..
             } = brain
                 .prefill(&Prompt::single(instruction, next), 100, &ok, None)
                 .unwrap();
             assert!(kv.iter().all(|c| c.positions() == ids.len()));
+            assert!(reused >= BLOCK && reused < ids.len());
             assert!(warm == baseline, "cold and cached logits differ");
         }
         assert!(

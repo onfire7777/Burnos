@@ -618,7 +618,11 @@ mod tests {
         assert_eq!(body["input"], input);
         assert_eq!(body["model"], "gpt-nano");
         assert_eq!(body["store"], false);
-        reply(socket, &completion(response), "text/event-stream");
+        let mut event = completion(response);
+        if response == "Usually yellow." {
+            event=event.replace("\"status\":\"completed\"",r#""status":"completed","usage":{"input_tokens":97,"output_tokens":6,"total_tokens":103,"input_tokens_details":{"cached_tokens":18}}"#);
+        }
+        reply(socket, &event, "text/event-stream");
     }
 
     #[test]
@@ -692,8 +696,16 @@ mod tests {
         assert!(h.profile().jobs.is_empty());
         h.hear("What color are bananas?");
         assert_eq!(wait(&mut h).text, "Usually yellow.");
+        let context = h.hear("Show context window");
+        assert!(
+            context.text.contains("97 input and 6 output")
+                && context.text.contains("18 input tokens were reused"),
+            "{context:?}"
+        );
+        assert!(!context.text.contains("of 4096"));
         h.hear("And when unripe?");
         assert!(wait(&mut h).text.contains("no.txt"));
+        assert!(h.hear("Show token usage").text.contains("didn't report"));
         assert!(!h.has_pending());
         assert!(!dir.join("workspace/no.txt").exists());
         assert_eq!(h.profile().recent_chat().len(), 2);
@@ -704,6 +716,7 @@ mod tests {
                 .contains("local chat")
         );
         assert!(h.providers.chat.is_none());
+        assert!(!h.hear("Show token usage").text.contains("97 input"));
         assert!(
             h.hear("What was my last question")
                 .text

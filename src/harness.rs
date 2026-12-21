@@ -15,6 +15,7 @@ mod processes;
 mod projects;
 mod providers;
 mod tasks;
+mod usage;
 pub(crate) use personal::declarative as is_statement;
 mod reader;
 mod reading;
@@ -601,6 +602,8 @@ impl Harness {
         job.progress = "Queued".into();
         job.result.clear();
         job.evidence.clear();
+        job.usage = None;
+        job.direct = false;
         let id = job.id;
         let p = self.data();
         if let Some(t) = job.terminal.and_then(|n| p.terminals.get_mut(&n)) {
@@ -649,6 +652,7 @@ impl Harness {
             cancel,
         };
         let task = normal(&job.goal);
+        let mut direct = remote.is_none() && job.role == Role::Agent;
         if let Some(program) = program {
             let monitor = tools::Monitor::default();
             self.monitors.insert(id, monitor.clone());
@@ -756,7 +760,17 @@ impl Harness {
                 req.finish(result, vec![entry])
             });
         } else {
+            direct = false;
             self.model.submit(req);
+        }
+        if direct
+            && let Some(stored) = self
+                .data()
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == id && j.run == job.run)
+        {
+            stored.direct = true;
         }
         if let Some(provider) = &job.provider {
             return Ok(match job.role {
@@ -794,6 +808,7 @@ impl Harness {
     fn apply_event(&mut self, event: Event) -> Result<Option<Reply>> {
         let (id, run) = match &event {
             Event::Opening(id, run, _)
+            | Event::Usage(id, run, _)
             | Event::Step(id, run, _)
             | Event::Done { id, run, .. }
             | Event::Propose { id, run, .. } => (*id, *run),
@@ -808,6 +823,15 @@ impl Harness {
             return Ok(None);
         };
         match event {
+            Event::Usage(_, _, sample) => {
+                if !job.direct
+                    && job.role != Role::Terminal
+                    && job.provider.is_none() == sample.window.is_some()
+                {
+                    crate::usage::Usage::record(&mut job.usage, sample);
+                }
+                Ok(None)
+            }
             Event::Opening(_, _, phrase) => {
                 if !self.early_speech
                     || job.role != Role::Talk
@@ -954,6 +978,7 @@ impl Harness {
                     request: job.goal.clone(),
                     answer: answer.clone(),
                     hosted: job.grant,
+                    usage: job.usage,
                     source_ids,
                     ..Default::default()
                 });

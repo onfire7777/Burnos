@@ -91,6 +91,17 @@ impl Harness {
         let active = p.conversation;
         if matches!(
             line,
+            "show token usage"
+                | "show token counts"
+                | "show chat usage"
+                | "show my token usage"
+                | "how many tokens did that use"
+                | "how many tokens did you use"
+        ) {
+            return Ok(Some(self.chat_usage()));
+        }
+        if matches!(
+            line,
             "clear context summary"
                 | "clear the recap"
                 | "remove context focus"
@@ -174,11 +185,23 @@ impl Harness {
                 | "show my context"
                 | "show context window"
                 | "how full is the context window"
-                | "show token usage"
                 | "show the context window"
                 | "conversation status"
                 | "what conversation is this"
         ) {
+            if self.providers.chat.is_some()
+                && matches!(
+                    line,
+                    "context status"
+                        | "show context"
+                        | "show my context"
+                        | "show context window"
+                        | "how full is the context window"
+                        | "show the context window"
+                )
+            {
+                return Ok(Some(self.chat_usage()));
+            }
             let n = p.recent_chat().len();
             let memory = match (p.memory_on, self.memory.connected(), p.record_turns) {
                 (false, _, _) => "Memory paused",

@@ -102,7 +102,7 @@ fn accepts_utf8_across_each_byte_and_requires_matching_completion() -> Result<()
         for b in event.as_bytes().chunks(split) {
             s.feed(b, &mut |s| prefixes.push(s.to_owned()))?;
         }
-        assert_eq!(s.finish()?, phrase);
+        assert_eq!(s.finish()?, (phrase.to_owned(), None));
         assert_eq!(prefixes, [phrase]);
     }
     for raw in [
@@ -193,7 +193,7 @@ fn os_client_streams_to_completion_and_disables_storage() -> Result<()> {
         partial.push(s.to_owned())
     })?;
     t.join().unwrap();
-    assert_eq!(got, words);
+    assert_eq!(got, (words.to_owned(), None));
     assert_eq!(partial, ["Lights are on. ", words]);
     Ok(())
 }

@@ -50,7 +50,7 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
     }
     req.step("Waiting for the cloud model");
     let mut early = req.early_speech && !agent;
-    let answer = route.answer(
+    let (answer, usage) = route.answer(
         if tools { AGENT } else { TALK },
         &req.history,
         &req.resolved_goal(),
@@ -63,6 +63,9 @@ fn run_request(req: &Request, route: Route, trace: &mut Vec<String>) -> Result<O
         },
     )?;
     req.check()?;
+    if let Some(sample) = usage {
+        req.account(sample);
+    }
     if !tools || !reformed::is_call(&answer) {
         if agent && crate::store::copied_request(&req.job.goal, &answer) {
             return Err(

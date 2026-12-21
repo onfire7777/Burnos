@@ -121,6 +121,7 @@ pub(super) struct Events {
     data: Vec<u8>,
     text: String,
     complete: bool,
+    usage: Option<crate::usage::Sample>,
 }
 impl Events {
     pub fn feed(&mut self, bytes: &[u8], preview: &mut impl FnMut(&str)) -> Result<()> {
@@ -214,6 +215,7 @@ impl Events {
                         "The response may contain a credential. I won't read it aloud.".into(),
                     );
                 }
+                self.usage = crate::usage::Sample::cloud(&r["usage"]);
                 self.text = final_text;
                 self.complete = true;
             }
@@ -222,13 +224,13 @@ impl Events {
         }
         Ok(())
     }
-    pub fn finish(mut self) -> Result<String> {
+    pub fn finish(mut self) -> Result<(String, Option<crate::usage::Sample>)> {
         if !self.line.is_empty() || !self.data.is_empty() {
             self.feed(b"\n\n", &mut |_| {})?
         }
         if !self.complete {
             return Err(FAILED.into());
         }
-        Ok(self.text.trim().to_owned())
+        Ok((self.text.trim().to_owned(), self.usage))
     }
 }

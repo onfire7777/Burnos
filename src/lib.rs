@@ -44,6 +44,7 @@ pub mod platform;
 pub mod store;
 pub mod tools;
 pub mod ui;
+pub mod usage;
 pub mod vad;
 pub mod voice;
 mod web;

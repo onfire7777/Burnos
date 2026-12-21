@@ -84,6 +84,11 @@ pub struct Job {
     pub result_inputs: Vec<(u64, u64)>,
     pub cwd: PathBuf,
     pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage: Option<crate::usage::Usage>,
+    /// True only when this attempt actually bypassed model dispatch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) direct: bool,
     /// Reference only. The reviewed skill body stays in the memory service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<crate::memory::skills::Skill>,
@@ -119,6 +124,8 @@ impl Job {
             batch: None,
             cwd: PathBuf::new(),
             evidence: vec![],
+            usage: None,
+            direct: false,
             skill: None,
             skill_rated: false,
             provider: None,
@@ -176,6 +183,9 @@ pub struct Dialogue {
     /// hosted chat. A restarted app never inherits a transmission grant.
     #[serde(skip)]
     pub(crate) hosted: Option<u64>,
+    /// Session-specific counters never enter provider history or prompt data.
+    #[serde(skip)]
+    pub(crate) usage: Option<crate::usage::Usage>,
 }
 
 pub const CHAT_HISTORY: usize = 16;
@@ -351,6 +361,7 @@ impl Profile {
                 pending: None,
                 source_ids: vec![],
                 hosted: d.hosted,
+                usage: None,
             })
             .collect()
     }

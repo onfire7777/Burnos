@@ -292,3 +292,69 @@ fn delegated_ui_tracks_the_parent_attempt_without_turning_a_pair_into_a_chain() 
         Ok(())
     })
 }
+
+#[test]
+fn token_totals_are_separate_from_context_and_bound_to_an_attempt() -> Result<()> {
+    use crate::usage::Sample;
+    test(|h| {
+        h.hear("Start a local agent to explain the tides");
+        let one = Sample::local(244, 44, 16, 1024, 128);
+        let two = Sample::local(405, 33, 100, 1024, 128);
+        h.apply_event(Event::Usage(1, 1, one))?;
+        h.apply_event(Event::Usage(1, 1, two))?;
+        h.apply_event(Event::Usage(1, 2, two))?;
+        h.apply_event(finished(1, "Done."))?;
+        h.apply_event(Event::Usage(1, 1, one))?;
+        h.hear("Show agents");
+        for q in [
+            "Show usage for task one",
+            "Show agent one context",
+            "How many tokens did the first agent use?",
+            "Show task one token usage",
+        ] {
+            let card = h.hear(q);
+            assert_eq!(card.card, Card::Task, "{q} {card:?}");
+            assert!(
+                card.text.contains("649 input and 77 output")
+                    && card.text.contains("405 of 1024")
+                    && card.text.contains("116 input tokens were reused"),
+                "{card:?}"
+            );
+            assert!(matches!(card.view, View::Facts { .. }));
+        }
+        assert_eq!(h.profile().jobs.len(), 1);
+        let mut retry = h.profile().jobs[0].clone();
+        retry.status = Status::Paused;
+        h.start(retry, None, String::new())?;
+        h.apply_event(Event::Usage(1, 1, one))?;
+        assert!(
+            h.hear("Show task one context")
+                .text
+                .contains("No completed")
+        );
+        h.apply_event(Event::Usage(1, 2, two))?;
+        assert!(
+            h.hear("Show usage for the last agent")
+                .text
+                .contains("405 input and 33 output")
+        );
+        Ok(())
+    })
+}
+#[test]
+fn direct_tools_and_old_records_have_distinct_usage() -> Result<()> {
+    test(|h| {
+        h.hear("Start a local agent to list files");
+        wait(h);
+        let r = h.hear("Show task 1 context");
+        assert!(r.text.contains("direct tool"), "{r:?}");
+        h.data().jobs[0].direct = false;
+        assert!(
+            h.hear("Show token usage for task 1")
+                .text
+                .contains("no recorded")
+        );
+        assert_eq!(h.profile().jobs.len(), 1);
+        Ok(())
+    })
+}

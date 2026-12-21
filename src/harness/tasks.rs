@@ -57,6 +57,36 @@ fn target(object: &str) -> Result<Option<Target<'_>>> {
 }
 
 fn command(line: &str) -> Option<(&str, &str)> {
+    if let Some(obj) = suffix(
+        line,
+        &[
+            "show token usage for ",
+            "show context for ",
+            "show usage for ",
+            "read usage for ",
+            "how many tokens did ",
+        ],
+    ) {
+        let obj = if line.starts_with("how many tokens did ") {
+            obj.strip_suffix(" use")?
+        } else {
+            obj
+        };
+        return Some(("usage", obj));
+    }
+    if let Some(obj) = suffix(line, &["show ", "read ", "check "])
+        && let Some(name) = [
+            " token usage",
+            " context window",
+            " usage",
+            " context",
+            " tokens",
+        ]
+        .iter()
+        .find_map(|end| obj.strip_suffix(end))
+    {
+        return Some(("usage", name));
+    }
     if let Some(obj) = line.strip_prefix("what did ").and_then(|s| {
         s.strip_suffix(" find")
             .or_else(|| s.strip_suffix(" say"))
@@ -189,6 +219,7 @@ impl Harness {
     pub(super) fn task_action(&mut self, id: u64, action: &str) -> Result<Reply> {
         let job = self.select(Some(id), false)?;
         match action {
+            "usage" => Ok(self.task_usage(job)),
             "stop" | "pause" | "cancel" => {
                 let pause = action == "pause";
                 let terminal = job.role == Role::Terminal;

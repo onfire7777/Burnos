@@ -109,7 +109,7 @@ impl Segmenter {
         } else {
             self.quiet += 1
         }
-        if self.quiet * 20 >= pause_ms.clamp(140, 2000) as usize || self.current.len() >= 16000 * 25
+        if self.quiet * 20 >= pause_ms.clamp(140, 3000) as usize || self.current.len() >= 16000 * 25
         {
             let ended = std::mem::take(self);
             if ended.loud >= 4 {
@@ -122,9 +122,71 @@ impl Segmenter {
 pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32).sqrt()
 }
+/// Locate one pause of at least 80ms with sufficient speech on both sides.
+fn trailing_request(samples: &[f32]) -> Option<&[f32]> {
+    let energy: Vec<_> = samples.chunks_exact(160).map(rms).collect();
+    if !energy.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let quiet = (energy.iter().copied().fold(0.0, f32::max) * 0.1).min(0.01);
+    let voiced = |s: &[f32]| s.iter().filter(|v| **v > quiet * 2.).take(8).count() == 8;
+    let mut cut = None;
+    let mut i = 0;
+    while i < energy.len() {
+        if energy[i] > quiet {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < energy.len() && energy[i] <= quiet {
+            i += 1
+        }
+        if i - start >= 8
+            && voiced(&energy[start.saturating_sub(25)..start])
+            && voiced(&energy[i..(i + 25).min(energy.len())])
+        {
+            if cut.is_some() {
+                return None;
+            }
+            cut = Some((start + i) * 80)
+        }
+    }
+    cut.map(|i| &samples[i..])
+}
+pub fn recognize(
+    model: &Model,
+    samples: &[f32],
+    wake: Option<&str>,
+    dictating: bool,
+) -> Result<String> {
+    if samples.is_empty() || !samples.iter().all(|v| v.is_finite()) {
+        return Err("Invalid audio samples".into());
+    }
+    let original = model.transcribe(samples)?.text;
+    if dictating
+        && let Some(name) = wake
+        && let Some(object) = crate::commands::ambiguous_stop(&original, name)
+        && let Some(tail) = trailing_request(samples)
+    {
+        let Ok(alt) = model.transcribe(tail) else {
+            return Ok(original);
+        };
+        let alt = alt.text;
+        let phrase = crate::tools::normal(&alt);
+        if phrase.ends_with(&format!(" {object}")) && crate::commands::stops_typing(&phrase) {
+            return Ok(alt);
+        }
+    }
+    Ok(original)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_levels_are_never_a_boundary() {
+        assert_eq!(trailing_request(&[f32::NAN; 320]), None);
+        assert_eq!(trailing_request(&[f32::INFINITY; 320]), None);
+    }
     #[test]
     fn silence_and_short_click_are_dropped() {
         let mut v = Segmenter::default();

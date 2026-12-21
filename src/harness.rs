@@ -2,6 +2,7 @@
 use crate::{
     Result,
     brain::{self, Event, Request},
+    commands,
     store::{Dialogue, Fact, Job, Profile, Role, Status, Store, Terminal, now},
     tools::{self, Bundle, Cancel, Edit, Program, clip, normal, number},
 };
@@ -84,6 +85,8 @@ impl Reply {
 #[derive(Clone, Debug)]
 enum Action {
     Edit(Edit),
+    Delegate(String),
+    Remember(String),
     Execute(Program, u64, PathBuf),
     Forget(String),
     Clear,
@@ -93,6 +96,7 @@ enum Action {
 #[derive(Debug)]
 struct Pending {
     action: Action,
+    owner: Option<(u64, u64)>,
     expires: Instant,
     words: String,
 }
@@ -319,6 +323,7 @@ impl Harness {
             progress: String::new(),
             created: now(),
             terminal,
+            parent: None,
             cwd,
             evidence: vec![],
         };
@@ -403,7 +408,9 @@ impl Harness {
     }
     fn apply_event(&mut self, event: Event) -> Result<Option<Reply>> {
         let (id, run) = match &event {
-            Event::Step(id, run, _) | Event::Done { id, run, .. } => (*id, *run),
+            Event::Step(id, run, _)
+            | Event::Done { id, run, .. }
+            | Event::Propose { id, run, .. } => (*id, *run),
         };
         let Some(job) = self
             .store
@@ -415,6 +422,39 @@ impl Harness {
             return Ok(None);
         };
         match event {
+            Event::Propose { tool, trace, .. } => {
+                if job.role != Role::Agent {
+                    return Err("Only agent tasks can propose tools".into());
+                }
+                self.running.remove(&id);
+                job.status = Status::Paused;
+                job.evidence = trace;
+                job.progress = "Review required".into();
+                job.result = "Awaiting review. Resume the task if the request expired.".into();
+                let child = job.parent.is_some();
+                self.store.save()?;
+                if self.pending.is_some()
+                    || self.muted
+                    || self.dictating
+                    || !self.awake
+                    || self.input_off
+                {
+                    return Ok(None);
+                }
+                match self.propose_tool(tool, child) {
+                    Ok((action, summary)) => {
+                        let reply = self.review(action, format!("Task {id}. {summary}"));
+                        if let Some(p) = self.pending.as_mut() {
+                            p.owner = Some((id, run))
+                        }
+                        Ok(Some(reply))
+                    }
+                    Err(e) => {
+                        self.settle((id, run), false, e.to_string())?;
+                        Err(e)
+                    }
+                }
+            }
             Event::Step(_, _, label) => {
                 job.progress = label;
                 Ok(None)
@@ -451,9 +491,10 @@ impl Harness {
                     }
                 }
                 let reply = match job.role {
-                    Role::Talk => {
-                        Reply::new(if success { Card::Caption } else { Card::Error }, answer)
-                    }
+                    Role::Talk => Reply::new(
+                        if success { Card::Caption } else { Card::Error },
+                        answer.clone(),
+                    ),
                     _ => {
                         let mut r = Reply::new(
                             if job.role == Role::Terminal {
@@ -470,6 +511,9 @@ impl Harness {
                         r
                     }
                 };
+                if let Some(parent) = job.parent {
+                    self.settle(parent, success, format!("Task {id} returned {answer}"))?;
+                }
                 self.store.save()?;
                 if self.muted || self.dictating || self.pending.is_some() || !self.awake {
                     return Ok(None);
@@ -498,6 +542,78 @@ impl Harness {
         }
         None
     }
+    fn settle(&mut self, (id, run): (u64, u64), success: bool, answer: String) -> Result<()> {
+        if let Some(job) = self
+            .data()
+            .jobs
+            .iter_mut()
+            .find(|j| j.id == id && j.run == run && j.status == Status::Paused)
+        {
+            job.status = if success {
+                Status::Finished
+            } else {
+                Status::Failed
+            };
+            job.progress.clear();
+            job.result = clip(&answer, tools::OUTPUT);
+            job.evidence.push(clip(&answer, 512));
+            if let Some(parent) = job.parent {
+                self.settle(parent, success, format!("Task {id} returned {answer}"))?;
+            }
+        }
+        self.store.save()
+    }
+    fn propose_tool(&mut self, tool: brain::Tool, child: bool) -> Result<(Action, String)> {
+        use brain::Tool;
+        match tool {
+            Tool::Terminal { command } => {
+                let program = Program::parse(command.trim())?;
+                let id = if let Some(id) = self.profile().current {
+                    id
+                } else {
+                    self.open_terminal()?
+                };
+                let cwd = self.cwd();
+                let message = format!(
+                    "Run {} in terminal {id}, workspace/{}? The project will have your account's access.",
+                    program.display(),
+                    cwd.display()
+                );
+                Ok((Action::Execute(program, id, cwd), message))
+            }
+            Tool::Write { path, content } => {
+                let edit = Edit::write(&self.workspace, path, content)?;
+                if edit.before.is_some() {
+                    return Err("For an existing file, request an exact patch.".into());
+                }
+                let msg = edit.preview();
+                Ok((Action::Edit(edit), msg))
+            }
+            Tool::Patch { path, old, new } => {
+                let edit = Edit::patch(&self.workspace, path, old, new)?;
+                let msg = edit.preview();
+                Ok((Action::Edit(edit), msg))
+            }
+            Tool::Desktop { action } => {
+                let cmd = crate::desktop::Command::parse(&normal(&action), &action)
+                    .ok_or("Unsupported desktop action")?;
+                let proposal = self.desktop.propose(cmd)?;
+                let description = proposal.summary();
+                Ok((Action::Desktop(proposal), description))
+            }
+            Tool::Delegate { goal } if !child && !goal.trim().is_empty() && goal.len() <= 512 => {
+                let msg = format!("Start a subagent to {goal}?");
+                Ok((Action::Delegate(goal), msg))
+            }
+            Tool::Remember { text }
+                if !text.trim().is_empty() && text.len() <= 220 && !sensitive(&normal(&text)) =>
+            {
+                let msg = format!("Remember “{text}” on this device?");
+                Ok((Action::Remember(text), msg))
+            }
+            _ => Err("That request is outside the task's scope.".into()),
+        }
+    }
     fn review(&mut self, action: Action, summary: String) -> Reply {
         use std::hash::{BuildHasher, RandomState};
         let words = [
@@ -511,13 +627,21 @@ impl Harness {
         );
         self.pending = Some(Pending {
             action,
+            owner: None,
             expires: Instant::now() + Duration::from_secs(30),
             words: phrase.clone(),
         });
-        Reply::new(
-            Card::Approval,
-            format!("{} Say {phrase}, or cancel.", clip(&summary, 240)),
-        )
+        let prompt = format!("Say {phrase}, or cancel.");
+        let detail = if summary.len() > 240 {
+            format!("{} More detail on screen.", clip(&summary, 215))
+        } else {
+            summary.clone()
+        };
+        Reply {
+            card: Card::Approval,
+            text: format!("{summary}\n{prompt}"),
+            spoken: format!("{detail} {prompt}"),
+        }
     }
     fn confirm(&mut self, words: &str) -> Result<Reply> {
         let Some(p) = self.pending.take() else {
@@ -526,7 +650,51 @@ impl Harness {
         if p.words != words || p.expires <= Instant::now() {
             return Err("Confirmation expired or did not match. Nothing was run.".into());
         }
-        match p.action {
+        if let Some((id, run)) = p.owner
+            && !self
+                .profile()
+                .jobs
+                .iter()
+                .any(|j| j.id == id && j.run == run && j.status == Status::Paused)
+        {
+            return Err("This task changed. No action taken.".into());
+        }
+        let initial = self.profile().next_id;
+        let outcome = self.perform(p.action);
+        if let Some(owner) = p.owner {
+            match &outcome {
+                Ok(r) if self.profile().next_id > initial => {
+                    if let Some(job) = self.data().jobs.iter_mut().find(|j| j.id == initial) {
+                        job.parent = Some(owner)
+                    }
+                    if let Some(job) = self.data().jobs.iter_mut().find(|j| j.id == owner.0) {
+                        job.progress = format!("Waiting for task {initial}");
+                        job.result = r.text.clone();
+                        job.evidence.push(format!("Spawned task {initial}"))
+                    }
+                    self.store.save()?;
+                }
+                Ok(r) => self.settle(owner, true, r.text.clone())?,
+                Err(e) => self.settle(owner, false, e.to_string())?,
+            }
+        }
+        outcome
+    }
+    fn perform(&mut self, action: Action) -> Result<Reply> {
+        match action {
+            Action::Remember(text) => {
+                if self.profile().facts.len() >= 500 {
+                    return Err("Memory is full".into());
+                }
+                self.data().facts.push(Fact {
+                    text,
+                    created: now(),
+                    source: "reviewed agent proposal".into(),
+                });
+                self.store.save()?;
+                Ok(Reply::new(Card::Memory, "Saved the approved memory."))
+            }
+            Action::Delegate(goal) => self.new_job(&goal, Role::Agent, None, String::new()),
             Action::Edit(edit) => {
                 edit.apply(&self.workspace)?;
                 self.undo = edit.before.as_ref().map(|s| Edit {
@@ -613,7 +781,11 @@ impl Harness {
     fn terminal(&mut self, line: &str) -> Result<Reply> {
         let card = |s: String| Reply::new(Card::Terminal, s);
         match line {
-            "open a terminal" | "open terminal" | "new terminal" | "start terminal"
+            "open a terminal"
+            | "open terminal"
+            | "open another terminal"
+            | "new terminal"
+            | "start terminal"
             | "start a terminal" => {
                 let id = self.open_terminal()?;
                 return Ok(card(format!(
@@ -945,7 +1117,7 @@ impl Harness {
                 self.data().volume = (self.profile().volume + 10).min(100)
             }
             "turn the volume down" | "volume down" | "quieter" => {
-                self.data().volume = self.profile().volume.saturating_sub(10).max(5)
+                self.data().volume = self.profile().volume.saturating_sub(10)
             }
             "make the orb smaller" | "smaller orb" => {
                 self.data().size = self.profile().size.saturating_sub(20).max(140)
@@ -1010,8 +1182,8 @@ impl Harness {
                     ],
                 ) {
                     let v = amount(s.trim_end_matches(" percent").trim_end_matches('%'))
-                        .ok_or("Say a volume from five to one hundred")?;
-                    self.data().volume = v.clamp(5, 100) as u8;
+                        .ok_or("Say a volume from zero to one hundred")?;
+                    self.data().volume = v.min(100) as u8;
                 } else if let Some(s) = suffix(line, &["set orb size to ", "orb size "]) {
                     self.data().size = amount(s)
                         .ok_or("Use a size from 140 to 320")?
@@ -1042,7 +1214,7 @@ impl Harness {
                 {
                     self.data().pause_ms = amount(s.trim_end_matches(" milliseconds"))
                         .ok_or("Say the pause in milliseconds")?
-                        .clamp(140, 2000) as u32;
+                        .clamp(140, 3000) as u32;
                 } else if let Some(s) = suffix(line, &["set sensitivity to ", "sensitivity "]) {
                     self.data().threshold = 0.051
                         - 0.0005
@@ -1257,20 +1429,35 @@ impl Harness {
         if matches!(line, "emergency stop" | "stop everything" | "force stop") {
             return Ok(self.hard_stop());
         }
-        if matches!(line, "mute" | "stop listening" | "mute yourself") {
+        let wake = self.profile().wake.clone();
+        let prefix =
+            commands::name_prefix(line, wake.as_deref().unwrap_or("hey burnos")).or_else(|| {
+                if wake.is_none() || wake.as_deref() == Some("hey burnos") {
+                    commands::name_prefix(line, "hey burn os")
+                } else {
+                    None
+                }
+            });
+        let control = prefix.unwrap_or(line);
+        if prefix.is_some() && !self.dictating && !self.muted {
+            self.awake = true;
+        }
+        if commands::mute(control) {
             self.dictating = false;
             self.muted = false;
             return Ok(self.toggle());
         }
+        if self.dictating && commands::stops_typing(control) {
+            self.dictating = false;
+            self.desktop.clear();
+            return Ok(Reply::new(Card::Voice, "Dictation stopped."));
+        }
         if self.dictating && !self.muted {
-            if matches!(
-                line,
-                "stop transcription" | "stop dictation" | "stop typing" | "end dictation"
-            ) {
+            if let Err(e) = self.desktop.dictate(raw) {
                 self.dictating = false;
-                return Ok(Reply::new(Card::Voice, "Dictation stopped."));
+                self.desktop.clear();
+                return Err(e);
             }
-            self.desktop.dictate(raw)?;
             self.last_dictation = clip(
                 &format!("{} {}", self.last_dictation, raw.trim())
                     .trim()
@@ -1279,18 +1466,12 @@ impl Harness {
             );
             return Ok(Reply::silent(Card::Voice, "Typing"));
         }
-        if matches!(
-            line,
-            "unmute" | "start listening" | "resume listening" | "listen again"
-        ) {
+        if commands::unmute(control) {
             self.muted = true;
             self.awake = true;
             return Ok(self.toggle());
         }
-        if matches!(
-            line,
-            "start dictation" | "start transcription" | "begin dictation" | "begin transcription"
-        ) {
+        if commands::starts_typing(control) {
             self.desktop.begin_dictation()?;
             self.awake = true;
             self.muted = false;
@@ -1299,34 +1480,39 @@ impl Harness {
             self.last_dictation.clear();
             return Ok(Reply::silent(Card::Voice, "Dictating"));
         }
+        if commands::settings(control) {
+            self.pending = None;
+            return self
+                .settings("open settings")?
+                .ok_or("Cannot show settings".into());
+        }
+        if commands::read_back(control) {
+            self.muted = false;
+            self.awake = true;
+            self.pending = None;
+            return Ok(Reply::new(
+                Card::Voice,
+                if self.last_dictation.is_empty() {
+                    "Nothing dictated this session.".into()
+                } else {
+                    self.last_dictation.clone()
+                },
+            ));
+        }
         if self.muted {
             return Ok(Reply::quiet());
         }
-        let wake = self.profile().wake.clone();
-        if let Some(wake) = wake {
-            if line == wake {
-                self.awake = true;
+        if prefix.is_some() {
+            self.awake = true;
+            if control.is_empty() {
                 return Ok(Reply::new(Card::Voice, "Listening."));
             }
-            if let Some(rest) = line.strip_prefix(&wake).and_then(|s| s.strip_prefix(' ')) {
-                self.awake = true;
-                line = rest
-            }
-            if !self.awake {
-                return Ok(Reply::quiet());
-            }
+            line = control;
         }
-        if [
-            "my api key is ",
-            "my password is ",
-            "bearer ",
-            "sk-",
-            "api key is ",
-            "ghp_",
-        ]
-        .iter()
-        .any(|s| line.contains(s))
-        {
+        if wake.is_some() && !self.awake {
+            return Ok(Reply::quiet());
+        }
+        if sensitive(line) {
             return Ok(Reply::new(
                 Card::Credential,
                 "Please keep credentials out of speech.",
@@ -1383,19 +1569,6 @@ impl Harness {
         }
         if matches!(line, "hide that" | "dismiss" | "close settings") {
             return Ok(Reply::quiet());
-        }
-        if matches!(
-            line,
-            "read that back" | "read the last transcription back" | "read back my dictation"
-        ) {
-            return Ok(Reply::new(
-                Card::Voice,
-                if self.last_dictation.is_empty() {
-                    "Nothing dictated this session.".into()
-                } else {
-                    self.last_dictation.clone()
-                },
-            ));
         }
         if let Some(r) = self.settings(line)? {
             return Ok(r);
@@ -1480,6 +1653,21 @@ impl Harness {
         }
         self.new_job(line, Role::Talk, None, self.context())
     }
+}
+fn sensitive(line: &str) -> bool {
+    [
+        "my api key is ",
+        "my password is ",
+        "bearer ",
+        "sk-",
+        "api key is ",
+        "ghp_",
+        "github_pat_",
+        "access token is ",
+        "private key-----",
+    ]
+    .iter()
+    .any(|s| line.contains(s))
 }
 fn suffix<'a>(s: &'a str, options: &[&str]) -> Option<&'a str> {
     options
@@ -1676,6 +1864,87 @@ mod tests {
             h.hear(&words);
             wait(h);
             assert!(h.hear("read the output").text.contains("rustc"));
+        })
+    }
+    fn model_review(h: &mut Harness, json: &str) -> Result<Reply> {
+        let (tx, _rx) = mpsc::sync_channel(8);
+        h.model = tx;
+        let _ = h.new_job("model request", Role::Agent, None, String::new())?;
+        let job = h.profile().jobs.last().unwrap();
+        let event = Event::Propose {
+            id: job.id,
+            run: job.run,
+            tool: brain::Tool::parse(json)?,
+            trace: vec!["list".into()],
+        };
+        h.apply_event(event)?.ok_or("Expected a review".into())
+    }
+    fn approve(h: &mut Harness) -> Reply {
+        let words = h.pending.as_ref().unwrap().words.clone();
+        h.hear(&words)
+    }
+    #[test]
+    fn agent_writes_and_revalidates_patch() {
+        run(|h, _| {
+            let file = h.workspace.join("sample.rs");
+            let proposal = model_review(
+                h,
+                r#"{"tool":"write","path":"sample.rs","content":"fn main() {}"}"#,
+            )
+            .unwrap();
+            assert_eq!(proposal.card, Card::Approval);
+            assert!(!file.exists());
+            approve(h);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "fn main() {}");
+            assert_eq!(h.profile().jobs[0].status, Status::Finished);
+            let edit = r#"{"tool":"patch","path":"sample.rs","old":"main","new":"run"}"#;
+            assert!(model_review(h, edit).unwrap().text.contains("main"));
+            fs::write(&file, "fn main() { test() }").unwrap();
+            assert_eq!(approve(h).card, Card::Error);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "fn main() { test() }");
+            model_review(h, edit).unwrap();
+            approve(h);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "fn run() { test() }");
+            assert!(model_review(h, r#"{"tool":"write","path":"../bad","content":"X"}"#).is_err());
+        })
+    }
+    #[test]
+    fn agent_program_and_delegation_wait_for_evidence() {
+        run(|h, _| {
+            let r = model_review(h, r#"{"tool":"terminal","command":"rustc --version"}"#).unwrap();
+            assert!(r.text.contains("rustc --version"));
+            assert!(!h.busy());
+            approve(h);
+            assert!(h.busy());
+            wait(h);
+            assert!(h.profile().jobs[0].result.contains("rustc"));
+            assert_eq!(h.profile().jobs[0].status, Status::Finished);
+            model_review(h, r#"{"tool":"delegate","goal":"count files"}"#).unwrap();
+            approve(h);
+            wait(h);
+            assert!(h.profile().jobs[2].result.contains("0 visible files"));
+            assert_eq!(h.profile().jobs[3].parent, Some((3, 1)));
+            assert!(
+                model_review(h, r#"{"tool":"terminal","command":"git status && bad"}"#).is_err()
+            );
+        })
+    }
+    #[test]
+    fn agent_desktop_requires_approval_and_current_focus() {
+        run(|h, f| {
+            let cmd = r#"{"tool":"desktop","action":"click Find"}"#;
+            model_review(h, cmd).unwrap();
+            *f.1.borrow_mut() += 1;
+            assert_eq!(approve(h).card, Card::Error);
+            assert!(f.0.borrow().is_empty());
+            model_review(h, cmd).unwrap();
+            let old = h.pending.as_ref().unwrap().words.clone();
+            h.hard_stop();
+            h.hear(&old);
+            assert!(f.0.borrow().is_empty());
+            model_review(h, cmd).unwrap();
+            approve(h);
+            assert_eq!(f.0.borrow().len(), 1);
         })
     }
     #[test]

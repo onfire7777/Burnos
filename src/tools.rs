@@ -238,7 +238,18 @@ pub struct Edit {
 }
 impl Edit {
     pub fn propose(root: &Path, name: String, after: String) -> Result<Self> {
-        let file = note_name(&name)?;
+        Self::write(root, note_name(&name)?, after)
+    }
+    pub fn write(root: &Path, file: String, after: String) -> Result<Self> {
+        let path = Path::new(&file);
+        let dir = path.parent().ok_or("Specify a workspace file")?;
+        if !resolve(root, dir)?.is_dir() {
+            return Err("Choose an existing workspace folder".into());
+        }
+        check_component(path.file_name().ok_or("Name the file")?)?;
+        if after.contains('\0') || file.len() > 220 {
+            return Err("Use a short file name and plain text".into());
+        }
         let before = if root.join(&file).try_exists()? {
             Some(String::from_utf8(read_limited(
                 &resolve(root, Path::new(&file))?,
@@ -248,7 +259,7 @@ impl Edit {
             None
         };
         if after.is_empty() || after.len() > OUTPUT {
-            return Err("Use a shorter nonempty note".into());
+            return Err("Use shorter nonempty text".into());
         }
         Ok(Self {
             name: file,
@@ -256,12 +267,60 @@ impl Edit {
             after,
         })
     }
+    pub fn patch(root: &Path, path: String, old: String, new: String) -> Result<Self> {
+        if old.is_empty() || old == new {
+            return Err("Provide a distinct change and an exact match".into());
+        }
+        let raw = String::from_utf8(read_limited(&resolve(root, Path::new(&path))?, OUTPUT)?)?;
+        if raw.matches(&old).count() != 1 {
+            return Err("Expected a single match. Read the file and try again.".into());
+        }
+        let mut edit = Self::write(root, path, raw.replacen(&old, &new, 1))?;
+        if edit.before.as_deref() != Some(raw.as_str()) {
+            return Err("File changed while preparing the edit".into());
+        }
+        edit.before = Some(raw);
+        Ok(edit)
+    }
+    pub fn preview(&self) -> String {
+        let old = self.before.as_deref().unwrap_or("");
+        let prefix = old
+            .chars()
+            .zip(self.after.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum::<usize>();
+        let prefix = old[..prefix].rfind('\n').map_or(0, |i| i + 1);
+        let (old, new) = (&old[prefix..], &self.after[prefix..]);
+        let end = old
+            .chars()
+            .rev()
+            .zip(new.chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(c, _)| c.len_utf8())
+            .sum::<usize>();
+        let end = old[old.len() - end..].find('\n').map_or(0, |i| end - i);
+        if self.before.is_none() {
+            format!("Create {} with {}", self.name, new)
+        } else {
+            format!(
+                "Edit {}. Replace “{}” with “{}”",
+                self.name,
+                &old[..old.len() - end],
+                &new[..new.len() - end]
+            )
+        }
+    }
     pub fn apply(&self, root: &Path) -> Result<()> {
-        let file = root.join(&self.name);
+        let path = Path::new(&self.name);
+        let dir = resolve(root, path.parent().ok_or("Missing folder")?)?;
+        let name = path.file_name().ok_or("Missing file name")?;
+        check_component(name)?;
+        let file = dir.join(name);
         if let Some(old) = &self.before {
             let existing = resolve(root, Path::new(&self.name))?;
             if read_limited(&existing, OUTPUT)? != old.as_bytes() {
-                return Err("Note changed. Propose the edit again.".into());
+                return Err("File changed. Propose the edit again.".into());
             }
             store::atomic_write(&file, self.after.as_bytes())?;
         } else {

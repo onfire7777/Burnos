@@ -1,8 +1,49 @@
 use burnos::{Result, speech};
 use std::{path::Path, time::Instant};
+fn replay(dir: &str, model: &str, lines: &[&str]) -> Result<()> {
+    use burnos::{
+        desktop::{Desktop, Detached},
+        harness::{Harness, Reply},
+    };
+    use std::{io::BufRead, time::Duration};
+    let mut h = Harness::open(
+        Path::new(dir),
+        model.into(),
+        None,
+        Desktop::new(Detached, true),
+    )?;
+    let print = |r: Reply| println!("{} | {}", r.card.title(), r.text);
+    let mut say = |line: &str| -> Result<()> {
+        let start = Instant::now();
+        print(h.hear(line));
+        while h.busy() {
+            if let Some(r) = h.poll() {
+                print(r)
+            }
+            if start.elapsed() > Duration::from_secs(190) {
+                h.hard_stop();
+                return Err("Timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(2))
+        }
+        eprintln!("{:.2?}", start.elapsed());
+        Ok(())
+    };
+    if lines.is_empty() {
+        for line in std::io::stdin().lock().lines() {
+            say(&line?)?
+        }
+    } else {
+        for line in lines {
+            say(line)?
+        }
+    }
+    Ok(())
+}
 fn main() -> Result<()> {
     let a = std::env::args().skip(1).collect::<Vec<_>>();
     match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["replay", dir, model, lines @ ..] => replay(dir, model, lines)?,
         ["ask", path, text @ ..] if !text.is_empty() => println!(
             "{}",
             burnos::brain::Brain::load(Path::new(path))?.ask(&text.join(" "))?

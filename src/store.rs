@@ -52,6 +52,8 @@ pub struct Job {
     pub progress: String,
     pub created: u64,
     pub terminal: Option<u64>,
+    #[serde(default)]
+    pub parent: Option<(u64, u64)>,
     pub cwd: PathBuf,
     pub evidence: Vec<String>,
 }
@@ -188,7 +190,7 @@ impl Store {
         data.volume = data.volume.min(100);
         data.size = data.size.clamp(140, 320);
         data.threshold = data.threshold.clamp(0.001, 0.2);
-        data.pause_ms = data.pause_ms.clamp(140, 2000);
+        data.pause_ms = data.pause_ms.clamp(140, 3000);
         for j in &mut data.jobs {
             if j.status == Status::Running {
                 j.status = if j.role == Role::Terminal {

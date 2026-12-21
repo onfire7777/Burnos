@@ -63,7 +63,7 @@ impl Orb {
         fade(&mut self.wait, s.waiting, 0.08, 0.10, f);
         fade(&mut self.dictate, s.dictating, 0.08, 0.06, f);
         fade(&mut self.stop, s.stopped, 0.34, 0.07, f);
-        fade(&mut self.work, s.working, 0.04, 0.055, f);
+        fade(&mut self.work, s.working, 0.04, 0.03, f);
         self.spin += 0.018 * f * 1.8 * self.say * self.output;
     }
     fn radial(&mut self, n: usize, x: f32, y: f32, r: f32, shader: impl Fn(f32) -> Pixel) {

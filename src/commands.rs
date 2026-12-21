@@ -1,0 +1,271 @@
+//! Keep short local commands available when offline, asleep, or in dictation.
+//! No fuzzy matching for permissions, actions, or literal dictated words.
+use crate::tools::normal;
+
+pub fn polite(line: &str) -> &str {
+    let mut s = line;
+    for options in [
+        &[
+            "could you ",
+            "can you ",
+            "will you ",
+            "would you ",
+            "lets ",
+            "i want to ",
+            "id like to ",
+            "i would like to ",
+        ][..],
+        &["please "],
+        &["go ahead and "],
+    ] {
+        if let Some(rest) = options.iter().find_map(|p| s.strip_prefix(p)) {
+            s = rest;
+        }
+    }
+    s.strip_suffix(" please")
+        .or_else(|| s.strip_suffix(" now"))
+        .unwrap_or(s)
+}
+fn activity(s: &str) -> bool {
+    let mut s = s.strip_suffix(" mode").unwrap_or(s);
+    for options in [
+        ["the ", "my ", "our ", "this "],
+        ["current ", "continuous ", "ongoing ", "voice "],
+    ] {
+        if let Some(rest) = options.iter().find_map(|p| s.strip_prefix(p)) {
+            s = rest
+        }
+    }
+    matches!(
+        s,
+        "transcription" | "transcribing" | "dictation" | "dictating" | "typing"
+    )
+}
+pub fn stops_typing(line: &str) -> bool {
+    let s = polite(line);
+    if let Some(rest) = s.strip_suffix(" off")
+        && activity(rest)
+    {
+        return true;
+    }
+    if let Some(rest) = ["turn ", "switch ", "shut "]
+        .iter()
+        .find_map(|p| s.strip_prefix(p))
+    {
+        return rest
+            .strip_prefix("off ")
+            .or_else(|| rest.strip_suffix(" off"))
+            .is_some_and(activity);
+    }
+    for p in [
+        "stop ",
+        "end ",
+        "finish up ",
+        "finish ",
+        "quit ",
+        "exit ",
+        "cancel ",
+        "disable ",
+        "halt ",
+        "no more ",
+    ] {
+        if s.strip_prefix(p).is_some_and(activity) {
+            return true;
+        }
+    }
+    let s = ["im ", "i am ", "were ", "we are ", "thats ", "that is "]
+        .iter()
+        .find_map(|p| s.strip_prefix(p))
+        .unwrap_or(s);
+    [
+        "done ",
+        "done with ",
+        "finished ",
+        "finished with ",
+        "enough ",
+        "enough of ",
+        "all for ",
+        "all of ",
+    ]
+    .iter()
+    .any(|p| s.strip_prefix(p).is_some_and(activity))
+}
+pub fn settings(line: &str) -> bool {
+    let s = polite(line);
+    let s = s
+        .strip_prefix("burnos ")
+        .or_else(|| s.strip_prefix("hey "))
+        .unwrap_or(s);
+    let s = s
+        .strip_prefix("open ")
+        .or_else(|| s.strip_prefix("show "))
+        .unwrap_or(s);
+    let s = s.strip_prefix("the ").unwrap_or(s);
+    let s = s
+        .strip_prefix("app ")
+        .or_else(|| s.strip_prefix("application "))
+        .unwrap_or(s);
+    matches!(s, "setting" | "settings" | "settings menu" | "preferences")
+}
+pub fn starts_typing(s: &str) -> bool {
+    matches!(
+        polite(s),
+        "start transcription"
+            | "start dictation"
+            | "begin dictation"
+            | "begin transcription"
+            | "turn transcription on"
+            | "turn on transcription"
+            | "take dictation"
+            | "turn dictation on"
+            | "turn on dictation"
+            | "start transcribing"
+            | "start dictating"
+            | "enable dictation"
+            | "enable transcription"
+    )
+}
+pub fn unmute(s: &str) -> bool {
+    matches!(
+        polite(s),
+        "unmute"
+            | "unmute yourself"
+            | "start listening"
+            | "resume listening"
+            | "begin listening"
+            | "on mute"
+            | "listen again"
+    )
+}
+pub fn mute(s: &str) -> bool {
+    matches!(
+        polite(s),
+        "mute"
+            | "mute yourself"
+            | "stop listening"
+            | "go on mute"
+            | "go on mute for a bit"
+            | "go silent"
+    )
+}
+pub fn read_back(s: &str) -> bool {
+    matches!(
+        polite(s),
+        "read that back"
+            | "read last transcription back"
+            | "repeat my dictation"
+            | "read back my dictation"
+            | "read the last transcription back"
+            | "read my dictation back"
+            | "read back my last dictation"
+    )
+}
+pub fn name_prefix<'a>(line: &'a str, wake: &str) -> Option<&'a str> {
+    line.strip_prefix(wake).and_then(|s| {
+        if s.is_empty() {
+            Some("")
+        } else {
+            s.strip_prefix([' ', '.', '!', '?']).map(str::trim_start)
+        }
+    })
+}
+/// Used only to decide whether a second *audio* decode is worthwhile. This
+/// never turns a fuzzy text match into an action by itself.
+pub fn ambiguous_stop(original: &str, wake: &str) -> Option<String> {
+    let s = normal(original);
+    let (prefix, object) = s.rsplit_once(' ')?;
+    if !matches!(object, "transcription" | "dictation" | "typing") {
+        return None;
+    }
+    let (name, verb) = prefix.rsplit_once(' ')?;
+    if !verb.bytes().all(|b| b.is_ascii_alphabetic())
+        || !(3..=9).contains(&verb.len())
+        || !matches!(
+            &verb[..2],
+            "st" | "en" | "fi" | "qu" | "ex" | "ca" | "di" | "ha"
+        )
+        || matches!(
+            verb,
+            "start"
+                | "begin"
+                | "enable"
+                | "activate"
+                | "enter"
+                | "resume"
+                | "stop"
+                | "end"
+                | "finish"
+                | "quit"
+                | "exit"
+                | "cancel"
+                | "disable"
+                | "halt"
+        )
+    {
+        return None;
+    }
+    let compact = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<Vec<_>>()
+    };
+    let (candidate, wake) = (compact(name), compact(wake));
+    let n = wake.len();
+    let bound = 2.max(n / 3);
+    if !(4..=40).contains(&n) || candidate.len() + 1 < n || candidate.len() > n + bound {
+        return None;
+    }
+    let mut row = (0..=n).collect::<Vec<_>>();
+    for (i, c) in candidate.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for j in 1..=n {
+            let cell = (prev + usize::from(*c != wake[j - 1])).min(1 + row[j - 1].min(row[j]));
+            prev = std::mem::replace(&mut row[j], cell);
+        }
+    }
+    (row[n] <= bound).then(|| object.to_owned())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn distinguish_requests_from_mentions() {
+        for s in [
+            "I'm done dictating.",
+            "That’s enough typing.",
+            "Turn my dictation off.",
+            "No more typing.",
+            "Could you please stop typing?",
+            "I'm finished with the transcription.",
+        ] {
+            assert!(stops_typing(&normal(s)), "{s}")
+        }
+        for s in [
+            "The words stop typing",
+            "She said stop transcription",
+            "Do not stop typing",
+            "I am not done dictating",
+            "That is enough typing practice",
+            "Should I stop typing?",
+        ] {
+            assert!(!stops_typing(&normal(s)), "{s}")
+        }
+    }
+    #[test]
+    fn suffix_is_only_a_request_for_verification() {
+        assert_eq!(
+            ambiguous_stop("Silver Carmet, STARP transcription.", "silver comet").as_deref(),
+            Some("transcription")
+        );
+        for s in [
+            "Silver comet, start transcription",
+            "Silver comet, do not stop transcription",
+            "Wrong name Starp transcription",
+            "She said Silver comet, stop transcription",
+        ] {
+            assert!(ambiguous_stop(s, "silver comet").is_none(), "{s}")
+        }
+    }
+}

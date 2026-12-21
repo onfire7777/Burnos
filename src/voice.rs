@@ -50,6 +50,7 @@ struct Levels {
     overrun: AtomicBool,
 }
 struct Speak {
+    lifetime: Arc<()>,
     delivery: speaker::Delivery,
     index: usize,
     speed: u16,
@@ -411,6 +412,7 @@ impl Voice {
         };
         if !text.is_empty() && p.volume > 0 {
             self.speech.push(Speak {
+                lifetime: self.speech.lifetime.clone(),
                 delivery,
                 index: preview.or_else(|| speaker::voice_id(&p.voice)).unwrap_or(0),
                 speed: p.speed,
@@ -443,6 +445,9 @@ impl Voice {
     }
     pub fn decoding(&self) -> bool {
         self.levels.decoding.load(Acquire)
+    }
+    pub fn occupied(&self) -> bool {
+        self.speech.busy() || self.listening() || self.decoding()
     }
     pub fn speaking(&self) -> bool {
         self.levels.speaking.load(Acquire)

@@ -15,21 +15,7 @@ pub(crate) fn remote(req: Request, route: Route) {
                 run_request(&req, route, &mut trace)
             }))
             .unwrap_or_else(|_| Err("The provider request stopped unexpectedly.".into()));
-            if req.check().is_err() {
-                return;
-            }
-            match result {
-                Ok(Outcome::Review(tool)) => {
-                    let _ = req.events.send(Event::Propose {
-                        id,
-                        run,
-                        tool,
-                        trace,
-                    });
-                }
-                Ok(Outcome::Reply(answer)) => req.finish(Ok(answer), trace),
-                Err(e) => req.finish(Err(e), trace),
-            }
+            req.resolve(result, trace);
         })
         .is_err()
     {

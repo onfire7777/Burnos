@@ -149,6 +149,7 @@ impl Harness {
     }
 
     pub(super) fn stop_all_jobs(&mut self) {
+        self.waiting = Default::default();
         for (_, flag) in std::mem::take(&mut self.running) {
             flag.store(true, Ordering::Release)
         }

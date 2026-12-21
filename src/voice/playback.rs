@@ -23,11 +23,13 @@ use std::{
 };
 
 pub(super) struct Output {
+    pub(super) lifetime: Arc<()>,
     pending: Arc<Mutex<VecDeque<Speak>>>,
     notify: SyncSender<()>,
 }
 
 struct Clip {
+    lifetime: Arc<()>,
     id: u64,
     volume: u8,
     audio: Audio,
@@ -89,6 +91,7 @@ impl Output {
             while incoming.recv().is_ok() {
                 loop {
                     let Some(Speak {
+                        lifetime,
                         delivery,
                         index,
                         id,
@@ -106,7 +109,12 @@ impl Output {
                     let deliver = |audio| -> Result<()> {
                         if !cancelled() {
                             clips
-                                .send(Clip { id, volume, audio })
+                                .send(Clip {
+                                    id,
+                                    volume,
+                                    audio,
+                                    lifetime: lifetime.clone(),
+                                })
                                 .map_err(|_| "Audio output stopped")?;
                         }
                         Ok(())
@@ -134,7 +142,16 @@ impl Output {
                 }
             }
         });
-        Self { pending, notify }
+        Self {
+            pending,
+            notify,
+            lifetime: Arc::new(()),
+        }
+    }
+    // A request owns this marker from enqueue to the end of playback.
+    // Hold it through Kokoro inference and silent gaps between audio clips.
+    pub(super) fn busy(&self) -> bool {
+        Arc::strong_count(&self.lifetime) > 1
     }
 
     pub fn push(&self, request: Speak) {
@@ -181,6 +198,7 @@ fn player(rx: Receiver<Clip>, levels: Arc<Levels>, events: Sender<Event>) {
 
 fn play(
     Clip {
+        lifetime: _lifetime,
         id,
         volume,
         mut audio,
@@ -245,6 +263,7 @@ mod tests {
     fn immediate_completion_cannot_evict_a_matching_opening() {
         let mut q = VecDeque::new();
         let request = |id, delivery| Speak {
+            lifetime: Arc::new(()),
             index: 0,
             id,
             delivery,
@@ -265,10 +284,40 @@ mod tests {
     }
 
     #[test]
+    fn occupied_during_synthesis_backpressure_and_silent_gaps() {
+        let (notify, _rx) = mpsc::sync_channel(1);
+        let output = Output {
+            pending: Arc::default(),
+            notify,
+            lifetime: Arc::new(()),
+        };
+        assert!(!output.busy());
+        output.push(Speak {
+            lifetime: output.lifetime.clone(),
+            delivery: Delivery::Whole,
+            index: 0,
+            speed: 100,
+            text: "A test".into(),
+            id: 1,
+            volume: 100,
+        });
+        assert!(output.busy());
+        let synthesizing = output.pending.lock().unwrap().pop_front().unwrap();
+        let first = synthesizing.lifetime.clone();
+        let second = synthesizing.lifetime.clone();
+        drop(synthesizing);
+        drop(first);
+        assert!(output.busy());
+        drop(second);
+        assert!(!output.busy());
+    }
+
+    #[test]
     fn stale_pcm_never_opens_output() {
         let levels = Levels::default();
         play(
             Clip {
+                lifetime: Arc::new(()),
                 id: 1,
                 volume: 100,
                 audio: Audio {

@@ -147,3 +147,27 @@ These are representative measurements in milliseconds from the same M1 Pro, mode
 All eleven common answers and their complete PCM hashes agreed across the runs. The two prior runs stopped on a repeating token in the second answer. The new decoder detects shorter cycles and makes at most one bounded sampling retry, before any opening has been released. It follows [Qwen’s non-thinking recommendations](https://huggingface.co/Qwen/Qwen3-0.6B#best-practices) for temperature, top-p and top-k on that retry. The repeated case produced speech on all four new runs. The small model’s explanation overemphasized water vapor and missed the physical mechanism. Answer quality remains an open issue. A slow retry, host scheduling and startup can still dominate an individual result.
 
 [Fixed instruction reuse](../../src/brain.rs) now stops before the final token that can merge with incoming text. A cold pass splits at the identical point and resumes aligned blocks. [Opening detection](../../src/brain/opening.rs) waits for punctuation and lookahead. [Playback](../../src/voice/playback.rs) keeps both parts under the same stop signal. Only complete answers enter history. The first-phrase design draws on [pi-speak’s chunking strategy](https://github.com/benjaminjamesxyz/pi-speak/blob/9fdf1baf142c1eec00235611c899b9fedbbd0492/src/text/chunker.rs). BurnOS uses its own Rust decoder, phoneme pipeline and synthesis. The large differences on multi-clause answers reflect overlap. Many short answers cannot start earlier through splitting alone. No Skydive, live microphone or physical Windows timing was measured here.
+
+## Voice priority during agent work
+
+Say “Start an agent to answer this question. What is the capital of France?” and then ask BurnOS another question. “Answer this question”, “answer the question”, “just explain” and “without tools” keep the background request in text mode. The reply cannot become a file search or a tool proposal. For a task that should take an action, name that action instead.
+
+[The local worker](../../src/brain/dispatch.rs) reserves one voice turn alongside four background slots. An agent running the same model yields between tokens and after small batches of input. The answer gets its own generation state, with no agent history or observations. The suspended agent keeps its place and can still be stopped. Switching between different models requires the active inference to finish first. The voice turn then goes ahead of queued tasks. Local file reads, model loading and OS calls have separate latency.
+
+[The voice controller](../../src/harness/foreground.rs) records completed work even while answering. Reviews wait for a pause in speech, including the wait for Kokoro to prepare audio. Only then does BurnOS resolve the proposed action and create a confirmation phrase. Stale reviews pause after 30 seconds. Say “Show tasks” to check a result that was silent or interrupted.
+
+### Matched test on Apple silicon, December 21
+
+From the same final transcript to the first prepared audio for “What is two plus two?” with a resident built-in model and Kokoro. The [probe](../../src/bin/measure/overlap.rs) ran on an M1 Pro. Each trial started a new conversation. With background questions about France and the length of a week, it waited 120 ms after the first agent reported thinking before submitting the voice question. Each build ran twice in opposite order with five trials per load per run. The earlier build used the same probe on [837547e](https://github.com/onfire7777/Burnos/commit/837547e3c0430d589c584e0cc935727bb3a65d58). All tasks finished. All 60 spoken answers yielded identical audio samples. Each corresponding agent result had the same digest.
+
+| Background questions | Earlier median audio | New median audio | Earlier worst | New worst | Median wall time for all work, earlier → new |
+|---|---:|---:|---:|---:|---:|
+| 0 | 640.5 ms | 618 ms | 732 ms | 768 ms | 643.5 → 621 ms |
+| 1 | 1,006 ms | 690.5 ms | 1,190 ms | 848 ms | 1,152.5 → 1,050.5 ms |
+| 2 | 1,515.5 ms | 700 ms | 1,743 ms | 742 ms | 1,671.5 → 1,738 ms |
+
+In all 20 loaded trials, the new worker delivered the answer text while the requested agents were still running. The earlier serial worker delivered it after all agents. With two agents, first audio improved by 54% at the median, while median total work took 4% longer. Two individual trials took 14–16% longer overall. Two idle pairs also varied by more than 10% despite having no background work. Peak resident size rose from 1,294 to 1,338 MB across runs. These are small CPU trials of a short local answer. They exclude speech detection, transcription, Mnemosyne, speakers, other models and physical Windows. They measure no competitor.
+
+```sh
+cargo run --locked --release --bin measure -- --overlap models/qwen3.gguf 5 --audio
+```

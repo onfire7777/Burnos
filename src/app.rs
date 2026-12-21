@@ -362,11 +362,18 @@ impl App {
             self.primed = true;
             let _ = self.h.warm_builtin_chat();
         }
-        if let Some(r) = self.h.poll() {
+        // With playback disabled leave a completed caption on screen so
+        // even an immediate background result cannot replace it in one frame.
+        let reading = self.h.profile().volume == 0
+            && self.until > Instant::now()
+            && self
+                .reply
+                .as_ref()
+                .is_some_and(|r| matches!(r.delivery, speaker::Delivery::Finish(..)));
+        if let Some(r) = self.h.poll_voice(self.voice.occupied() || reading) {
             self.show(r)
         }
-        if self.voice.speaking() || self.h.busy() || self.h.has_pending() || self.voice.listening()
-        {
+        if self.voice.occupied() || self.h.busy() || self.h.has_pending() {
             self.active = Instant::now()
         }
         if self.active.elapsed() > Duration::from_secs(8)
@@ -376,7 +383,7 @@ impl App {
             self.h.awake = false
         }
         if Instant::now() >= self.until
-            && !self.voice.speaking()
+            && !self.voice.occupied()
             && !self.h.has_pending()
             && (!self.microphone.waiting() || self.menu_open)
         {

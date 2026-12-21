@@ -466,8 +466,29 @@ fn unavailable_service_recovers_once_without_reviving_erased_evidence() -> Resul
     );
     assert_eq!(hear(&mut h, "Show sources").text, original);
     let review = hear(&mut h, "Forget about telescope");
-    assert!(review.text.contains("1 matching record"), "{review:?}");
-    assert!(hear(&mut h, &approval(&review)).text.contains("Removed 1"));
+    // The corrected spoken acknowledgment can repeat the topic with the
+    // right pronoun. Mnemosyne stores that as separate assistant evidence.
+    // Recall above must cite only the user. Erasure must include each side
+    // exactly once, even after replaying the lost receipt.
+    let answer = snapshot["history"][0]["answer"].as_str().unwrap();
+    assert_ne!(answer, "My telescope is named Comet.");
+    let expected = 1 + usize::from(answer.to_lowercase().contains("telescope"));
+    assert!(
+        review.text.contains(&format!("{expected} matching record")),
+        "{review:?}"
+    );
+    assert_eq!(
+        review.text.matches("My telescope is named Comet.").count(),
+        1
+    );
+    if expected == 2 {
+        assert_eq!(review.text.matches(answer).count(), 1);
+    }
+    assert!(
+        hear(&mut h, &approval(&review))
+            .text
+            .contains(&format!("Removed {expected}"))
+    );
     assert!(h.profile().history.is_empty());
     drop(h);
 

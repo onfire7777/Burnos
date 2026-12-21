@@ -18,7 +18,13 @@ fn summary(label: &str, mut us: Vec<u128>) {
         q(100)
     );
 }
+#[path = "measure/overlap.rs"]
+mod overlap;
+
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--overlap") {
+        return overlap::measure();
+    }
     for n in [210, 420] {
         for mode in ["idle", "listening", "working", "speaking"] {
             let state = State {

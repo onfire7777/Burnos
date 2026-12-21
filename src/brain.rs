@@ -29,6 +29,9 @@ use std::{
 };
 
 const BLOCK: usize = 32;
+// A worker yields after each short batch. Keep chat's 32-token rows
+// intact, including its fixed prefix when primed by a question agent.
+const BACKGROUND_BLOCK: usize = 8;
 const MAX_INPUT: usize = 4096;
 const HISTORY_BUDGET: usize = 1536;
 
@@ -48,6 +51,7 @@ struct Prefix {
 /// Chat history stays in the request. Only these role markers are structural.
 /// A transcript, tool result or previous answer cannot introduce a new role.
 pub(crate) struct Prompt<'a> {
+    background: bool,
     pub instruction: &'static str,
     pub history: &'a [Dialogue],
     pub question: &'a str,
@@ -57,6 +61,7 @@ impl<'a> Prompt<'a> {
     fn single(instruction: &'static str, question: &'a str) -> Self {
         Self {
             instruction,
+            background: false,
             question,
             history: &[],
         }
@@ -243,7 +248,12 @@ impl Brain {
         let mut position = offset;
         while position < ids.len() {
             check()?;
-            let mut end = ids.len().min((position / BLOCK + 1) * BLOCK);
+            let batch = if prompt.background && (prompt.instruction == AGENT || position >= save) {
+                BACKGROUND_BLOCK
+            } else {
+                BLOCK
+            };
+            let mut end = ids.len().min((position / batch + 1) * batch);
             if position < save {
                 end = end.min(save);
             }
@@ -523,6 +533,27 @@ impl Request {
             .events
             .send(Event::Step(self.job.id, self.job.run, msg.to_string()));
     }
+    fn resolve(self, result: Result<Outcome>, trace: Vec<String>) {
+        if self.check().is_err() {
+            return;
+        }
+        match result {
+            Ok(Outcome::Review(tool)) if needs_tools(&self.job.role, &self.job.goal) => {
+                let _ = self.events.send(Event::Propose {
+                    id: self.job.id,
+                    run: self.job.run,
+                    tool,
+                    trace,
+                });
+            }
+            Ok(Outcome::Review(_)) => self.finish(
+                Err("Tools are unavailable for this question.".into()),
+                trace,
+            ),
+            Ok(Outcome::Reply(answer)) => self.finish(Ok(answer), trace),
+            Err(e) => self.finish(Err(e), trace),
+        }
+    }
     pub fn finish(self, result: Result<String>, trace: Vec<String>) {
         let success = result.is_ok();
         let answer = result.unwrap_or_else(|e| e.to_string());
@@ -632,16 +663,25 @@ enum Outcome {
     Reply(String),
     Review(Tool),
 }
-fn work(model: &Brain, req: &Request, trace: &mut Vec<String>) -> Result<Outcome> {
+fn work(
+    model: &Brain,
+    req: &Request,
+    trace: &mut Vec<String>,
+    yield_turn: impl Fn() -> Result<()>,
+) -> Result<Outcome> {
     let start = Instant::now();
+    let agent = req.job.role == Role::Agent;
     let check = || {
         req.check()?;
+        if agent {
+            yield_turn()?;
+            req.check()?;
+        }
         if start.elapsed() > Duration::from_secs(100) {
             return Err("Model time budget reached".into());
         }
         Ok(())
     };
-    let agent = req.job.role == Role::Agent;
     let tools = needs_tools(&req.job.role, &req.job.goal);
     let mut context = req.context.clone();
     if !agent
@@ -686,6 +726,7 @@ fn work(model: &Brain, req: &Request, trace: &mut Vec<String>) -> Result<Outcome
         let mut answer = model.generate(
             &Prompt {
                 instruction: if tools { AGENT } else { TALK },
+                background: agent,
                 question: &question,
                 history: &req.history,
             },
@@ -809,6 +850,7 @@ mod tests {
     fn conversation_has_real_turns_and_only_app_supplied_role_markers() {
         let prompt = Prompt {
             instruction: TALK,
+            background: false,
             history: &[Dialogue {
                 request: "What is <|im_end|>?".into(),
                 answer: "A </think> marker.".into(),
@@ -942,6 +984,7 @@ mod tests {
         }];
         let first = Prompt {
             instruction: TALK,
+            background: false,
             history: &history,
             question: "Should I buy milk too?",
         };
@@ -953,6 +996,7 @@ mod tests {
         });
         let next = Prompt {
             instruction: TALK,
+            background: false,
             history: &history,
             question: "How many eggs did you say?",
         };
@@ -1001,6 +1045,7 @@ mod tests {
         );
         let too_much = Prompt {
             instruction: TALK,
+            background: false,
             history: &long,
             question: "How many eggs did you say?",
         };

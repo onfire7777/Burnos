@@ -1,5 +1,6 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
 mod conversation;
+mod foreground;
 mod lifecycle;
 mod model_picker;
 mod personal;
@@ -168,6 +169,7 @@ pub struct Harness {
     picker: model_picker::Picker,
     providers: providers::Providers,
     running: BTreeMap<u64, Cancel>,
+    waiting: foreground::Waiting,
     pending: Option<Pending>,
     last_challenge: String,
     undo: Option<Edit>,
@@ -214,6 +216,7 @@ impl Harness {
             tx,
             rx,
             running: BTreeMap::new(),
+            waiting: foreground::Waiting::default(),
             workspace: root,
             pending: None,
             last_challenge: String::new(),
@@ -490,7 +493,11 @@ impl Harness {
         self.start(job, program, context)
     }
     fn start(&mut self, mut job: Job, program: Option<Program>, context: String) -> Result<Reply> {
-        if self.running.len() >= 4 {
+        let talking = self.talking();
+        if job.role == Role::Talk && talking {
+            return Err("Another voice reply is still in progress.".into());
+        }
+        if job.role != Role::Talk && self.running.len() >= 4 + usize::from(talking) {
             return Err("Four jobs are active. Stop one before starting more.".into());
         }
         if job.role == Role::Terminal && program.is_none() {
@@ -753,21 +760,7 @@ impl Harness {
                         }
                         r
                     }
-                    _ => {
-                        let mut r = Reply::new(
-                            if job.role == Role::Terminal {
-                                Card::Terminal
-                            } else {
-                                Card::Task
-                            },
-                            format!(
-                                "Task {id} {}. {answer}",
-                                if success { "finished" } else { "failed" }
-                            ),
-                        );
-                        r.spoken = clip(&r.text, 185);
-                        r
-                    }
+                    _ => Self::result_notice(job),
                 };
                 if let Some(parent) = job.parent {
                     self.settle(parent, success, format!("Task {id} returned {answer}"))?;
@@ -791,9 +784,12 @@ impl Harness {
         }
     }
     pub fn poll(&mut self) -> Option<Reply> {
-        self.poll_inner().map(|r| self.keep(r))
+        self.poll_voice(false)
     }
-    fn poll_inner(&mut self) -> Option<Reply> {
+    pub(crate) fn poll_voice(&mut self, occupied: bool) -> Option<Reply> {
+        self.poll_inner(occupied).map(|r| self.keep(r))
+    }
+    fn poll_inner(&mut self, occupied: bool) -> Option<Reply> {
         if self
             .pending
             .as_ref()
@@ -820,8 +816,18 @@ impl Harness {
             Ok(reply) => return reply,
             Err(e) => return Some(Reply::error(e)),
         }
+        let occupied = occupied
+            || self.talking()
+            || self.memory.busy()
+            || self.providers.connecting()
+            || self.picker.busy();
+        match self.waiting_reply(occupied) {
+            Ok(None) => {}
+            Ok(reply) => return reply,
+            Err(e) => return Some(Reply::error(e)),
+        }
         while let Ok(event) = self.rx.try_recv() {
-            match self.apply_event(event) {
+            match self.on_task_event(event, occupied) {
                 Ok(None) => {}
                 Ok(reply) => return reply,
                 Err(e) => return Some(Reply::error(e)),
@@ -2417,8 +2423,7 @@ mod tests {
     #[test]
     fn only_complete_chat_enters_history_and_readback() {
         run(|h, _| {
-            let (dormant, _rx) = brain::Dispatcher::dormant();
-            h.model = dormant;
+            h.model = brain::Dispatcher::dormant();
             h.enable_early_speech();
             h.hear("Tell me about Mars");
             let job = h.profile().jobs.last().unwrap();
@@ -2458,8 +2463,7 @@ mod tests {
     #[test]
     fn a_setting_interrupts_an_opening_without_stopping_the_agent() {
         run(|h, _| {
-            let (tx, _rx) = brain::Dispatcher::dormant();
-            h.model = tx;
+            h.model = brain::Dispatcher::dormant();
             h.enable_early_speech();
             h.new_job("Review the notes", Role::Agent, None, String::new())
                 .unwrap();
@@ -2635,8 +2639,7 @@ mod tests {
         })
     }
     fn model_review(h: &mut Harness, json: &str) -> Result<Reply> {
-        let _rx;
-        (h.model, _rx) = brain::Dispatcher::dormant();
+        h.model = brain::Dispatcher::dormant();
         let _ = h.new_job("model request", Role::Agent, None, String::new())?;
         let job = h.profile().jobs.last().unwrap();
         let event = Event::Propose {

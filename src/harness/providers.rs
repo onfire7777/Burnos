@@ -791,8 +791,7 @@ mod tests {
         let dir = store::fixture();
         let mut h = open(&dir);
         h.attach_memory(std::env::var("BURNOS_TEST_MEMORY")?.into());
-        let (worker, _held) = brain::Dispatcher::dormant();
-        h.model = worker;
+        h.model = brain::Dispatcher::dormant();
         connect(&mut h, c);
         t.join().unwrap();
         h.hear("Use cloud agent model one");

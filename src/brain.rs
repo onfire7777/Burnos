@@ -562,6 +562,12 @@ pub enum Tool {
     },
     #[serde(rename = "computer_use")]
     ComputerUse(computer::Computer),
+    #[serde(rename = "browser_snapshot")]
+    BrowserSnapshot {},
+    #[serde(rename = "browser_click")]
+    BrowserClick {
+        selector: String,
+    },
     #[serde(rename = "browser_navigate")]
     BrowserNavigate {
         url: String,

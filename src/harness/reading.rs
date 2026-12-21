@@ -306,7 +306,10 @@ impl Harness {
         let Some(pages) = self.readback.as_mut() else {
             return Ok(Some(Reply::new(Card::Caption, "Nothing to repeat yet.")));
         };
-        if matches!(pages.source.view, View::Website(_)) {
+        if matches!(
+            pages.source.view,
+            View::Website(_) | View::WebControls { .. }
+        ) {
             let direction = match dir {
                 Move::Next => Some(true),
                 Move::Previous => Some(false),

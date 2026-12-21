@@ -621,6 +621,7 @@ pub fn preview(dir: &Path) -> Result<()> {
             "Captain. Every local answer. Short answers.",
         ),
         ("controls", Card::Desktop, "Review · Calendar"),
+        ("page-controls", Card::Browser, "Page controls"),
         (
             "folders",
             Card::Project,
@@ -637,6 +638,22 @@ pub fn preview(dir: &Path) -> Result<()> {
         let mut r = Reply::new(card, text);
         use crate::{harness::ModelRow, models::Selection};
         r.view = match card {
+            Card::Browser if name == "page-controls" => View::WebControls {
+                position: 1,
+                page: crate::harness::FolderPage {
+                    title: "Page controls",
+                    location: "example.org".into(),
+                    first: 5,
+                    total: 6,
+                    names: vec![
+                        "Link · Release notes".into(),
+                        "Search field · Find a book".into(),
+                        "Checkbox · Notify me · Checked".into(),
+                        "Button · Save · Disabled".into(),
+                    ],
+                    hint: "Say “Read page control 5” or “Open this page in my browser”".into(),
+                },
+            },
             Card::Project => View::Folders(crate::harness::FolderPage {
                 title: "Folders",
                 location: "Documents".into(),

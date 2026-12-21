@@ -1,5 +1,6 @@
 //! A bounded, read-only Argus document. DOM values are untrusted text.
 //! No scripts, forms, browser profile, frame or subresource requests.
+mod controls;
 mod guard;
 mod passage;
 use crate::{
@@ -156,6 +157,7 @@ pub(crate) struct Page {
     pub text: String,
     pub headings: Vec<(String, usize)>,
     pub links: Vec<Link>,
+    pub controls: Vec<controls::Control>,
 }
 impl Page {
     pub fn load(address: PageUrl, cancel: &Cancel) -> Result<Self> {
@@ -178,16 +180,19 @@ impl Page {
             text: String::new(),
             headings: vec![],
             links: vec![],
+            controls: vec![],
         };
         let mut reader = Reader {
             page,
             doc: &doc,
             remaining: 32000,
+            controls: controls::Index::default(),
             seen: Default::default(),
             base: None,
         };
         reader.walk(doc.root(), 0)?;
         let mut page = reader.page;
+        reader.controls.finish(&doc, &mut page);
         page.text.truncate(page.text.trim_end().len());
         if page.title.is_empty() {
             page.title = page
@@ -195,8 +200,17 @@ impl Page {
                 .first()
                 .map_or_else(|| page.address.host.clone(), |h| h.0.clone())
         }
-        page.flagged = flagged(&format!("{}\n{}", page.title, page.text));
-        if page.text.is_empty() && page.links.is_empty() {
+        page.flagged = flagged(&format!(
+            "{}\n{}\n{}",
+            page.title,
+            page.text,
+            page.controls
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+        if page.text.is_empty() && page.links.is_empty() && page.controls.is_empty() {
             return Err(
                 "No readable HTML. This site may need JavaScript in your usual browser.".into(),
             );
@@ -208,6 +222,7 @@ struct Reader<'a> {
     page: Page,
     doc: &'a Document,
     remaining: usize,
+    controls: controls::Index,
     seen: std::collections::HashSet<PageUrl>,
     // A base tag changes the meaning of relative URLs. An invalid base
     // disables them instead of guessing a different host or path.
@@ -275,12 +290,11 @@ impl Reader<'_> {
         {
             self.base = Some(self.page.address.resolve(href));
         }
-        if el.name.ns != Namespace::Html
-            || el.attr("hidden").is_some()
-            || el.attr("inert").is_some()
-            || el
-                .attr("aria-hidden")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        if el.name.ns != Namespace::Html || controls::hidden(el) {
+            return Ok(());
+        }
+        self.controls.record(id, el);
+        if controls::editable(el)
             || matches!(
                 tag,
                 "script"
@@ -372,6 +386,7 @@ impl Reader<'_> {
             if name.is_empty() {
                 name = clip(&target.url(), 100)
             }
+            self.controls.link(id, self.page.links.len());
             self.page.links.push(Link {
                 label: name,
                 target,

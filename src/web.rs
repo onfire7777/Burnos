@@ -96,6 +96,14 @@ pub(crate) struct Site {
     review: Option<String>,
 }
 impl Site {
+    pub fn from_reader(page: &PageUrl) -> Self {
+        Self {
+            url: page.url(),
+            label: page.host().to_owned(),
+            review: None,
+        }
+    }
+
     pub fn url(&self) -> &str {
         &self.url
     }

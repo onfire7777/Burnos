@@ -78,7 +78,11 @@ impl Painter {
             let y = 103. + 37. * i as f32;
             s.rect([EDGE, y - 18., 31., 25.], 7., [34, 53, 78], 255);
             let number = (first + i).to_string();
-            let size = if number.len() > 2 { 12. } else { 14. };
+            let size = match number.len() {
+                0..=2 => 14.,
+                3 => 12.,
+                _ => 10.,
+            };
             draw(
                 self.mono,
                 s,
@@ -361,14 +365,22 @@ impl Painter {
                 }
                 Some(s)
             }
-            View::Folders(page) | View::Apps(page) | View::Website(page) => {
+            View::Folders(page)
+            | View::Apps(page)
+            | View::Website(page)
+            | View::WebControls { page, .. } => {
+                let position = if let View::WebControls { position, .. } = &reply.view {
+                    *position
+                } else {
+                    page.first
+                };
                 let aside = if page.names.is_empty() {
                     "No matches".to_owned()
                 } else {
                     format!(
                         "{}–{} of {}",
-                        page.first,
-                        page.first + page.names.len() - 1,
+                        position,
+                        position + page.names.len() - 1,
                         page.total
                     )
                 };

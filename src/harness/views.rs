@@ -35,6 +35,10 @@ pub enum View {
     Folders(FolderPage),
     Apps(FolderPage),
     Website(FolderPage),
+    WebControls {
+        page: FolderPage,
+        position: usize,
+    },
     Tasks(TaskPage),
     Plan {
         page: TaskPage,

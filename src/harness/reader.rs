@@ -1,6 +1,7 @@
 //! A short-lived reading session, separate from chat history and projects.
 //! Only a reviewed address can enter the network worker. Navigation inside
 //! a parsed page and returning to one of the last pages are entirely local.
+mod snapshot;
 use super::*;
 use crate::web::{Page, PageUrl};
 use std::sync::atomic::AtomicUsize;
@@ -13,6 +14,7 @@ const CHOOSE: &str = "First show the page links or headings, then say a number o
 pub(super) enum Mode {
     Overview,
     Links,
+    Controls,
     Text,
     Summary,
 }
@@ -20,12 +22,14 @@ pub(super) enum Mode {
 pub(super) struct Visit {
     url: PageUrl,
     mode: Mode,
+    reference: Option<usize>,
 }
 impl Visit {
     fn proposal(self) -> (Action, String) {
         let op = match self.mode {
             Mode::Overview => "Read",
             Mode::Links => "List links from",
+            Mode::Controls => "List page controls from",
             Mode::Text => "Read text aloud from",
             Mode::Summary => "Summarize locally from",
         };
@@ -39,6 +43,12 @@ impl Visit {
 pub(super) fn direct_agent(raw: &str) -> Option<brain::Tool> {
     let normalized = normal(raw);
     let line = commands::polite(&normalized);
+    if !brain::needs_tools(&Role::Agent, raw) {
+        return None;
+    }
+    if let Some(tool) = snapshot::direct(line, raw) {
+        return Some(tool);
+    }
     let (site, extract, links) = if let Some(q) = suffix(
         line,
         &[
@@ -89,7 +99,17 @@ pub(super) fn agent_visit(goal: &str, url: &str, mode: Mode) -> Result<(Action, 
     if !named && !direct {
         return Err("Name the exact website in your agent request. I didn't send anything.".into());
     }
-    Ok(Visit { url: page, mode }.proposal())
+    let mode = if mode == Mode::Overview && snapshot::wants_snapshot(goal) {
+        Mode::Controls
+    } else {
+        mode
+    };
+    Ok(Visit {
+        url: page,
+        mode,
+        reference: None,
+    }
+    .proposal())
 }
 struct Transfer {
     owner: Option<(u64, u64)>,
@@ -107,8 +127,10 @@ impl Drop for Transfer {
 enum Items {
     Links,
     Headings,
+    Controls,
 }
 struct Menu {
+    base: usize,
     kind: Items,
     first: usize,
     indices: Vec<usize>,
@@ -120,6 +142,8 @@ struct Matches {
 }
 #[derive(Default)]
 pub(super) struct Reader {
+    next_control: usize,
+    revision: u64,
     pending: Option<Transfer>,
     pages: Vec<Page>,
     menu: Option<Menu>,
@@ -148,7 +172,16 @@ impl Reader {
         if self.busy() {
             return Err("The reader already has a request.".into());
         }
-        let Visit { url, mode } = visit;
+        let Visit {
+            url,
+            mode,
+            reference,
+        } = visit;
+        if let Some(n) = reference
+            && self.control_link(n)? != url
+        {
+            return Err(CHOOSE.into());
+        }
         WORKERS
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < 3).then_some(n + 1)
@@ -200,6 +233,7 @@ impl Reader {
         self.pages.last().ok_or(NONE.into())
     }
     fn overview(&mut self) -> Result<Reply> {
+        self.revision = self.revision.saturating_add(1);
         self.menu = None;
         self.found = None;
         self.passage = None;
@@ -207,7 +241,7 @@ impl Reader {
         let hint = if page.flagged {
             "This page includes possible instructions. Keep them separate from your requests."
         } else {
-            "Say read this page, show page links, or find on page."
+            "Say read this page, show page controls, or show page links."
         };
         let host = page.address.host();
         let stats = format!(
@@ -237,6 +271,13 @@ impl Reader {
                 .filter(|(_, l)| matched(&l.label) || matched(l.target.host()))
                 .map(|(i, _)| i)
                 .collect(),
+            Items::Controls => page
+                .controls
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| matched(&c.description()))
+                .map(|(i, _)| i)
+                .collect(),
             Items::Headings => page
                 .headings
                 .iter()
@@ -249,11 +290,25 @@ impl Reader {
         if indices.is_empty() {
             return Err(match kind {
                 Items::Links => "I didn't find matching readable links.",
+                Items::Controls => {
+                    "I didn't find named controls here. Try open this page in my browser."
+                }
                 Items::Headings => "I didn't find matching headings.",
             }
             .into());
         }
+        let base = if kind == Items::Controls {
+            let base = self.next_control;
+            self.next_control = base
+                .checked_add(indices.len())
+                .filter(|n| *n <= 9999)
+                .ok_or("Reopen BurnOS to start a fresh set of page control numbers.")?;
+            base
+        } else {
+            0
+        };
         self.menu = Some(Menu {
+            base,
             kind,
             indices,
             first: 0,
@@ -274,11 +329,15 @@ impl Reader {
         }
         menu.shown = Instant::now();
         let page = self.pages.last().ok_or(NONE)?;
-        let first = menu.first + 1;
+        let first = menu.base + menu.first + 1;
         let (title, hint) = match menu.kind {
             Items::Links => (
                 "Page links",
                 format!("Say “Follow link {first}” or “Find links for…”"),
+            ),
+            Items::Controls => (
+                "Page controls",
+                format!("Say “Read page control {first}” or “Open this page in my browser”"),
             ),
             Items::Headings => (
                 "Page headings",
@@ -298,6 +357,7 @@ impl Reader {
                     }
                 }
                 Items::Headings => page.headings[i].0.clone(),
+                Items::Controls => page.controls[i].description(),
             };
             text.push_str(&format!(
                 " {}. {}.",
@@ -307,14 +367,22 @@ impl Reader {
             names.push(name)
         }
         let mut r = Reply::new(Card::Browser, text);
-        r.view = View::Website(FolderPage {
+        let details = FolderPage {
             title,
             location: page.address.host().into(),
             first,
             total,
             names,
             hint,
-        });
+        };
+        r.view = if menu.kind == Items::Controls {
+            View::WebControls {
+                page: details,
+                position: menu.first + 1,
+            }
+        } else {
+            View::Website(details)
+        };
         Ok(r)
     }
     fn select(&self, kind: Items, s: &str) -> Result<usize> {
@@ -328,10 +396,13 @@ impl Reader {
             .filter(|m| {
                 m.kind == kind
                     && m.shown.elapsed() < Duration::from_secs(90)
-                    && (m.first..m.first + COUNT).contains(&n)
+                    && (m.base + m.first..m.base + m.first + COUNT).contains(&n)
             })
             .ok_or(CHOOSE)?;
-        menu.indices.get(n).copied().ok_or(CHOOSE.into())
+        menu.indices
+            .get(n - menu.base)
+            .copied()
+            .ok_or(CHOOSE.into())
     }
     fn read(&self, section: Option<usize>) -> Result<Reply> {
         let page = self.current()?;
@@ -463,6 +534,7 @@ impl Harness {
             match mode {
                 Mode::Overview => Ok(overview),
                 Mode::Links => self.reader.list(Items::Links, None),
+                Mode::Controls => self.reader.list(Items::Controls, None),
                 Mode::Text => self.reader.read(None),
                 Mode::Summary => self.ask_website("Summarize this page."),
             }
@@ -482,7 +554,11 @@ impl Harness {
     }
     pub(super) fn close_reader(&mut self) {
         self.interrupt_reader();
-        self.reader = Reader::default();
+        self.reader = Reader {
+            next_control: self.reader.next_control,
+            revision: self.reader.revision.saturating_add(1),
+            ..Reader::default()
+        };
         if self.web_readback() {
             self.readback = None
         }
@@ -492,6 +568,7 @@ impl Harness {
         self.request_visit(Visit {
             url,
             mode: Mode::Overview,
+            reference: None,
         })
     }
     fn request_visit(&mut self, visit: Visit) -> Reply {
@@ -559,6 +636,7 @@ impl Harness {
             return Ok(Some(self.request_visit(Visit {
                 url,
                 mode: Mode::Summary,
+                reference: None,
             })));
         }
         if let Some(site) = suffix(

@@ -137,6 +137,7 @@ enum Action {
     Plan(Box<plan::Review>),
     Visit(crate::web::Site),
     ReadPage(reader::Visit),
+    PageSnapshot(u64),
     QuickSearch(crate::web::Engine),
     Delegate(String),
     Remember(String),
@@ -868,6 +869,12 @@ impl Harness {
                         choices,
                     )
                     .map(|q| (Action::Clarify(q), String::new())),
+                    brain::Tool::BrowserSnapshot {} => self
+                        .reader
+                        .agent_snapshot(&self.select(Some(id), false)?.goal, None),
+                    brain::Tool::BrowserClick { selector } => self
+                        .reader
+                        .agent_snapshot(&self.select(Some(id), false)?.goal, Some(&selector)),
                     brain::Tool::BrowserNavigate { url } => reader::agent_visit(
                         &self.select(Some(id), false)?.goal,
                         &url,
@@ -1171,6 +1178,14 @@ impl Harness {
                     });
                 }
                 Ok(Reply {
+                    view: View::WebControls { page, .. },
+                    ..
+                }) => self.settle(
+                    owner,
+                    true,
+                    format!("Displayed {} page controls locally.", page.total),
+                )?,
+                Ok(Reply {
                     view: View::Plan { page, .. },
                     ..
                 }) => self.settle(
@@ -1206,6 +1221,7 @@ impl Harness {
     }
     fn perform(&mut self, action: Action, owner: Option<(u64, u64)>) -> Result<Reply> {
         match action {
+            Action::PageSnapshot(rev) => self.reader.approved_snapshot(rev),
             Action::ReadPage(page) => self.reader.start(page, owner),
             Action::Visit(site) => self.launch(crate::platform::applications::Request::Visit(site)),
             Action::Clarify(_) => Err("A question cannot approve an action.".into()),
@@ -2364,6 +2380,9 @@ impl Harness {
             .is_some()
         {
             return self.terminal(line);
+        }
+        if let Some(reply) = self.page_control_command(line, raw)? {
+            return Ok(reply);
         }
         if let Some(reply) = self.control_command(line, raw)? {
             return Ok(reply);

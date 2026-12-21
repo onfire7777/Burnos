@@ -297,13 +297,10 @@ impl Reader {
             }
             .into());
         }
+        // Allocate numbers only as entries are shown. A page with 200
+        // links shouldn't force the next voice command into the hundreds.
         let base = if kind == Items::Controls {
-            let base = self.next_control;
-            self.next_control = base
-                .checked_add(indices.len())
-                .filter(|n| *n <= 9999)
-                .ok_or("Reopen BurnOS to start a fresh set of page control numbers.")?;
-            base
+            self.next_control
         } else {
             0
         };
@@ -326,6 +323,14 @@ impl Reader {
             Some(true) => menu.first += COUNT,
             Some(false) => menu.first = menu.first.saturating_sub(COUNT),
             None => {}
+        }
+        if menu.kind == Items::Controls {
+            let end = menu.base + (menu.first + COUNT).min(total);
+            if end > 9999 {
+                self.menu = None;
+                return Err("Reopen BurnOS to start a fresh set of page control numbers.".into());
+            }
+            self.next_control = self.next_control.max(end);
         }
         menu.shown = Instant::now();
         let page = self.pages.last().ok_or(NONE)?;

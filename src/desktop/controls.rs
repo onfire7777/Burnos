@@ -295,6 +295,7 @@ impl Desktop {
         let mut observed_labels = None;
         match &command {
             Command::Point(_) => return Err("Say show grid first.".into()),
+            Command::Shortcut(op) => self.check_shortcut(*op, &target)?,
             Command::Type(text) => {
                 if !target.editable {
                     return Err("Choose an editable text field first.".into());

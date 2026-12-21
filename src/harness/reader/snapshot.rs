@@ -121,6 +121,31 @@ impl Harness {
                 reference: None,
             })));
         }
+        // Resolve names only against links parsed from the current, immutable
+        // page. Ambiguous or partial names need a numbered choice. Review
+        // always displays the actual destination, never a page-authored label.
+        if let Some(name) = suffix(
+            line,
+            &[
+                "follow the link called ",
+                "follow link called ",
+                "open the page link called ",
+                "follow the page link ",
+            ],
+        ) {
+            let page = self.reader.current()?;
+            let mut targets = page
+                .controls
+                .iter()
+                .filter(|c| normal(&c.label) == name)
+                .filter_map(|c| c.link.and_then(|i| page.links.get(i)));
+            if let Some(target) = targets.next()
+                && targets.next().is_none()
+            {
+                return Ok(Some(self.request_page(target.target.clone())));
+            }
+            return self.reader.list(Items::Controls, Some(name)).map(Some);
+        }
         let r = if list_request(line) {
             self.reader.list(Items::Controls, None)?
         } else if let Some(filter) = suffix(
@@ -250,6 +275,38 @@ mod tests {
         assert!(r.text.contains("example.org/Guide"));
         h.hear("Cancel");
         assert!(h.profile().jobs.is_empty() && h.profile().history.is_empty() && !h.busy());
+        drop(h);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn names_offer_reviews_and_only_visible_controls_consume_numbers() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false),
+        )?;
+        let html = (0..90)
+            .map(|i| format!("<a href='/part-{i}'>Docs</a>"))
+            .collect::<String>();
+        h.reader
+            .visit(Page::parse(PageUrl::spoken("example.org")?, &html)?)?;
+        let multiple = h.hear("Follow the link called docs");
+        assert!(matches!(multiple.view, View::WebControls { .. }));
+        assert!(h.pending.is_none());
+        h.reader.visit(page()?)?;
+        let r = h.hear("Show page controls");
+        assert!(r.text.contains("5. Link"), "{r:?}");
+        let r = h.hear("Follow the link called last item.");
+        assert!(
+            r.card == Card::Approval && r.text.contains("/Last"),
+            "{r:?}"
+        );
+        h.hear("Cancel");
+        assert!(h.profile().history.is_empty());
         drop(h);
         std::fs::remove_dir_all(dir)?;
         Ok(())

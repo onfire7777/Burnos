@@ -4,7 +4,7 @@ mod common;
 
 use burnos::{
     Result,
-    desktop::{Backend, Command, Controls, Desktop, Proposal, Target},
+    desktop::{Backend, Command, Controls, Desktop, Proposal, Shortcut, Target},
     harness::{Card, Harness, Reply, View},
 };
 use common::{ProfileDir, approval};
@@ -14,12 +14,17 @@ use std::{cell::RefCell, rc::Rc};
 struct Window {
     focus: usize,
     secure: bool,
+    browser: bool,
+    shortcuts: Vec<Shortcut>,
     labels_read: usize,
     presses: Vec<usize>,
     inserted: Vec<String>,
 }
 struct Fixture(Rc<RefCell<Window>>);
 impl Backend for Fixture {
+    fn browser(&self, pid: i32) -> bool {
+        pid == 17 && self.0.borrow().browser
+    }
     fn focus(&mut self) -> Result<Target> {
         let window = self.0.borrow();
         Ok(Target {
@@ -50,6 +55,7 @@ impl Backend for Fixture {
                 );
             }
             Command::Type(text) => w.inserted.push(text.clone()),
+            Command::Shortcut(op) => w.shortcuts.push(*op),
             _ => panic!("Unexpected action {proposal:?}"),
         }
         Ok("Applied.".into())
@@ -182,5 +188,70 @@ fn review_includes_the_literal_end_of_long_text() -> Result<()> {
     assert_eq!(h.hear(&approval(&r)).card, Card::Desktop);
     assert_eq!(w.borrow().inserted, [text]);
     assert!(h.profile().history.is_empty());
+    Ok(())
+}
+
+#[test]
+fn browser_shortcuts_recheck_the_front_app_and_leave_the_desktop_alone_on_failure() -> Result<()> {
+    let dir = ProfileDir::fresh("browser-shortcuts")?;
+    let w = Rc::new(RefCell::new(Window::default()));
+    let mut h = open(&dir, &w)?;
+    for request in [
+        "New tab",
+        "Find on this page",
+        "Go back",
+        "Go forward",
+        "Reload this page",
+    ] {
+        assert_eq!(h.hear(request).card, Card::Error, "{request}");
+    }
+    assert!(w.borrow().shortcuts.is_empty());
+    w.borrow_mut().browser = true;
+    assert_eq!(h.hear("Open a new tab").card, Card::Desktop);
+    assert_eq!(h.hear("Open the find bar").card, Card::Desktop);
+    let r = h.hear("Go back in the browser");
+    assert_eq!(r.card, Card::Approval);
+    w.borrow_mut().browser = false;
+    assert_eq!(h.hear(&approval(&r)).card, Card::Error);
+    w.borrow_mut().browser = true;
+    let r = h.hear("Reload this page");
+    w.borrow_mut().focus += 1;
+    assert_eq!(h.hear(&approval(&r)).card, Card::Error);
+    let r = h.hear("Go forward");
+    assert_eq!(h.hear(&approval(&r)).card, Card::Desktop);
+    w.borrow_mut().secure = true;
+    assert_eq!(h.hear("Open a new browser tab").card, Card::Error);
+    w.borrow_mut().secure = false;
+    w.borrow_mut().browser = false;
+    let r = h.hear("Undo typing");
+    assert_eq!(h.hear(&approval(&r)).card, Card::Desktop);
+    assert_eq!(
+        w.borrow().shortcuts,
+        [
+            Shortcut::NewTab,
+            Shortcut::Find,
+            Shortcut::Forward,
+            Shortcut::Undo
+        ]
+    );
+    assert!(h.profile().history.is_empty());
+    Ok(())
+}
+
+#[test]
+fn agent_shortcut_uses_a_review_even_when_direct_speech_can_run_it() -> Result<()> {
+    let dir = ProfileDir::fresh("browser-agent")?;
+    let w = Rc::new(RefCell::new(Window {
+        browser: true,
+        ..Default::default()
+    }));
+    let mut h = open(&dir, &w)?;
+    let r = h.hear("Start an agent to open a new tab");
+    assert_eq!(r.card, Card::Task, "{r:?}");
+    let prompt = h.poll().expect("local action proposal");
+    assert!(prompt.text.contains("new browser tab"), "{prompt:?}");
+    assert!(w.borrow().shortcuts.is_empty());
+    h.hear(&approval(&prompt));
+    assert_eq!(w.borrow().shortcuts, [Shortcut::NewTab]);
     Ok(())
 }

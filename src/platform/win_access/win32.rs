@@ -1,12 +1,12 @@
 //! Win32 checks independent of an app's UIA provider. All messages have an
 //! explicit recipient. Never change the foreground, keyboard state or clipboard.
 use super::policy::{Ticket, expected_caret, fits, native_edit};
-use crate::Result;
+use crate::{Result, desktop::Shortcut};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME, HWND},
     System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     UI::{
-        Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL},
+        Controls::{EM_CANUNDO, EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL},
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
     },
@@ -30,6 +30,29 @@ pub(super) struct Foreground {
     pub pid: i32,
     thread: u32,
     created: u64,
+}
+
+pub(super) fn browser(pid: i32) -> bool {
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    let mut buffer = [0u16; 1024];
+    let mut n = buffer.len() as u32;
+    // SAFETY: Query-only access, a live writable UTF-16 buffer and a
+    // length in code units. Always release the handle after the query.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut n);
+        CloseHandle(handle);
+        ok != 0
+            && (n as usize) <= buffer.len()
+            && String::from_utf16(&buffer[..n as usize])
+                .is_ok_and(|s| crate::desktop::shortcut::known_exe(&s))
+    }
 }
 
 fn process_start(pid: u32) -> Result<u64> {
@@ -124,6 +147,60 @@ impl Foreground {
             )
         };
         (ok != 0).then_some(result)
+    }
+
+    pub fn shortcut(&self, shortcut: Shortcut, ticket: &Ticket) -> Result<String> {
+        use windows_sys::Win32::System::SystemServices::{
+            APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD, APPCOMMAND_BROWSER_REFRESH,
+            APPCOMMAND_FIND,
+        };
+        let app_command = match shortcut {
+            Shortcut::NewTab => return Err("Use the browser's new-tab control.".into()),
+            Shortcut::Undo => {
+                if self.edit()? != Edit::Writable
+                    || self.message(EM_CANUNDO, 0, 0).is_none_or(|n| n == 0)
+                {
+                    return Err("The focused native field has no available undo.".into());
+                }
+                self.check()?;
+                if !ticket.start() {
+                    return Err(CHANGED.into());
+                }
+                if self.message(WM_UNDO, 0, 0).is_none_or(|n| n == 0) {
+                    return Err(UNKNOWN.into());
+                }
+                return Ok("The field confirmed undo.".into());
+            }
+            Shortcut::Find => APPCOMMAND_FIND,
+            Shortcut::Back => APPCOMMAND_BROWSER_BACKWARD,
+            Shortcut::Forward => APPCOMMAND_BROWSER_FORWARD,
+            Shortcut::Reload => APPCOMMAND_BROWSER_REFRESH,
+        };
+        if !browser(self.pid) {
+            return Err(CHANGED.into());
+        }
+        self.check()?;
+        if !ticket.start() {
+            return Err(CHANGED.into());
+        }
+        let mut handled = 0;
+        // SAFETY: One documented app command to the verified window. The
+        // low word contains no modifier keys. No global keyboard events.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                self.window,
+                WM_APPCOMMAND,
+                self.focus as usize,
+                (app_command as isize) << 16,
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT | SMTO_BLOCK,
+                180,
+                &mut handled,
+            )
+        };
+        if sent == 0 || handled == 0 {
+            return Err(UNKNOWN.into());
+        }
+        Ok("Sent the browser shortcut.".into())
     }
 
     pub fn edit(&self) -> Result<Edit> {

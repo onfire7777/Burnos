@@ -50,6 +50,12 @@ A unique installed name or a known alias opens directly. Partial matches present
 
 The [voice parser](../../src/harness/browser.rs) and [destination builder](../../src/web.rs) run locally. Their output goes to the operating system’s browser handler. Your browser and the site can log visits and search terms. BurnOS reports when the OS accepts the visit. It cannot infer a loaded page or a search answer from that acknowledgment. The routing check substitutes a local receiver and sends no queries.
 
+## Browser shortcuts
+
+With a recognized browser in front, say **“Open a new tab”** or **“Open the find bar.”** To navigate, say “Go back,” “Go forward” or “Reload this page” and review the destination window. “Go back a page” stays with BurnOS’s readback controls. “Undo typing” requires a review and an editable field. Agent requests always require review, including new tabs and Find.
+
+The [shortcut parser](../../src/desktop/shortcut.rs) follows the browser-specific commands in [Freefall](https://github.com/walidboulanouar/freefall/blob/67d375713405aab12cea4bc5eadab121d822af71/src/freefall/instant.py#L76-L100). BurnOS rechecks the foreground target and browser identity at dispatch. macOS addresses the shortcut to the target process. Windows uses [application commands](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-appcommand), a uniquely named new-tab button in browser chrome and native edit controls for undo. A browser can ignore a shortcut or expose no matching button. Dispatch alone does not verify the resulting page.
+
 ## Screen guidance and quiet answers
 
 Say **“Number the buttons”**, **“Highlight Save”** or **“Point to the search button”**. Where the app provides bounds, BurnOS draws the matching numbers on the controls for eight seconds. **“Clear highlights”** dismisses them. A missing rectangle skips its tag and leaves the other numbers intact. The outlines pass mouse input through to the app. They are a snapshot, so a moving control can leave an outline behind. A click still uses a fresh identity check.
@@ -114,6 +120,8 @@ The [upstream browser trait](https://github.com/yungSNAT/reformed-agent/blob/55c
 Say **“Show page controls on www dot iana dot org.”** Review the address. BurnOS reads up to four controls at a time. “Show controls” on its own always means the foreground desktop window. “Show page controls” means the current document in the reader.
 
 <img src="../assets/page-controls.png" width="388" alt="Page controls showing a link, search field, checked checkbox and disabled button in a sample document">
+
+**“Follow the link called Domain Names”** reviews the exact address when one link matches on the open page. Partial or ambiguous names bring up a list to choose from. Controls only receive numbers when you reach their card.
 
 The [Obscura snapshot](https://github.com/h4ckf0r0day/obscura/blob/0f9348591242e319a7c08f20ac55f96d58a403dc/crates/obscura-mcp/src/lib.rs#L1092-L1126) and [its stale reference tests](https://github.com/h4ckf0r0day/obscura/blob/0f9348591242e319a7c08f20ac55f96d58a403dc/crates/obscura-mcp/src/lib.rs#L2872-L2889) informed the [BurnOS controller](../../src/harness/reader/snapshot.rs). Each new control list gets fresh numbers. A number must be on the current card, within 90 seconds, and still point to the same page when you confirm. Opening a new page, going back or closing the reader invalidates the list. Only the reviewed address goes to the network worker.
 

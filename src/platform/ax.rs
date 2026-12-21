@@ -299,6 +299,19 @@ fn checked_control<T>(
     Ok(b)
 }
 impl Backend for Native {
+    fn browser(&self, pid: i32) -> bool {
+        use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+        // SAFETY: Public AppKit methods, querying the just-observed PID only.
+        // A web page, tab title or window title never identifies a browser.
+        unsafe {
+            let app: Option<Retained<AnyObject>> = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier:pid];
+            let Some(app) = app else {
+                return false;
+            };
+            let bundle: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
+            bundle.is_some_and(|b| crate::desktop::shortcut::known_bundle(&b.to_string()))
+        }
+    }
     fn focus(&mut self) -> Result<Target> {
         if !trusted() {
             return Err("Allow BurnOS in System Settings, Privacy & Security, Accessibility. Then ask again.".into());
@@ -469,6 +482,18 @@ impl Backend for Native {
                         },
                         0,
                     ),
+                    Command::Shortcut(shortcut) => {
+                        use crate::desktop::Shortcut;
+                        let code = match shortcut {
+                            Shortcut::NewTab => 17,
+                            Shortcut::Find => 3,
+                            Shortcut::Back => 33,
+                            Shortcut::Forward => 30,
+                            Shortcut::Reload => 15,
+                            Shortcut::Undo => 6,
+                        };
+                        (code, 1 << 20)
+                    }
                     Command::SwitchTab(forward) => {
                         (48, 1 << 18 | if *forward { 0 } else { 1 << 17 })
                     }

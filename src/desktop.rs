@@ -2,8 +2,10 @@
 use crate::{Result, tools::clip};
 mod controls;
 mod grid;
+pub(crate) mod shortcut;
 pub use controls::{Controls, Resolution};
 pub use grid::{Button, Grid, Point};
+pub use shortcut::Shortcut;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub pid: i32,
@@ -14,6 +16,7 @@ pub struct Target {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
+    Shortcut(Shortcut),
     Scroll(i32),
     SwitchTab(bool),
     Zoom(bool),
@@ -24,6 +27,9 @@ pub enum Command {
 }
 impl Command {
     pub fn parse(s: &str, raw: &str) -> Option<Self> {
+        if let Some(shortcut) = Shortcut::parse(s) {
+            return Some(Self::Shortcut(shortcut));
+        }
         Some(match s {
             "scroll up" => Self::Scroll(5),
             "scroll down" => Self::Scroll(-5),
@@ -79,7 +85,10 @@ impl Proposal {
     pub fn needs_review(&self) -> bool {
         !matches!(
             self.command,
-            Command::Scroll(_) | Command::SwitchTab(_) | Command::Zoom(_)
+            Command::Scroll(_)
+                | Command::SwitchTab(_)
+                | Command::Zoom(_)
+                | Command::Shortcut(Shortcut::Find | Shortcut::NewTab)
         )
     }
     pub fn summary(&self) -> String {
@@ -97,6 +106,7 @@ impl Proposal {
                     format!("Click “{t}”")
                 }
             }
+            Command::Shortcut(s) => s.review().to_owned(),
             Command::Press(t) => format!("Press {t}"),
             Command::Point(p) => format!(
                 "{} the center of square {} at {}, {}",
@@ -140,6 +150,9 @@ pub(crate) const SELECTION_MAX: usize = 2048;
 pub(crate) const SELECT_TEXT: &str =
     "Highlight one short passage in the front app, then say read my selection.";
 pub trait Backend {
+    fn browser(&self, _pid: i32) -> bool {
+        false
+    }
     fn selected_text(&mut self, _target: &Target) -> Result<String> {
         Err(SELECT_TEXT.into())
     }
@@ -224,6 +237,16 @@ impl Desktop {
             }
         }
     }
+    fn check_shortcut(&self, op: Shortcut, target: &Target) -> Result<()> {
+        if op == Shortcut::Undo {
+            if !target.editable {
+                return Err("Focus an editable field to undo typing.".into());
+            }
+        } else if !self.backend.browser(target.pid) {
+            return Err("Focus a supported browser window first.".into());
+        }
+        Ok(())
+    }
     pub fn perform(&mut self, p: &Proposal) -> Result<String> {
         if self.generation != p.generation {
             return Err("That review is no longer current.".into());
@@ -239,6 +262,9 @@ impl Desktop {
         }
         if self.backend.focus()? != p.target {
             return Err("Focus changed. No input sent.".into());
+        }
+        if let Command::Shortcut(op) = p.command {
+            self.check_shortcut(op, &p.target)?;
         }
         self.backend.dispatch(p)
     }

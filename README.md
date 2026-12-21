@@ -29,6 +29,7 @@ Open a packaged build, allow microphone access and say **“I’m ready.”** Yo
 | “Show controls” · “Click control two” | [Choose a button by voice](docs/v2/DESKTOP.md). Review the exact match in the current window. |
 | “Open Discord” · “Show apps” | [Open an installed app](docs/v2/DESKTOP.md#open-an-app) by name or choose from the orb. |
 | “Add to my plan count the files” · “Work on item one” | [Organize a project by voice](docs/v2/TASKS.md#make-a-plan-by-voice), review the local agent launch, then ask for the result. |
+| “Open a new tab” · “Find on this page” | Use [browser shortcuts](docs/v2/DESKTOP.md#browser-shortcuts) in the foreground browser. |
 | “Show page controls on www dot iana dot org” · “Read page control one” | [Inspect the static page](docs/v2/DESKTOP.md#page-controls) and follow an enabled link after reviewing the address. |
 | “Browse Documents” · “Use folder one” | [Choose a project](docs/v2/PROJECTS.md) by voice. Switch back with “Use private workspace”. |
 | “Open a terminal” · “List files” | Start a workspace session. Review a supported process before launching it. |

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     Result,
-    desktop::{Command, Proposal, Target},
+    desktop::{Command, Proposal, Shortcut, Target},
     tools::normal,
 };
 use std::{
@@ -288,6 +288,10 @@ impl Session {
     }
 
     fn tree(&self, b: &Binding, ticket: &Ticket) -> Result<Vec<Control>> {
+        self.scan(b, ticket, false)
+    }
+
+    fn scan(&self, b: &Binding, ticket: &Ticket, browser_chrome: bool) -> Result<Vec<Control>> {
         let mut parents = VecDeque::from([b.window.clone()]);
         let mut remaining = MAX_NODES;
         let mut controls = vec![];
@@ -320,6 +324,10 @@ impl Session {
                         continue;
                     }
                     let role = node.CachedControlType()?;
+                    if browser_chrome && role == UIA_DocumentControlTypeId {
+                        // Never use a web page's own button as the browser toolbar.
+                        continue;
+                    }
                     if !node.CachedIsOffscreen()?.as_bool()
                         && let Some(action) = action_for(&node, role)?
                         && let Some(label) = label(&node, b.os.pid)?
@@ -462,6 +470,14 @@ impl Session {
         let t = &proposal.target;
         let b = self.bound(t)?;
         let answer = match &proposal.command {
+            Command::Shortcut(Shortcut::NewTab) => self.new_tab(b, ticket)?,
+            Command::Shortcut(op) => {
+                if *op == Shortcut::Undo && b.editor != Editor::Native {
+                    return Err("Undo requires a focused native text field.".into());
+                }
+                self.verify(t, ticket)?;
+                b.os.shortcut(*op, ticket)?
+            }
             Command::Point(p) => self.click_at(t, *p, ticket)?,
             Command::Click(name) => {
                 let previous = self.controls.as_deref().ok_or(STALE)?;
@@ -537,6 +553,46 @@ impl Session {
             self.clear();
         }
         Ok(answer)
+    }
+
+    fn new_tab(&self, b: &Binding, ticket: &Ticket) -> Result<String> {
+        if !super::win32::browser(b.os.pid) {
+            return Err(CHANGED.into());
+        }
+        let missing = "I couldn't identify one new-tab button in the browser toolbar.";
+        let controls = self.scan(b, ticket, true)?;
+        let mut matched = None;
+        for control in &controls {
+            if control.role != UIA_ButtonControlTypeId
+                || control.action != Action::Invoke
+                || !matches!(
+                    normal(&control.label).as_str(),
+                    "new tab" | "open a new tab" | "new tab (ctrl+t)" | "open new tab"
+                )
+            {
+                continue;
+            }
+            let (path, protected) = self.path(&control.node, &b.window, b.os.pid, ticket)?;
+            if protected {
+                continue;
+            }
+            let mut toolbar = false;
+            for element in path {
+                // SAFETY: same-apartment checked ancestor of the retained button.
+                let role = unsafe { element.CurrentControlType()? };
+                if role == UIA_DocumentControlTypeId {
+                    return Err(CHANGED.into());
+                }
+                toolbar |= matches!(
+                    role,
+                    UIA_ToolBarControlTypeId | UIA_TabControlTypeId | UIA_TitleBarControlTypeId
+                );
+            }
+            if toolbar && matched.replace(control).is_some() {
+                return Err(missing.into());
+            }
+        }
+        self.act(b, matched.ok_or(missing)?, ticket)
     }
 
     fn act(&self, b: &Binding, control: &Control, ticket: &Ticket) -> Result<String> {

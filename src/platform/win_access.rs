@@ -133,6 +133,9 @@ impl Native {
 }
 
 impl Backend for Native {
+    fn browser(&self, pid: i32) -> bool {
+        win32::browser(pid)
+    }
     fn focus(&mut self) -> Result<Target> {
         self.call(Session::focus)
     }

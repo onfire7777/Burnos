@@ -21,6 +21,9 @@ pub(super) struct Flight {
 fn launch_goal(goal: &str) -> Option<(String, Option<Inspect>)> {
     let line = normal(goal);
     let (command, inspect) = controls::split(commands::polite(&line));
+    if crate::desktop::Shortcut::parse(command).is_some() {
+        return None;
+    }
     let app = applications::open_request(command)?;
     if app.is_empty()
         || app.contains('.')
@@ -101,7 +104,10 @@ pub(super) fn direct_agent(goal: &str) -> Option<Tool> {
                     },
                     capture_after,
                 },
-                Command::Click(_) | Command::Zoom(_) | Command::SwitchTab(_) => {
+                Command::Click(_)
+                | Command::Zoom(_)
+                | Command::SwitchTab(_)
+                | Command::Shortcut(_) => {
                     return Some(Tool::Desktop {
                         action: plain.to_string(),
                     });

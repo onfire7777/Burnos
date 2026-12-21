@@ -706,10 +706,8 @@ fn replay_stop_through_live_segmentation() -> Result<()> {
 #[test]
 fn replacing_a_caption_erases_the_old_edges() -> Result<()> {
     use burnos::{harness::Reply, store::Profile, ui::Painter};
-    let profile = Profile {
-        size: 320,
-        ..Profile::default()
-    };
+    let mut profile = Profile::default();
+    profile.size = 320;
     let mut used = Painter::new()?;
     let mut fresh = Painter::new()?;
     let first = Reply::silent(Card::Caption, "The example file was saved.");

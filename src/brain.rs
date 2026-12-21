@@ -4,6 +4,7 @@ mod dispatch;
 pub(crate) mod evidence;
 mod hosted;
 mod opening;
+mod reformed;
 mod style;
 pub(crate) use hosted::remote;
 pub use style::Style;
@@ -518,14 +519,7 @@ pub enum Tool {
 }
 impl Tool {
     pub fn parse(raw: &str) -> Result<Self> {
-        let raw = raw.trim();
-        let json = raw
-            .strip_prefix("```json")
-            .or_else(|| raw.strip_prefix("```"))
-            .and_then(|s| s.strip_suffix("```"))
-            .unwrap_or(raw)
-            .trim();
-        serde_json::from_str(json).map_err(|_| "Invalid tool request. Nothing was run.".into())
+        reformed::parse(raw)
     }
     fn read_only(&self) -> bool {
         matches!(
@@ -933,10 +927,10 @@ fn work(
             style.late_address(&mut pending, &req.history);
             return Ok(Outcome::Spoken(answer, style, cited));
         }
-        if explaining && (answer.starts_with('{') || answer.starts_with("```")) {
+        if explaining && reformed::is_call(&answer) {
             return Err("I couldn't explain that result. Say read task and its number.".into());
         }
-        if !tools || !(answer.starts_with('{') || answer.starts_with("```")) {
+        if !tools || !reformed::is_call(&answer) {
             if crate::store::copied_request(&req.job.goal, &answer) {
                 return Err(
                     "The agent returned the request without completing it. No action was taken."

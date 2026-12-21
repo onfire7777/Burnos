@@ -65,7 +65,7 @@ impl Ledger {
         } else {
             format!("{desc} failed")
         });
-        if self.consecutive_errors >= 2 {
+        if super::reformed::stop_after_failures(self.consecutive_errors, !ok) {
             return Err(format!("Two reads failed in a row. {}", excerpt(&text, 240)).into());
         }
         self.entries.push((desc, ok, text));

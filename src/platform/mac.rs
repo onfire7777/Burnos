@@ -9,15 +9,8 @@ use objc2::{
 use objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString};
 use std::{ffi::c_void, ptr::null, time::Duration};
 type Handle = *const c_void;
-#[repr(C)]
-struct CGImage {
-    private: [u8; 0],
-}
-// SAFETY: the OS exposes CGImageRef as a pointer to an opaque CGImage.
-unsafe impl objc2::encode::RefEncode for CGImage {
-    const ENCODING_REF: objc2::encode::Encoding =
-        objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGImage", &[]));
-}
+#[link(name = "QuartzCore", kind = "framework")]
+unsafe extern "C" {}
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -62,7 +55,7 @@ impl Drop for Owned {
 pub struct Window {
     app: Retained<Obj>,
     panel: Retained<Obj>,
-    view: Retained<Obj>,
+    layer: Retained<Obj>,
     mode: Retained<NSString>,
     space: Owned,
     center: NSPoint,
@@ -102,14 +95,16 @@ impl Window {
             let _: () = msg_send![&*panel,setCollectionBehavior:(1usize|256)];
             let clear: *mut Obj = msg_send![class!(NSColor), clearColor];
             let _: () = msg_send![&*panel,setBackgroundColor:clear];
-            let view: Retained<Obj> = msg_send![class!(NSImageView), new];
-            let _: () = msg_send![&*view,setImageScaling:2usize];
+            let view: Retained<Obj> = msg_send![class!(NSView), new];
+            let layer: Retained<Obj> = msg_send![class!(CALayer), layer];
+            let _: () = msg_send![&*view,setLayer:&*layer];
+            let _: () = msg_send![&*view,setWantsLayer:true];
             let _: () = msg_send![&*panel,setContentView:&*view];
             let mode = NSString::from_str("kCFRunLoopDefaultMode");
             Ok(Self {
                 app,
                 panel,
-                view,
+                layer,
                 mode,
                 area,
                 space: Owned::new(CGColorSpaceCreateDeviceRGB())?,
@@ -155,7 +150,7 @@ impl Window {
             frame.h as f64 / frame.scale as f64,
         );
         // SAFETY: CFDataCreate copies exactly four consecutive bytes per BGRA pixel.
-        // The CGImage retains provider and color space, NSImage retains the CGImage.
+        // The CGImage retains provider and color space, CALayer retains its CGImage contents.
         autoreleasepool(|_| unsafe {
             if !self.displayed || self.top != top {
                 let _: () = msg_send![&*self.panel,setLevel:if top {3isize}else{0isize}];
@@ -184,10 +179,11 @@ impl Window {
                 false,
                 0,
             ))?;
-            let native: Allocated<Obj> = msg_send![class!(NSImage), alloc];
-            let native: Retained<Obj> =
-                msg_send![native,initWithCGImage:image.0.cast::<CGImage>(), size:size];
-            let _: () = msg_send![&*self.view,setImage:&*native];
+            let _: () = msg_send![class!(CATransaction), begin];
+            let _: () = msg_send![class!(CATransaction),setDisableActions:true];
+            let _: () = msg_send![&*self.layer,setContentsScale:frame.scale as f64];
+            let _: () = msg_send![&*self.layer,setContents:image.0.cast::<Obj>()];
+            let _: () = msg_send![class!(CATransaction), commit];
             if !self.displayed {
                 let _: () = msg_send![&*self.panel, orderFrontRegardless];
                 self.displayed = true;

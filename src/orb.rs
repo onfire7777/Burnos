@@ -71,10 +71,17 @@ impl Orb {
     }
     fn radial(&mut self, n: usize, x: f32, y: f32, r: f32, shader: impl Fn(f32) -> Pixel) {
         let lut: [Pixel; 512] = std::array::from_fn(|i| shader((i as f32 / 511.).sqrt()));
+        // Centered, additive layers share the same four quadrants. The
+        // caller mirrors the accumulated quadrant before the moving lights.
+        let end = if x == n as f32 * 0.5 && y == x {
+            n.div_ceil(2)
+        } else {
+            n
+        };
         let left = (x - r) as usize;
-        let right = ((x + r).ceil() as usize).min(n);
+        let right = ((x + r).ceil() as usize).min(end);
         let scale = 511. / (r * r);
-        for row in (y - r) as usize..((y + r).ceil() as usize).min(n) {
+        for row in (y - r) as usize..((y + r).ceil() as usize).min(end) {
             let dy = (row as f32 + 0.5 - y).powi(2);
             for (i, px) in self.pixels[row * n + left..row * n + right]
                 .iter_mut()
@@ -148,19 +155,6 @@ impl Orb {
             glow,
             0.24 + 0.10 * pulse + 0.18 * mic + 0.24 * v,
         );
-        for i in 0..5 {
-            let j = i as f32;
-            let angle = (p + self.spin) * (0.6 + 0.12 * j) + TAU * j / 5.;
-            let d = u * (0.30 + 0.05 * (p * 1.3 + j).sin() + 0.12 * mic);
-            self.glow(
-                n,
-                c + d * angle.cos(),
-                c + d * angle.sin() * 0.55,
-                u * (0.22 + 0.04 * (p * 2.1 + j * 0.7).sin()),
-                if i % 2 == 0 { glow } else { aura },
-                0.13 + 0.05 * shimmer,
-            );
-        }
         self.glow(n, c, c, 1.9 * r, glow, 0.30 + 0.12 * shimmer + 0.30 * v);
         let center = mix(
             mix([255.; 3], [214., 234., 255.], self.say),
@@ -193,7 +187,31 @@ impl Orb {
         };
         if mic <= 0.01 {
             self.radial(n, c, c, r, core);
-        } else {
+        }
+        for y in 0..n.div_ceil(2) {
+            let row = &mut self.pixels[y * n..(y + 1) * n];
+            let (left, right) = row.split_at_mut(n.div_ceil(2));
+            for (l, r) in left.iter().zip(right.iter_mut().rev()) {
+                *r = *l
+            }
+        }
+        for y in 0..n / 2 {
+            self.pixels.copy_within(y * n..(y + 1) * n, (n - 1 - y) * n);
+        }
+        for i in 0..5 {
+            let j = i as f32;
+            let angle = (p + self.spin) * (0.6 + 0.12 * j) + TAU * j / 5.;
+            let d = u * (0.30 + 0.05 * (p * 1.3 + j).sin() + 0.12 * mic);
+            self.glow(
+                n,
+                c + d * angle.cos(),
+                c + d * angle.sin() * 0.55,
+                u * (0.22 + 0.04 * (p * 2.1 + j * 0.7).sin()),
+                if i % 2 == 0 { glow } else { aura },
+                0.13 + 0.05 * shimmer,
+            );
+        }
+        if mic > 0.01 {
             // Intersect the original 3/5/7-lobe path with the fading core.
             let mut path = [(0., 0.); 128];
             for (i, pt) in path.iter_mut().enumerate() {
@@ -221,7 +239,7 @@ impl Orb {
                     prev = (x1, y1);
                 }
                 xs[..count].sort_unstable_by(f32::total_cmp);
-                for pair in xs[..count].chunks_exact(2) {
+                for pair in xs[..count].as_chunks::<2>().0 {
                     for x in pair[0].round() as usize..(pair[1].round() as usize).min(n) {
                         let d = ((x as f32 + 0.5 - c).powi(2) + (y - c).powi(2)).sqrt() / r;
                         if d <= 1. {
@@ -242,7 +260,11 @@ impl Orb {
             for (i, px) in self.pixels.iter_mut().enumerate() {
                 let x = (i % n) as f32 + 0.5 - c;
                 let y = (i / n) as f32 + 0.5 - c;
-                let d = (x * x + y * y).sqrt();
+                let d2 = x * x + y * y;
+                if d2 < (0.44 * u).powi(2) || d2 > (0.88 * c).powi(2) {
+                    continue;
+                }
+                let d = d2.sqrt();
                 let gap = (d - u * (0.5 + 0.05 * v)).abs();
                 if v > 0.01 && gap < u * 0.05 {
                     blend(

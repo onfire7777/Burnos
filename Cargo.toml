@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["."]
+exclude = ["vendor/argus-html", "vendor/argus-dom"]
 
 [package]
 name = "burnos"
@@ -13,6 +13,9 @@ default-run = "burnos"
 publish = false
 
 [dependencies]
+argus-dom = { path = "vendor/argus-dom" }
+argus-html = { path = "vendor/argus-html" }
+iri-string = "=0.7.16"
 rayon = "1.12"
 loqui-g2p = "=0.4.0"
 capta = "0.2.0"

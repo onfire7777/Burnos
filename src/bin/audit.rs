@@ -15,15 +15,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 // Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
 // accept a new manifest automatically. The tool has no update or bypass switch.
-const LOCK: &str = "1ff6befe2974cf42f8f21ed93a921f9852526c917bd4829c2b2fc23e88f46a49";
+const LOCK: &str = "b536334561fec6fd4572cd7a1e9ad957bfa15868b23d10d94e7347aa5f0aadd5";
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
-        "2a99ce3488abd3d73dbcf9d76783ad909247ddf49fbc1ab8b0c87dc4fb549b0b",
+        "8afae368f1956d6c6190800841ce3eeb4a985a478ee13fd77824cad23d4f47cc",
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "51f9e0ed554adb0b124f7ba132332ee1e057a4a56b295f8a4a48ac0c901825f1",
+        "af1d9ee7f7af8a30f79ad44b133d2a01ff8acc726056f056bcbd06a384ff0122",
     ),
 ];
 
@@ -73,6 +73,7 @@ impl Package {
         }
         let local = match self.name.as_str() {
             "burnos" => Some(root.to_owned()),
+            "argus-dom" | "argus-html" => Some(root.join("vendor").join(&self.name)),
             "frink-cuda" => Some(root.join("cpu/cuda")),
             "frink-metal" => Some(root.join("cpu/metal")),
             "frink-vulkan" => Some(root.join("cpu/vulkan")),

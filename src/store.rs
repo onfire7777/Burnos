@@ -442,7 +442,18 @@ pub(crate) fn same_answer(a: &str, b: &str) -> bool {
 pub struct Store {
     pub dir: PathBuf,
     pub data: Profile,
-    _lock: File,
+    _lock: ProfileLock,
+}
+
+/// Unix can briefly duplicate the open file description when a terminal
+/// or MCP process starts. Release the lock when its owner goes away, even
+/// if a child has not reached exec yet. Closing still handles process exits.
+struct ProfileLock(File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 pub fn private_dir(path: &Path) -> Result<()> {
@@ -495,8 +506,14 @@ impl Store {
             .truncate(false)
             .write(true)
             .open(dir.join("active.lock"))?;
-        lock.try_lock()
-            .map_err(|_| "This BurnOS profile is already in use")?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err("This BurnOS profile is already in use".into());
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let lock = ProfileLock(lock);
         let path = dir.join("profile.json");
         let mut data: Profile = match File::open(&path) {
             Ok(file) => serde_json::from_reader(file.take(8 * 1024 * 1024))?,
@@ -610,6 +627,23 @@ pub(crate) fn fixture() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn reopening_a_profile_does_not_wait_for_a_spawned_process_to_exec() -> Result<()> {
+        let dir = fixture();
+        let owner = Store::open(&dir)?;
+        // Deterministically keep the same open file description alive,
+        // as can briefly happen between a concurrent fork and exec.
+        let inherited = owner._lock.0.try_clone()?;
+        assert!(Store::open(&dir).is_err());
+        drop(owner);
+        let next = Store::open(&dir)?;
+        drop(inherited);
+        assert!(Store::open(&dir).is_err());
+        drop(next);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[test]
     fn older_archives_do_not_get_attached_to_the_active_chat() -> Result<()> {
         let dir = fixture();

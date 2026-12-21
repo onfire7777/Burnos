@@ -232,7 +232,11 @@ impl<'a> Events<'a> {
                 if final_text.trim().is_empty() {
                     return Err(FAILED.into());
                 }
-                if sensitive(&final_text) {
+                if self
+                    .key
+                    .is_some_and(|key| final_text.contains(key.as_str()))
+                    || sensitive(&final_text)
+                {
                     return Err(
                         "The response may contain a credential. I won't read it aloud.".into(),
                     );
@@ -280,6 +284,26 @@ mod stream_tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn exact_session_key_is_withheld_even_without_a_known_prefix() {
+        let value = "opaque-value-784321Z";
+        let key = super::Secret::parse(value.as_bytes().to_vec()).unwrap();
+        assert!(!super::sensitive(value));
+        let mut stream = Events::guarded(&key);
+        let mut never = |_: &str| panic!("provider key reached preview");
+        for part in [&value[..5], &value[5..], " is private."] {
+            stream.feed(delta(part).as_bytes(), &mut never).unwrap();
+        }
+        assert!(
+            stream
+                .feed(
+                    completion(&format!("{value} is private.")).as_bytes(),
+                    &mut never
+                )
+                .is_err()
+        );
     }
 
     #[test]

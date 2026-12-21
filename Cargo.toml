@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "burnos"
+version = "2.0.0-alpha.1"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+description = "One Rust voice and desktop assistant for macOS and Windows"
+default-run = "burnos"
+publish = false
+
+[dependencies]
+capta = "0.2.0"
+flite-rs = { version = "0.3", default-features = false, features = ["kal16", "clustergen"] }
+telmo = { version = "0.5.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSGeometry", "NSData", "NSDate", "NSObjCRuntime"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader",
+  "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_Networking_WinHttp",
+  "Win32_System_Threading", "Win32_UI_Controls", "Win32_System_Memory"
+] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "debuginfo"
+
+[profile.dev.package.telmo]
+opt-level = 3
+[profile.dev.package.flite-rs]
+opt-level = 3
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

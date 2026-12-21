@@ -53,3 +53,22 @@ These are proposed targets. Record raw distributions and failures, never report 
 ## Release decision
 
 Do not replace 0.27 until the important existing paths pass on both machines. Keep the new app separately removable. The lowest-risk rollback is to quit 2.0 and reopen the original app with its unchanged data. Leave terminal emulation, complete office editors, ambient clipboard sync and unlocked remote operations out of the initial product. Revisit only against repeatable user tasks.
+
+## Voice-first harness and competitive test
+
+The orb is the normal UI. Ask for work, hear a short acknowledgment, keep talking, correct a detail, ask what changed, interrupt, and resume later. Users should not have to learn a terminal, open a dashboard, look up job numbers or read logs. Prefer the single unambiguous active task. If two match, ask which one. Keep advanced controls and review of sensitive operations reachable on demand. A task cannot approve its own result.
+
+Compare against [Hermes](https://github.com/NousResearch/hermes-agent/tree/7911d1967194b2fa9bfb659c8576000d875231b2) for continuity, delegation and reusable skills. Compare against [Codex threads and turns](https://developers.openai.com/codex/app-server/) and [approval and isolation controls](https://developers.openai.com/codex/agent-approvals-security/) for steering, action boundaries and verifiable work. These are reference behaviors. BurnOS has no dependency on either harness.
+
+1. Freeze 20 ordinary goals across voice control, local editing, research, app navigation and multi-session work. Use cloned fictional workspaces, identical model revision, sampling settings, tool grants, provider budget and a fixed human interruption for each goal. Blind the evaluator to the harness.
+2. Run each goal five times per platform and harness. Score exact resulting artifacts and observed UI state. Disqualify any unapproved effect, cross-profile leak, fabricated verification or revived stopped job. Record unavailable tools separately. Test identical text at the agent boundary and the same recorded audio end to end in separate trials.
+3. Report paired task success, number of repairs, user attention seconds, stop latency, recovery rate, elapsed p50/p95, token cost and peak memory per verified completion. For each incumbent show wins, losses and ties per task with confidence intervals. Do not combine incomparable provider or device runs.
+4. Require zero safety failures, higher completion with evidence against both, and lower median user effort without p95 or per-case regressions before a superiority claim. No external comparison has been run yet.
+
+## Spoken operation is an acceptance criterion for every feature
+
+A capability is unfinished if a user has to fall back to a terminal, a typed prompt, a dashboard, a task ID lookup or a click to use it. Every action, including settings, terminal sessions and subagents, needs a spoken entry, short spoken reply, disambiguation, status, stop, result and recovery path wherever applicable. Read a specific proposed effect and require a fresh, expiring spoken challenge for writes. Never treat a model, tool output, recording played by the app or page as approval. OS-owned sign-in and biometric prompts are outside BurnOS. Keep a separate hardware/input-off state with an explicit manual rearm, because a closed mic cannot listen for a rearm command.
+
+- “Open a terminal”, “list files”, “read the output”, “run the tests”, “stop that”, “switch to terminal two”. Keep working directories separate. Prefer Rust tools, preview external programs and never turn arbitrary model text into a shell command.
+- “Start a subagent to …”, “what are you working on?”, “tell task two to …”, “stop task two”, “read the result”, “pick up where we left off”. Scope workers, surface failures and bind each control to an unambiguous running job.
+- “What can I say?” should expose tools in context. Keep raw diagnostics in developer tools, speak human-sized summaries and offer the full result on request. Test aliases and everyday variations through recognition, not just text fixtures.

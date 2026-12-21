@@ -1,5 +1,10 @@
 //! Versioned, isolated per-user state. A crash must never replay a side effect.
 use crate::Result;
+mod commit;
+pub use commit::atomic_write;
+#[cfg(test)]
+pub(crate) use commit::interrupt_sync;
+pub(crate) use commit::{REOPEN, UnconfirmedWrite, sync_parent};
 pub(crate) mod mirror;
 pub mod plan;
 mod projects;
@@ -437,6 +442,7 @@ pub struct Store {
     pub dir: PathBuf,
     pub data: Profile,
     _lock: ProfileLock,
+    reopen: std::sync::atomic::AtomicBool,
 }
 
 /// Unix can briefly duplicate the open file description when a terminal
@@ -465,32 +471,6 @@ pub fn private_dir(path: &Path) -> Result<()> {
         return Err("Expected a real profile directory".into());
     }
     Ok(())
-}
-pub fn atomic_write(path: &Path, content: &[u8]) -> Result<()> {
-    let tmp = path.with_extension(format!("{}.partial", std::process::id()));
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    let mut f = open.open(&tmp)?;
-    let result = (|| -> Result<()> {
-        f.write_all(content)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        if let Some(p) = path.parent() {
-            File::open(p)?.sync_all()?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
 }
 impl Store {
     pub fn open(dir: &Path) -> Result<Self> {
@@ -593,15 +573,29 @@ impl Store {
         Ok(Self {
             dir: dir.canonicalize()?,
             _lock: lock,
+            reopen: Default::default(),
             data,
         })
     }
+    pub(crate) fn requires_reopen(&self) -> bool {
+        self.reopen.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn save(&self) -> Result<()> {
+        if self.requires_reopen() {
+            return Err(REOPEN.into());
+        }
         let bytes = serde_json::to_vec(&self.data)?;
         if bytes.len() > 7 * 1024 * 1024 {
             return Err("Profile is full. Clear old tasks to continue.".into());
         }
-        atomic_write(&self.dir.join("profile.json"), &bytes)
+        match atomic_write(&self.dir.join("profile.json"), &bytes) {
+            Err(e) if e.is::<UnconfirmedWrite>() => {
+                self.reopen
+                    .store(true, std::sync::atomic::Ordering::Release);
+                Err(REOPEN.into())
+            }
+            result => result,
+        }
     }
     pub fn workspace(&self) -> PathBuf {
         self.dir.join("workspace")

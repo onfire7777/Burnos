@@ -463,11 +463,17 @@ impl Edit {
         } else {
             use std::io::Write;
             let mut f = fs::File::create_new(&file)?;
-            f.write_all(self.after.as_bytes())?;
-            f.sync_all()?;
+            // The file already exists once create_new succeeds. A partial
+            // write or failed flush cannot be classified as safe to retry.
+            f.write_all(self.after.as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|_| store::UnconfirmedWrite)?;
+            store::sync_parent(&file)?;
         }
-        if read_limited(&file, OUTPUT)? != self.after.as_bytes() {
-            return Err("Write could not be verified".into());
+        if read_limited(&file, OUTPUT).map_err(|_| store::UnconfirmedWrite)?
+            != self.after.as_bytes()
+        {
+            return Err(store::UnconfirmedWrite.into());
         }
         Ok(())
     }

@@ -501,3 +501,67 @@ fn spoken_control_by_goal_requires_one_whole_phrase_not_a_result_or_substring() 
         Ok(())
     })
 }
+
+#[test]
+fn unknown_file_durability_blocks_resume_after_reopening() -> Result<()> {
+    let dir = fixture();
+    let open = || Harness::open(&dir, dir.join("unused"), None, Desktop::new(Detached, true));
+    let mut h = open()?;
+    h.model = brain::Dispatcher::dormant();
+    h.hear("Start an agent to draft Mercury");
+    h.apply_event(pending(1))?;
+    let target = h.workspace.join("file-1.txt");
+    let words = h.pending.as_ref().unwrap().words.clone();
+    crate::store::interrupt_sync(target.clone());
+    let error = h.hear(&words);
+    assert_eq!(error.card, Card::Error, "{error:?}");
+    assert!(error.text.contains("Check the file"));
+    assert_eq!(fs::read_to_string(&target)?, "new file");
+    assert!(!h.store.requires_reopen());
+    assert_eq!(h.profile().jobs[0].status, Status::Unconfirmed);
+    drop(h);
+    let mut h = open()?;
+    for command in ["Resume task one", "Retry agent one", &words] {
+        assert_eq!(h.hear(command).card, Card::Error);
+        assert_eq!(h.profile().jobs[0].status, Status::Unconfirmed);
+        assert_eq!(h.profile().jobs[0].run, 1);
+        assert!(!h.busy() && !h.has_pending());
+    }
+    drop(h);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn unknown_approval_checkpoint_cannot_authorize_the_write() -> Result<()> {
+    let dir = fixture();
+    let open = || Harness::open(&dir, dir.join("unused"), None, Desktop::new(Detached, true));
+    let mut h = open()?;
+    h.model = brain::Dispatcher::dormant();
+    h.hear("Start an agent to draft Mercury");
+    h.apply_event(pending(1))?;
+    let target = h.workspace.join("file-1.txt");
+    let words = h.pending.as_ref().unwrap().words.clone();
+    crate::store::interrupt_sync(h.store.dir.join("profile.json"));
+    let error = h.hear(&words);
+    assert!(h.store.requires_reopen());
+    assert_eq!(error.card, Card::Error);
+    assert!(error.text.contains("Reopen BurnOS"), "{error:?}");
+    assert!(!target.try_exists()? && !h.has_pending());
+    for input in [
+        &*words,
+        "Start a local agent to list files",
+        "Resume task one",
+    ] {
+        assert_eq!(h.hear(input).card, Card::Error);
+        assert!(!target.try_exists()? && !h.has_pending() && !h.busy());
+    }
+    drop(h);
+    let mut h = open()?;
+    assert_eq!(h.profile().jobs[0].status, Status::Unconfirmed);
+    assert_eq!(h.hear(&words).card, Card::Error);
+    assert!(!target.try_exists()?);
+    drop(h);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

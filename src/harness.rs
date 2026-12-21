@@ -332,6 +332,9 @@ impl Harness {
         &self.store.data
     }
     pub fn busy(&self) -> bool {
+        if self.store.requires_reopen() {
+            return false;
+        }
         self.question.is_some()
             || !self.running.is_empty()
             || self.memory.busy()
@@ -1097,6 +1100,9 @@ impl Harness {
         self.poll_voice(false)
     }
     pub(crate) fn poll_voice(&mut self, occupied: bool) -> Option<Reply> {
+        if self.store.requires_reopen() {
+            return None;
+        }
         if let Some(reply) = self.poll_question() {
             return Some(reply);
         }
@@ -1331,6 +1337,10 @@ impl Harness {
                     self.store.save()?;
                 }
                 Ok(r) => self.settle(owner, true, r.text.clone())?,
+                Err(e) if e.is::<crate::store::UnconfirmedWrite>() => {
+                    self.end_chain(owner, Status::Unconfirmed, e.to_string());
+                    self.store.save()?;
+                }
                 Err(e) => self.settle(owner, false, e.to_string())?,
             }
         }
@@ -2132,6 +2142,9 @@ impl Harness {
         continuation: bool,
         ended: Instant,
     ) -> Reply {
+        if self.store.requires_reopen() {
+            return self.hard_stop();
+        }
         let line = normal(raw);
         let addressed = self.name_until.take().is_some();
         // Never join across a state change, a protected prompt, or a review.

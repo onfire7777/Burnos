@@ -63,6 +63,7 @@ struct App {
     greeted: bool,
     primed: bool,
     device_failed: bool,
+    storage_stopped: bool,
     microphone: Microphone,
 }
 impl App {
@@ -269,6 +270,12 @@ impl App {
         self.show(reply)
     }
     fn gesture(&mut self, g: Gesture) {
+        if self.h.store.requires_reopen() {
+            if matches!(g, Gesture::Menu | Gesture::Quit) {
+                self.h.quit = true;
+            }
+            return;
+        }
         match g {
             Gesture::OpenConversation => {
                 if !self.h.has_pending() && !self.h.dictating && !self.microphone.waiting() {
@@ -347,6 +354,24 @@ impl App {
         }
     }
     fn update(&mut self) {
+        // A rename may already be visible when the directory flush fails.
+        // Keep the error visible and keep the microphone closed until a
+        // new process has loaded the actual committed profile.
+        if self.h.store.requires_reopen() {
+            if !self.storage_stopped {
+                self.storage_stopped = true;
+                self.microphone.cancel();
+                self.stop();
+                self.voice.close();
+                self.h.input_off = true;
+                self.stream = false;
+                self.show(Reply::silent(
+                    Card::Error,
+                    format!("{} Right-click to quit.", store::REOPEN),
+                ));
+            }
+            return;
+        }
         if self.microphone.waiting() {
             self.check_access();
         }
@@ -584,6 +609,7 @@ pub fn run(options: Launch) -> Result<()> {
         greeted: false,
         primed: false,
         device_failed: false,
+        storage_stopped: false,
         microphone: Microphone::default(),
     };
     app.show(Reply::silent(Card::Welcome, "Starting local voice…"));
@@ -596,7 +622,9 @@ pub fn run(options: Launch) -> Result<()> {
             break;
         }
         app.update();
-        app.provider_prompt(&window);
+        if !app.h.store.requires_reopen() {
+            app.provider_prompt(&window);
+        }
         let now = Instant::now();
         if app.testing && app.h.has_readback() {
             heard = true

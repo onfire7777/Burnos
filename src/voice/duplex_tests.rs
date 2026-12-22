@@ -114,8 +114,11 @@ impl Scenario<'_> {
             let piece = Piece {
                 samples,
                 rate: 16000,
-                epoch: 7,
-                overlap: at < end + 1920,
+                stamp: super::CaptureStamp {
+                    input: 0,
+                    epoch: 7,
+                    playing: u64::from(at < end + 1920),
+                },
                 output_level,
                 render: reference.sequence(),
                 when: Instant::now(),
@@ -564,6 +567,7 @@ fn a_real_pause_after_the_name_reaches_one_settings_reply() -> Result<()> {
     let voice = Voice::start(root, h.profile(), false);
     let start = Instant::now();
     let mut turns = 0;
+    let mut name_end = None;
     while turns < 2 && start.elapsed() < Duration::from_secs(40) {
         match voice.poll() {
             None => thread::sleep(Duration::from_millis(4)),
@@ -573,6 +577,7 @@ fn a_real_pause_after_the_name_reaches_one_settings_reply() -> Result<()> {
                 line,
                 decision,
                 continuation,
+                started,
                 ended,
                 decode,
                 ..
@@ -580,14 +585,19 @@ fn a_real_pause_after_the_name_reaches_one_settings_reply() -> Result<()> {
                 eprintln!(
                     "Synthetic turn {turns} {line:?} paired={continuation} decoded {decode:.2?}"
                 );
-                let reply = h.recognized(&line, decision.as_deref(), continuation, ended);
+                let clear = (!voice.input_pending()).then_some(started);
+                let reply =
+                    h.receive_transcript(&line, decision.as_deref(), continuation, ended, clear);
                 if turns == 0 {
+                    name_end = Some(ended);
                     assert!(
                         !continuation && reply.text.is_empty() && reply.spoken.is_empty(),
                         "{reply:?}"
                     );
                 } else {
-                    assert!(continuation);
+                    let gap = started.duration_since(name_end.unwrap());
+                    eprintln!("Captured pause {gap:.3?}");
+                    assert!(gap <= crate::commands::NAME_PAUSE && continuation);
                     assert_eq!(reply.card, Card::Settings, "{reply:?}");
                     assert!(!reply.spoken.is_empty());
                 }

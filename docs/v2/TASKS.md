@@ -12,6 +12,10 @@ A task starts with its goal. A question shows which task and goal need your answ
 
 “Can you do that for me?” with no clear objective asks for detail. Old interrupted jobs whose goals are ambiguous or use an unsupported recognition script stay in history. Give the intended request again to start afresh.
 
+### When speech interrupts a review
+
+Finish reading a long preview before saying its confirmation words. Only speech that starts after the final preview can approve it. If another utterance is already being captured or decoded, BurnOS closes the interrupted review. Ask again or resume the task for a new preview. Dropped audio closes a review and stops further Calculator input. Check the display for any keys already entered.
+
 ## Make a plan by voice
 
 **“Add to my plan count the files.”** BurnOS adds a line to the current project's plan without starting a task. Say **“Work on item one”** and confirm the title and project. A local agent gets just that title. Say **“Read the result for item one”** when it finishes. You decide when to say **“Complete item one.”**

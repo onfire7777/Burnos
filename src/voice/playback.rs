@@ -171,7 +171,7 @@ fn player(rx: Receiver<Clip>, levels: Arc<Levels>, events: Events) {
             match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
                 Ok(clip) => clip,
                 Err(RecvTimeoutError::Timeout) => {
-                    levels.echo.store(false, Release);
+                    levels.playing.store(0, Release);
                     tail = None;
                     continue;
                 }
@@ -193,7 +193,7 @@ fn player(rx: Receiver<Clip>, levels: Arc<Levels>, events: Events) {
             let _ = events.send(Event::Problem(e.to_string()));
         }
     }
-    levels.echo.store(false, Release);
+    levels.playing.store(0, Release);
 }
 
 fn play(
@@ -218,7 +218,7 @@ fn play(
     if id != levels.output_epoch.load(Acquire) {
         return Ok(());
     }
-    levels.echo.store(true, Release);
+    levels.playing.store(id, Release);
     let _playing = levels.reference.start(reference);
     levels.speaking.store(true, Release);
     audio::play(&bytes, length, |offset| {
@@ -330,6 +330,6 @@ mod tests {
             &levels,
         )
         .unwrap();
-        assert!(!levels.echo.load(Acquire) && !levels.speaking.load(Acquire));
+        assert!(levels.playing.load(Acquire) == 0 && !levels.speaking.load(Acquire));
     }
 }

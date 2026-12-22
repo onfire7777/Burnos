@@ -42,6 +42,10 @@ While BurnOS is explaining something, say **“What is the capital of Japan?”*
 
 A detected interruption can silence the player before transcription. Only a [recognized question](../../src/voice/interruption.rs) from a filtered interruption can open the [separate local answer path](../../src/harness/interruption.rs). Its single-use receiver has no tool handler, cloud connection, chat history or Mnemosyne access. There is no task or transcript entry. Dictation, approvals, memory changes and model connection steps take precedence. Give commands and confirmation phrases in a fresh turn. The model may mishear a question or give a wrong answer. Unknown phrases can interrupt speech without producing a reply.
 
+Frames carry the ID of the reply playing when the input was captured, including the short echo tail. An automatic interruption can stop that same reply once. A late frame from a prior input or reply cannot stop a replacement. An explicit stop still works independently of the acoustic detector.
+
+The recording input uses timestamps from the WAV sample clock. The [paused-address replay](../../src/voice/duplex_tests.rs) includes two seconds of inserted silence. Scheduling each frame independently used to stretch the measured gap from 2.404 to 3.032 seconds in a traced run, outside the 2.75-second window. Scheduling from a fixed origin restored the 2.404-second interval. Microphone input still uses the real capture callback clock.
+
 ### Simulated playback on an M1 Pro
 
 [Tests](../../src/voice/duplex_tests.rs) compare the same synthesized voices, noise, reflected sound, timing and detector with and without the reference. The 144 near-voice trials combine two phrases, two onset times, three playback delays from 48 to 270 ms, four return levels up to 50% and three timing shifts. A match requires the full normalized word sequence after Silero segmentation and Parakeet transcription. The legacy path could recognize the words of a question internally but suppressed the question before routing.

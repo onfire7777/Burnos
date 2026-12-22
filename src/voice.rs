@@ -4,6 +4,8 @@
 mod duplex_tests;
 mod echo;
 mod interruption;
+#[cfg(test)]
+mod session_tests;
 pub use interruption::Interruption;
 mod pending;
 mod playback;
@@ -55,14 +57,17 @@ struct Levels {
     mic: AtomicU32,
     output: AtomicU32,
     speaking: AtomicBool,
-    echo: AtomicBool,
+    // Playback owns this ID through its short echo tail. Zero means quiet.
+    playing: AtomicU64,
     reference: echo::Reference,
     pending: AtomicU32,
     listening: AtomicBool,
     input_id: AtomicU64,
     epoch: AtomicU64,
     output_epoch: AtomicU64,
-    overrun: AtomicBool,
+    // A dropped frame from a disconnected microphone must not invalidate
+    // an unrelated review on its successor.
+    overrun: AtomicU64,
 }
 struct Speak {
     lifetime: Arc<()>,
@@ -102,11 +107,36 @@ enum Input {
     Configure(Ears),
     Quit,
 }
+/// A microphone callback belongs to one input and the playback that was
+/// audible at that instant. The UI can replace either while VAD runs.
+#[derive(Clone, Copy)]
+struct CaptureStamp {
+    input: u64,
+    epoch: u64,
+    playing: u64,
+}
+
+impl CaptureStamp {
+    fn current(self, levels: &Levels) -> bool {
+        self.input == levels.input_id.load(Acquire) && self.epoch == levels.epoch.load(Acquire)
+    }
+
+    fn cut(self, levels: &Levels) -> bool {
+        // Automatic cuts are conditional. Do not stop a replacement reply,
+        // even if the previous clip's echo tail was still audible at capture.
+        self.playing != 0
+            && self.current(levels)
+            && levels
+                .output_epoch
+                .compare_exchange(self.playing, self.playing.wrapping_add(1), AcqRel, Acquire)
+                .is_ok()
+    }
+}
+
 struct Piece {
     samples: Vec<f32>,
     rate: u32,
-    epoch: u64,
-    overlap: bool,
+    stamp: CaptureStamp,
     output_level: f32,
     render: u64,
     when: Instant,
@@ -383,12 +413,24 @@ impl Voice {
                                             let generation = m.epoch.load(Acquire);
                                             let _ = tx.send(Event::Ready(input_id));
                                             samples.resize(samples.len() + 16000 * 4, 0.);
-                                            for frame in samples.as_chunks::<320>().0 {
+                                            // Use the WAV sample clock. Sleeping once per
+                                            // frame otherwise adds every scheduling delay to
+                                            // pauses and can expire a valid wake address.
+                                            let origin = Instant::now();
+                                            for (n, frame) in
+                                                samples.as_chunks::<320>().0.iter().enumerate()
+                                            {
+                                                let when =
+                                                    origin + Duration::from_millis(n as u64 * 20);
+                                                if let Some(wait) =
+                                                    when.checked_duration_since(Instant::now())
+                                                {
+                                                    thread::sleep(wait);
+                                                }
                                                 if generation != m.epoch.load(Acquire) {
                                                     break;
                                                 }
-                                                push(&out, &m, input_id, frame, 16000);
-                                                thread::sleep(Duration::from_millis(20));
+                                                push_at(&out, &m, input_id, frame, 16000, when);
                                             }
                                         }
                                         Err(e) => {
@@ -403,17 +445,18 @@ impl Voice {
                 let Ok(piece) = pieces_rx.recv_timeout(Duration::from_millis(20)) else {
                     continue;
                 };
-                if meters.overrun.swap(false, AcqRel)
+                let stamp = piece.stamp;
+                if !stamp.current(&meters) {
+                    continue;
+                }
+                if meters.overrun.swap(0, AcqRel) == stamp.epoch.wrapping_add(1)
                     || piece.when.elapsed() > Duration::from_millis(600)
                 {
-                    let ticket = Pending::new(&meters, meters.epoch.load(Acquire));
+                    let ticket = Pending::new(&meters, stamp.epoch);
                     buffer.reset();
                     meters.listening.store(false, Release);
                     while pieces_rx.try_recv().is_ok() {}
                     let _ = tx.deliver(Event::AudioDrop, ticket);
-                    continue;
-                }
-                if piece.epoch != meters.epoch.load(Acquire) {
                     continue;
                 }
                 let peak = speech::rms(&piece.samples);
@@ -428,7 +471,7 @@ impl Voice {
                     });
                 meters.listening.store(buffer.vad.active(), Release);
                 if buffer.interrupted {
-                    meters.output_epoch.fetch_add(1, AcqRel);
+                    stamp.cut(&meters);
                 }
                 if let Some(utterance) = speech {
                     if !queue_final(&utterances, utterance, &tx) {
@@ -471,8 +514,8 @@ impl Voice {
         }
     }
     pub fn connect(&self, source: Source) {
-        self.discard();
         let input_id = self.levels.input_id.fetch_add(1, AcqRel) + 1;
+        self.discard();
         let _ = self.input.send(Input::Enable(source, input_id));
     }
     pub fn close(&self) {
@@ -557,21 +600,34 @@ impl Drop for Voice {
     }
 }
 fn push(out: &SyncSender<Piece>, m: &Levels, input_id: u64, data: &[f32], rate: u32) {
+    push_at(out, m, input_id, data, rate, Instant::now())
+}
+fn push_at(
+    out: &SyncSender<Piece>,
+    m: &Levels,
+    input_id: u64,
+    data: &[f32],
+    rate: u32,
+    when: Instant,
+) {
     let epoch = m.epoch.load(Acquire);
     if input_id != m.input_id.load(Acquire) {
         return;
     }
     let piece = Piece {
-        epoch,
+        stamp: CaptureStamp {
+            input: input_id,
+            epoch,
+            playing: m.playing.load(Acquire),
+        },
         output_level: f32::from_bits(m.output.load(Acquire)),
         render: m.reference.sequence(),
-        overlap: m.echo.load(Acquire),
         samples: data.to_vec(),
         rate,
-        when: Instant::now(),
+        when,
     };
-    if out.try_send(piece).is_err() {
-        m.overrun.store(true, Release)
+    if out.try_send(piece).is_err() && epoch == m.epoch.load(Acquire) {
+        m.overrun.store(epoch.wrapping_add(1), Release)
     }
 }
 struct Buffer {
@@ -618,9 +674,9 @@ impl Buffer {
         options: &Ears,
         reference: &echo::Reference,
     ) -> Option<Utterance> {
-        if self.epoch != piece.epoch {
+        if self.epoch != piece.stamp.epoch {
             self.reset();
-            self.epoch = piece.epoch;
+            self.epoch = piece.stamp.epoch;
         }
         self.interrupted = false;
         let mut frame = if piece.rate == 16000 {
@@ -633,11 +689,11 @@ impl Buffer {
         if !active {
             self.started = piece.when;
             self.isolated = false;
-            self.overlap = piece.overlap
+            self.overlap = piece.stamp.playing != 0
         }
-        self.overlap |= piece.overlap;
+        self.overlap |= piece.stamp.playing != 0;
         self.vad
-            .playback_reference(piece.overlap, piece.output_level, filtered);
+            .playback_reference(piece.stamp.playing != 0, piece.output_level, filtered);
         let samples = self.vad.push(&frame, options.threshold, options.pause);
         let interruption = self.vad.take_interruption();
         if !active && self.vad.active() && self.filter.returned_speech() {
@@ -653,7 +709,7 @@ impl Buffer {
         Some(Utterance {
             capture: self.capture(piece.when),
             samples,
-            epoch: piece.epoch,
+            epoch: piece.stamp.epoch,
             overlap: self.overlap,
             isolated: self.isolated,
             options: options.clone(),
@@ -663,6 +719,47 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_late_acoustic_cut_cannot_silence_the_replacement_reply() {
+        let levels = Levels::default();
+        levels.playing.store(1, Release);
+        levels.output_epoch.store(1, Release);
+        let (tx, rx) = mpsc::sync_channel(1);
+        push(&tx, &levels, 0, &[0.2; 320], 16000);
+        let captured = rx.recv().unwrap().stamp;
+        // A new reply is waiting while the previous clip's echo tail is
+        // still audible. Future samples belong to that tail, too.
+        levels.output_epoch.store(2, Release);
+        push(&tx, &levels, 0, &[0.2; 320], 16000);
+        let tail = rx.recv().unwrap().stamp;
+        levels.playing.store(2, Release);
+        assert!(!captured.cut(&levels));
+        assert!(!tail.cut(&levels));
+        assert_eq!(levels.output_epoch.load(Acquire), 2);
+        push(&tx, &levels, 0, &[0.2; 320], 16000);
+        let current = rx.recv().unwrap().stamp;
+        assert!(current.cut(&levels));
+        assert!(!current.cut(&levels));
+        assert_eq!(levels.output_epoch.load(Acquire), 3);
+    }
+
+    #[test]
+    fn a_quiet_frame_or_old_microphone_cannot_interrupt_new_speech() {
+        let levels = Levels::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        push(&tx, &levels, 0, &[0.0; 320], 16000);
+        assert!(!rx.recv().unwrap().stamp.cut(&levels));
+        levels.output_epoch.store(1, Release);
+        levels.playing.store(1, Release);
+        push(&tx, &levels, 0, &[0.2; 320], 16000);
+        levels.epoch.fetch_add(1, AcqRel);
+        assert!(!rx.recv().unwrap().stamp.cut(&levels));
+        push(&tx, &levels, 0, &[0.2; 320], 16000);
+        levels.input_id.fetch_add(1, AcqRel);
+        assert!(!rx.recv().unwrap().stamp.cut(&levels));
+        assert_eq!(levels.output_epoch.load(Acquire), 1);
+    }
+
     #[test]
     fn full_or_closed_decoder_queue_holds_the_turn_until_audio_loss_arrives() {
         for disconnected in [false, true] {
@@ -759,10 +856,13 @@ mod tests {
             samples: samples.to_vec(),
             output_level: 0.,
             render: 0,
-            epoch,
+            stamp: CaptureStamp {
+                input: 0,
+                epoch,
+                playing: 0,
+            },
             rate: 16000,
             when: Instant::now(),
-            overlap: false,
         };
         for frame in audio.chunks(320) {
             assert!(b.consume(p(1, frame), &e, &reference).is_none());

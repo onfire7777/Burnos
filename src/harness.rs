@@ -231,6 +231,7 @@ pub struct Harness {
     replay_models: PathBuf,
     replay_name: commands::NameWindow,
     name_until: Option<Instant>,
+    pub(crate) voice_health: crate::voice::health::Health,
     next_word: Option<answers::NextWord>,
     replay_router: std::cell::OnceCell<Option<crate::intent::Router>>,
     picker: model_picker::Picker,
@@ -280,6 +281,7 @@ impl Harness {
             replay_models,
             replay_name: Default::default(),
             name_until: None,
+            voice_health: Default::default(),
             next_word: None,
             replay_router: Default::default(),
             model: brain::start(library.clone()),
@@ -2452,6 +2454,9 @@ impl Harness {
             self.awaiting_setup = true;
             return Ok(Reply::new(Card::Welcome, speaker::SETUP));
         }
+        if let Some(reply) = self.voice_health.reply(line, self.profile().require_name) {
+            return Ok(reply);
+        }
         if matches!(
             line,
             "test my voice" | "test microphone" | "can you hear me"
@@ -3210,6 +3215,30 @@ mod tests {
         assert_eq!(h.profile().volume, 30);
         drop(h);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn voice_report_respects_name_mode_and_does_not_start_a_task() {
+        run(|h, fake| {
+            h.hear("Only respond when I say your name");
+            assert!(h.hear("show voice diagnostics").text.is_empty());
+            let report = h.hear("Hey BurnOS, show voice diagnostics.");
+            assert!(
+                matches!(
+                    report.view,
+                    View::VoiceReport {
+                        name_required: true,
+                        ..
+                    }
+                ),
+                "{report:?}"
+            );
+            assert!(report.spoken.contains("previous voice timing"));
+            let clear = h.hear("BurnOS, clear voice diagnostics.");
+            assert_eq!(clear.text, "Voice diagnostics cleared.");
+            assert!(h.profile().require_name);
+            assert!(!h.has_pending() && h.profile().jobs.is_empty() && fake.0.borrow().is_empty());
+        });
     }
 
     #[test]

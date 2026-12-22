@@ -3,6 +3,8 @@
 #[cfg(test)]
 mod duplex_tests;
 mod echo;
+pub(crate) mod health;
+pub use health::Report as VoiceReport;
 mod interruption;
 #[cfg(test)]
 mod session_tests;
@@ -54,6 +56,7 @@ pub enum Source {
 }
 #[derive(Default)]
 struct Levels {
+    health: health::Health,
     mic: AtomicU32,
     output: AtomicU32,
     speaking: AtomicBool,
@@ -142,6 +145,7 @@ struct Piece {
     when: Instant,
 }
 struct Utterance {
+    sealed: Instant,
     capture: crate::commands::Captured,
     samples: Vec<f32>,
     epoch: u64,
@@ -240,7 +244,7 @@ impl Voice {
                 } else {
                     break;
                 };
-                let (audio, ticket) = match message {
+                let (audio, mut ticket) = match message {
                     Decode::Preview(audio) => {
                         prepared = None;
                         if audio.epoch == meters.epoch.load(Acquire)
@@ -283,33 +287,42 @@ impl Voice {
                 if epoch != meters.epoch.load(Acquire) {
                     continue;
                 }
+                let recognized = Instant::now();
+                let wake = audio.options.wake.as_deref();
+                let normalized = result.as_ref().ok().map(|line| crate::tools::normal(line));
+                let count = !audio.options.muted && !audio.options.dictating && !audio.overlap;
                 let continuation = if audio.options.require_name
-                    && !audio.options.dictating
-                    && !audio.options.muted
-                    && !audio.overlap
-                    && let Ok(line) = &result
+                    && count
+                    && let Some(line) = normalized.as_deref()
                 {
-                    name.follows(
-                        &crate::tools::normal(line),
-                        audio.options.wake.as_deref(),
-                        audio.capture,
-                    )
+                    name.follows(line, wake, audio.capture)
                 } else {
                     name.clear();
                     false
                 };
-                let event = match result {
-                    Ok(line)
-                        if !audio.options.dictating
-                            && !continuation
-                            && !crate::commands::accepts_turn(
-                                &crate::tools::normal(&line),
-                                audio.options.wake.as_deref(),
-                                audio.options.require_name,
-                            ) =>
-                    {
+                if let Some(line) = normalized.as_deref() {
+                    if count && result.as_ref().is_ok_and(|raw| raw.trim().is_empty()) {
+                        meters.health.missed(health::Miss::Blank);
                         continue;
                     }
+                    if !audio.options.dictating
+                        && !continuation
+                        && !crate::commands::accepts_turn(line, wake, audio.options.require_name)
+                    {
+                        if count {
+                            let direct = crate::commands::address(line, wake).unwrap_or(line);
+                            meters.health.missed(
+                                if crate::commands::addressed_elsewhere(direct, wake) {
+                                    health::Miss::Elsewhere
+                                } else {
+                                    health::Miss::Name
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                }
+                let event = match result {
                     Ok(line) if audio.overlap => {
                         let Some(action) = Interruption::parse_addressed(
                             &line,
@@ -343,6 +356,23 @@ impl Voice {
                     Ok(_) => continue,
                     Err(_) => Event::AudioDrop,
                 };
+                // Querying the meter should report the previous input. A
+                // lone address and protected or discarded turns never replace it.
+                if count
+                    && normalized.as_deref().is_some_and(|line| {
+                        let command = crate::commands::address(line, wake).unwrap_or(line);
+                        !command.is_empty() && !health::requested(command)
+                    })
+                {
+                    ticket.timing = Some(health::Timing {
+                        end: audio.capture.ended,
+                        sealed: audio.sealed,
+                        start,
+                        recognized,
+                        routed: Instant::now(),
+                        reused,
+                    });
+                }
                 if tx.deliver(event, ticket).is_err() {
                     break;
                 }
@@ -485,6 +515,7 @@ impl Voice {
                 {
                     preparing.store(true, Release);
                     let preview = Utterance {
+                        sealed: Instant::now(),
                         capture: buffer.capture(Instant::now()),
                         samples,
                         epoch: buffer.epoch,
@@ -512,6 +543,9 @@ impl Voice {
             speech: speak,
             opening: None,
         }
+    }
+    pub(crate) fn health(&self) -> health::Health {
+        self.levels.health.clone()
     }
     pub fn connect(&self, source: Source) {
         let input_id = self.levels.input_id.fetch_add(1, AcqRel) + 1;
@@ -707,6 +741,7 @@ impl Buffer {
         }
         let samples = samples?;
         Some(Utterance {
+            sealed: Instant::now(),
             capture: self.capture(piece.when),
             samples,
             epoch: piece.stamp.epoch,
@@ -769,6 +804,7 @@ mod tests {
             let decoder = (!disconnected).then_some(decoder);
             let at = Instant::now();
             let audio = Utterance {
+                sealed: Instant::now(),
                 capture: crate::commands::Captured {
                     started: at,
                     ended: at,
@@ -793,6 +829,7 @@ mod tests {
     #[test]
     fn only_the_identical_final_utterance_can_reuse_a_preview() {
         let spoken = || Utterance {
+            sealed: Instant::now(),
             capture: crate::commands::Captured {
                 started: Instant::now(),
                 ended: Instant::now(),

@@ -56,6 +56,7 @@ fn named_setup_then_clock_arithmetic_and_short_memory() -> Result<()> {
     flite_rs::write_wav(&wave, &mut fs::File::create_new(&path)?)?;
 
     let voice = Voice::start(root, h.profile(), false);
+    h.voice_health = voice.health();
     let mut until = Instant::now() + Duration::from_secs(40);
     let mut turns = Vec::new();
     while Instant::now() < until {
@@ -88,6 +89,11 @@ fn named_setup_then_clock_arithmetic_and_short_memory() -> Result<()> {
         }
     }
     voice.close();
+    let report = h.hear("Show voice diagnostics.");
+    assert_eq!(report.card, Card::Voice, "{report:?}");
+    assert!(report.text.contains("Skipped without name 1"), "{report:?}");
+    assert!(report.text.contains("Last input to orb"), "{report:?}");
+    assert!(!report.text.contains("maple"));
     let jobs = h.profile().jobs.len();
     let pending = h.has_pending();
     drop(h);

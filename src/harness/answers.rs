@@ -218,6 +218,7 @@ pub(crate) fn without_prediction(line: &str) -> bool {
     let plain = commands::polite(line);
     commands::settings(line)
         || commands::require_name(line)
+        || crate::voice::health::requested(line)
         || super::model_picker::picker_request(plain)
         || question_word(plain).is_some()
         || parse_direct(plain).is_some()

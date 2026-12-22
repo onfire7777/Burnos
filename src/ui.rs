@@ -576,6 +576,28 @@ impl Painter {
     }
 }
 
+fn sample_voice_report() -> View {
+    use std::time::Duration as D;
+    View::VoiceReport {
+        name_required: true,
+        report: crate::voice::VoiceReport {
+            no_name: 2,
+            elsewhere: 1,
+            blank: 0,
+            lost: 0,
+            latest: Some(crate::voice::health::Latency {
+                total: D::from_millis(927),
+                endpoint: D::from_millis(680),
+                queue: D::from_millis(9),
+                recognition: D::from_millis(210),
+                routing: D::from_millis(12),
+                handoff: D::from_millis(16),
+                reused: false,
+            }),
+        },
+    }
+}
+
 pub fn preview(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut painter = Painter::new()?;
@@ -593,6 +615,7 @@ pub fn preview(dir: &Path) -> Result<()> {
         ),
         ("volume", Card::Volume, "Volume 72 percent."),
         ("settings", Card::Settings, "Voice settings"),
+        ("voice-timing", Card::Voice, "Voice diagnostics"),
         ("providers", Card::Credential, "Connect an account"),
         ("cloud", Card::Cloud, "Cloud models"),
         ("skills", Card::Skill, "Saved skills"),
@@ -875,6 +898,7 @@ pub fn preview(dir: &Path) -> Result<()> {
                 ],
                 hint: "Say “Read saved skill” or “Use saved skill” with a number.",
             },
+            Card::Voice if name == "voice-timing" => sample_voice_report(),
             Card::Voice => View::voices(&p, Some(1)),
             Card::Settings => View::settings(&p),
             Card::Memory => {

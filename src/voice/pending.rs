@@ -1,7 +1,10 @@
 //! Keep the foreground occupied from the last VAD frame through delivery to
 //! the app. A discarded turn drops its ticket on every path, including stale
 //! epochs, a closed channel and a transcript filtered by the wake policy.
-use super::{Event, Levels};
+use super::{
+    Event, Levels,
+    health::{Miss, Timing},
+};
 use std::sync::{
     Arc,
     atomic::Ordering::{AcqRel, Acquire},
@@ -11,6 +14,7 @@ use std::sync::{
 pub(super) struct Pending {
     levels: Arc<Levels>,
     epoch: u64,
+    pub(super) timing: Option<Timing>,
 }
 
 impl Pending {
@@ -19,6 +23,7 @@ impl Pending {
         Self {
             levels: levels.clone(),
             epoch,
+            timing: None,
         }
     }
 }
@@ -69,8 +74,18 @@ impl Inbox {
             {
                 continue;
             }
-            if turn.is_some_and(|ticket| ticket.epoch != levels.epoch.load(Acquire)) {
-                continue;
+            if matches!(event, Event::StreamClosed(..)) {
+                levels.health.missed(Miss::Lost);
+            }
+            if let Some(mut ticket) = turn {
+                if ticket.epoch != levels.epoch.load(Acquire) {
+                    continue;
+                }
+                if let Some(sample) = ticket.timing.take() {
+                    levels.health.delivered(sample, std::time::Instant::now());
+                } else if matches!(event, Event::AudioDrop) {
+                    levels.health.missed(Miss::Lost);
+                }
             }
             return Some(event);
         }
@@ -127,6 +142,18 @@ mod tests {
         tx.deliver(Event::AudioDrop, old).unwrap();
         assert!(rx.poll(&levels).is_none());
         assert!(levels.decoding());
+        let summary = || {
+            levels
+                .health
+                .reply("show voice timing", false)
+                .unwrap()
+                .text
+        };
+        assert!(summary().contains("Audio errors 0"));
+        tx.deliver(Event::AudioDrop, Pending::new(&levels, 1))
+            .unwrap();
+        assert!(matches!(rx.poll(&levels), Some(Event::AudioDrop)));
+        assert!(summary().contains("Audio errors 1"));
         drop(new); // filtered by wake policy
         assert!(!levels.decoding());
     }

@@ -17,6 +17,10 @@ pub enum View {
         success: bool,
         more: bool,
     },
+    VoiceReport {
+        report: crate::voice::VoiceReport,
+        name_required: bool,
+    },
     Facts {
         rows: Vec<(&'static str, String)>,
         hint: &'static str,

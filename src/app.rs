@@ -591,6 +591,7 @@ pub fn run(options: Launch) -> Result<()> {
     }
     let mut window = Window::open(h.profile().location)?;
     let voice = Voice::start(assets, h.profile(), !testing);
+    h.voice_health = voice.health();
     if !testing {
         h.index_applications();
     }

@@ -220,6 +220,128 @@ impl Painter {
                 }
                 Some(s)
             }
+            View::VoiceReport {
+                report,
+                name_required,
+            } => {
+                let mut s = self.sheet(
+                    scale,
+                    "Voice diagnostics",
+                    if *name_required {
+                        "Name required"
+                    } else {
+                        "Name optional"
+                    },
+                    MINT,
+                    if report.latest.is_some() { 222. } else { 98. },
+                    "This session only. Say “Clear voice diagnostics”",
+                );
+                let right_edge = W - EDGE;
+                let y = if let Some(t) = report.latest {
+                    let value = |d: std::time::Duration| {
+                        if d.is_zero() {
+                            "0 ms".into()
+                        } else if d.as_millis() == 0 {
+                            "<1 ms".into()
+                        } else if d.as_secs() >= 10 {
+                            format!("{:.1} s", d.as_secs_f64())
+                        } else {
+                            format!("{} ms", d.as_millis())
+                        }
+                    };
+                    draw(
+                        self.face,
+                        &mut s,
+                        "End of speech to orb",
+                        [EDGE, 73.],
+                        16.,
+                        WHITE,
+                    );
+                    right(
+                        self.mono,
+                        &mut s,
+                        &value(t.total),
+                        right_edge,
+                        74.,
+                        20.,
+                        MINT,
+                    );
+                    let stages = [
+                        ("Wait for quiet", t.endpoint),
+                        ("Queue", t.queue),
+                        (
+                            if t.reused { "Use preview" } else { "Recognize" },
+                            t.recognition,
+                        ),
+                        ("Route", t.routing),
+                        ("Deliver to orb", t.handoff),
+                    ];
+                    for (i, (label, duration)) in stages.into_iter().enumerate() {
+                        let y = 102. + 22. * i as f32;
+                        draw(self.face, &mut s, label, [EDGE, y], 14., DIM);
+                        let fraction =
+                            duration.as_secs_f32() / t.total.as_secs_f32().max(f32::EPSILON);
+                        s.rect([134., y - 7., 130., 4.], 2., [48, 66, 84], 255);
+                        if fraction > 0. {
+                            s.rect(
+                                [134., y - 7., (130. * fraction).clamp(2., 130.), 4.],
+                                2.,
+                                ICE,
+                                255,
+                            );
+                        }
+                        right(
+                            self.mono,
+                            &mut s,
+                            &value(duration),
+                            right_edge,
+                            y,
+                            14.,
+                            WHITE,
+                        );
+                    }
+                    207.
+                } else {
+                    draw(
+                        self.face,
+                        &mut s,
+                        "No previous voice timing",
+                        [EDGE, 64.],
+                        16.,
+                        WHITE,
+                    );
+                    80.
+                };
+                s.rect([EDGE, y, W - EDGE * 2., 1.], 0., RULE, 115);
+                for (i, (label, n)) in [
+                    ("No wake name", report.no_name),
+                    ("Other assistant", report.elsewhere),
+                    ("No clear words", report.blank),
+                    ("Audio errors", report.lost),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let x = EDGE + (i % 2) as f32 * 181.;
+                    let baseline = y + 25. + (i / 2) as f32 * 27.;
+                    draw(self.face, &mut s, label, [x, baseline], 14., DIM);
+                    let count = if n > 9999 {
+                        "9999+".to_string()
+                    } else {
+                        n.to_string()
+                    };
+                    right(
+                        self.mono,
+                        &mut s,
+                        &count,
+                        x + 165.,
+                        baseline,
+                        14.,
+                        if i == 3 && n > 0 { AMBER } else { WHITE },
+                    );
+                }
+                Some(s)
+            }
             View::Facts { rows, hint } => {
                 let accent =
                     if matches!(reply.card, Card::Memory | Card::Conversation | Card::Skill) {
@@ -709,6 +831,11 @@ mod tests {
                     total: 150,
                     labels: vec!["preview ".repeat(30); 4],
                 }),
+                sample_voice_report(),
+                View::VoiceReport {
+                    report: Default::default(),
+                    name_required: false,
+                },
                 View::voice_preferences("W".repeat(35), "First local answer", "Detailed"),
                 View::context(713, 38, 40, "Mnemosyne for explicit saves"),
             ] {

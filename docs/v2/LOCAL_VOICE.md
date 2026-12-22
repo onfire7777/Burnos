@@ -1,5 +1,9 @@
 # Local voice in BurnOS 2.0
 
+Say **“Show voice diagnostics”** to see the previous spoken request’s path to the orb. In name mode, start with “BurnOS.” The card shows the time from the estimated end of speech through the wait for quiet, the decoder queue, recognition or reuse of an exact preview, intent routing and delivery to the app. Delivery ends when the app receives the turn. A model response, first displayed frame, action and spoken reply can take longer. Preview work that overlapped the wait for quiet does not count twice.
+
+The counters show how many turns lacked a required name, addressed another assistant, yielded no clear words, or hit an input or decoding error. They describe decisions on captured audio and cannot tell whether the microphone missed speech entirely. The diagnostic meter keeps counts and durations in memory for this session. It stores no audio, recognized words or device names. Say **“Clear voice diagnostics”** to reset it.
+
 Say **“Restart setup”** to hear the opener. Say **“Show voices”**, **“Preview Bella”**, then **“Keep this voice”** or **“Cancel preview”**. Try **“Speak faster”**, **“Normal speed”**, **“Set pause to seven hundred milliseconds”** and **“Show microphones”**. An input device is selected from the last displayed list by number. Switch back with **“Use default microphone”**.
 
 [Build](../GETTING_STARTED.md) · [Earlier behavior](LEGACY.md) · [VAD details](../../rust/research/vad.md) · [Kokoro implementation](../../rust/research/voice.md) · [Licenses](DEPENDENCIES.md)

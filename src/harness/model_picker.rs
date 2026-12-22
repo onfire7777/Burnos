@@ -127,6 +127,33 @@ impl Picker {
     }
 }
 
+fn list_request(line: &str) -> bool {
+    matches!(
+        line,
+        "show models"
+            | "list models"
+            | "show local models"
+            | "list local models"
+            | "show my models"
+            | "change model"
+            | "change the model"
+            | "switch model"
+            | "switch the model"
+            | "switch models"
+            | "switch agent model"
+            | "switch the agent model"
+            | "switch chat model"
+            | "switch the chat model"
+            | "change models"
+            | "which models are available"
+            | "what models are available"
+    )
+}
+
+pub(super) fn picker_request(line: &str) -> bool {
+    list_request(line) || parse_choice(line).is_some_and(|(_, word)| number(word).is_some())
+}
+
 fn parse_choice(line: &str) -> Option<(UseFor, &str)> {
     let cmd = line
         .strip_prefix("use ")
@@ -306,23 +333,7 @@ impl Harness {
     pub(super) fn model_command(&mut self, line: &str) -> Result<Option<Reply>> {
         let line = commands::polite(line);
         match line {
-            "show models"
-            | "list models"
-            | "show local models"
-            | "list local models"
-            | "show my models"
-            | "change model"
-            | "change the model"
-            | "switch model"
-            | "switch the model"
-            | "switch models"
-            | "switch agent model"
-            | "switch the agent model"
-            | "switch chat model"
-            | "switch the chat model"
-            | "change models"
-            | "which models are available"
-            | "what models are available" => {
+            request if list_request(request) => {
                 self.picker.shown = None;
                 let library = self.picker.library.clone();
                 let (tx, rx) = mpsc::channel();

@@ -173,6 +173,56 @@ fn question_word(line: &str) -> Option<&str> {
     (word.len() <= 48 && !word.is_empty() && word.chars().all(char::is_alphabetic)).then_some(word)
 }
 
+enum Direct {
+    Clock,
+    ZeroDivisor,
+    Integer(i64),
+}
+
+fn parse_direct(plain: &str) -> Option<Direct> {
+    if matches!(
+        plain,
+        "what time is it"
+            | "what time is it here"
+            | "what time is it right now"
+            | "whats the time"
+            | "what is the time"
+            | "what is the current time"
+            | "whats the current time"
+            | "tell me the time"
+            | "tell me what time it is"
+    ) {
+        return Some(Direct::Clock);
+    }
+    let question = [
+        "what is ",
+        "whats ",
+        "how much is ",
+        "calculate ",
+        "compute ",
+        "tell me what is ",
+    ]
+    .iter()
+    .find_map(|prefix| plain.strip_prefix(prefix))?;
+    let expr = Expression::parse(question)?;
+    if expr.op == '/' && expr.right == 0 {
+        return Some(Direct::ZeroDivisor);
+    }
+    Some(Direct::Integer(expr.answer()?))
+}
+
+/// The harness resolves these requests before consulting a prediction.
+/// This only saves an encoder pass. All wake, privacy and review checks
+/// still run on the original transcript.
+pub(crate) fn without_prediction(line: &str) -> bool {
+    let plain = commands::polite(line);
+    commands::settings(line)
+        || commands::require_name(line)
+        || super::model_picker::picker_request(plain)
+        || question_word(plain).is_some()
+        || parse_direct(plain).is_some()
+}
+
 impl Harness {
     pub(super) fn instant_answer(&mut self, line: &str) -> Option<Reply> {
         let plain = commands::polite(line);
@@ -221,38 +271,11 @@ impl Harness {
                 return Some(Reply::new(Card::Memory, answer));
             }
         }
-        if matches!(
-            plain,
-            "what time is it"
-                | "what time is it here"
-                | "what time is it right now"
-                | "whats the time"
-                | "what is the time"
-                | "what is the current time"
-                | "whats the current time"
-                | "tell me the time"
-                | "tell me what time it is"
-        ) {
-            return Some(time_reply(local_clock()));
-        }
-        let question = [
-            "what is ",
-            "whats ",
-            "how much is ",
-            "calculate ",
-            "compute ",
-            "tell me what is ",
-        ]
-        .iter()
-        .find_map(|prefix| plain.strip_prefix(prefix))?;
-        let expr = Expression::parse(question)?;
-        if expr.op == '/' && expr.right == 0 {
-            return Some(Reply::new(Card::Caption, "You can’t divide by zero."));
-        }
-        Some(Reply::new(
-            Card::Caption,
-            format!("That’s {}.", expr.answer()?),
-        ))
+        Some(match parse_direct(plain)? {
+            Direct::Clock => time_reply(local_clock()),
+            Direct::ZeroDivisor => Reply::new(Card::Caption, "You can’t divide by zero."),
+            Direct::Integer(value) => Reply::new(Card::Caption, format!("That’s {value}.")),
+        })
     }
 }
 
@@ -297,6 +320,37 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn only_complete_local_questions_and_existing_controls_bypass_the_encoder() {
+        for input in [
+            "what time is it",
+            "what is five plus three",
+            "what is 2 + 2",
+            "remember the word maple for my next question",
+            "show models",
+            "use agent model one",
+            "only respond when i say your name",
+            "open settings",
+        ] {
+            assert!(without_prediction(input), "{input}");
+        }
+        for input in [
+            "what time is it in tokyo",
+            "what is five plus",
+            "what is 5 divided by 3",
+            "what is five plus three in hex",
+            "remember maple",
+            "use agent model",
+            "open settings for safari",
+            "open discord",
+            "list the files",
+            "i have been thinking about telescopes lately",
+            "tell another agent to open settings",
+        ] {
+            assert!(!without_prediction(input), "{input}");
+        }
     }
 
     #[test]

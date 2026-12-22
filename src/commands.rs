@@ -254,6 +254,20 @@ pub fn stops_typing(line: &str) -> bool {
     .iter()
     .any(|p| s.strip_prefix(p).is_some_and(activity))
 }
+pub(crate) fn require_name(line: &str) -> bool {
+    matches!(
+        line,
+        "only respond when i say your name"
+            | "only listen when i say your name"
+            | "only respond when i say hey burnos"
+            | "only respond when i say hey burn os"
+            | "require your name every time"
+            | "require wake word every turn"
+            | "require my wake word every time"
+            | "require the wake word every time"
+    )
+}
+
 pub fn settings(line: &str) -> bool {
     let s = polite(line);
     let s = s

@@ -240,6 +240,7 @@ impl Router {
                     | "stop that"
             )
             || line.starts_with("confirm ")
+            || crate::harness::without_prediction(line)
             || crate::harness::sensitive(raw)
         {
             return None;
@@ -325,3 +326,6 @@ impl Router {
 
 #[doc(hidden)]
 pub mod train;
+
+#[cfg(test)]
+mod speech_tests;

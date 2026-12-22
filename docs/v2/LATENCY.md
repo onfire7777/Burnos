@@ -2,6 +2,24 @@
 
 The measurements below use one M1 Pro Mac with 16 GB of memory. Timings depend on the model, host load and available memory. Each section measures one part of the interaction. An agent proposal stops at a review card. Nothing was approved, launched, typed or spoken during the text replay.
 
+## December 22 · Voice decisions
+
+An already supported, complete clock question, integer calculation, one-question word, settings request or model choice can skip the intent encoder. [The same local parsers](../../src/harness/answers.rs) still have to handle the request. The harness checks the current conversation, review, and privacy settings before acting.
+
+[The benchmark](../../src/intent/speech_tests.rs) rotated nine fixed transcripts for 21 rounds after warmup, on this Mac with the packaged intent weights. The baseline used [9748f55](https://github.com/onfire7777/Burnos/commit/9748f55) plus the benchmark. Both versions used the release profile and the same test inputs.
+
+| Request | Prior median | New median |
+|---|---:|---:|
+| Local time | 4.613 ms | 4.46 µs |
+| Five plus three | 5.626 ms | 3.42 µs |
+| Keep maple for one question | 6.827 ms | 2.13 µs |
+| Open settings | 3.760 ms | 0.71 µs |
+| Use agent model one | 5.679 ms | 0.88 µs |
+
+[All measurements](measurements/voice-decision-m1-pro.csv) include the controls and slow samples. The app, task and conversation examples continued through the encoder. Their median times were similar or lower, but p95 increased on this run, from about 5.61 to 7.58 ms for opening an app, 13.61 to 27.54 ms for delegation and 9.52 to 13.78 ms for conversation. Other builds ran during measurement. These figures measure the routing decision alone. They exclude microphone capture, endpoint detection, recognition, task execution, chat and speech playback.
+
+To reproduce, set `BURNOS_MODELS` to the packaged model directory and run `cargo test --release --locked --offline --lib warmed_voice_decisions_by_request -- --ignored --nocapture --test-threads=1`.
+
 ## December 21 · Reuse fixed model instructions
 
 BurnOS used to process every token of its system instructions on each request. The Rust decoder now preserves the complete 32-token blocks common to the built-in header and the actual prompt. The talking and working models each have an independent prefix per loaded decoder. Check for the same token IDs before continuing. A request gets a private copy. No user messages, facts, tool results, audio or generated answers are part of this cache. Loading another model disposes of it.

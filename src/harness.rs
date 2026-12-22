@@ -1,5 +1,6 @@
 //! One authority for speech, replay and the orb. Model messages never enter hear().
 mod answers;
+pub(crate) use answers::without_prediction;
 mod applications;
 mod browser;
 mod calculator;
@@ -1808,14 +1809,7 @@ impl Harness {
             }
             "always on top" | "keep on top" => self.data().topmost = true,
             "disable always on top" => self.data().topmost = false,
-            "only respond when i say your name"
-            | "only listen when i say your name"
-            | "only respond when i say hey burnos"
-            | "only respond when i say hey burn os"
-            | "require your name every time"
-            | "require wake word every turn"
-            | "require my wake word every time"
-            | "require the wake word every time" => {
+            request if commands::require_name(request) => {
                 self.data().require_name = true;
                 self.store.save()?;
                 if self.profile().wake.is_none() {

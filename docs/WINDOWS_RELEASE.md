@@ -1,5 +1,7 @@
 # Windows x64 checks
 
+Follow the [paired build procedure](v2/BUILDS.md) to keep this executable and the Mac bundle on the same Git revision.
+
 Both builds come from the root [Cargo workspace](../Cargo.toml). Use the reviewed `x86_64-pc-windows-gnullvm` target and an LLVM MinGW toolchain with `x86_64-w64-mingw32-clang` available. From a development Mac with that toolchain on PATH, run the following commands.
 
 ```sh

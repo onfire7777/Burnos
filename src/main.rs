@@ -76,6 +76,15 @@ fn main() -> Result<()> {
             "{}",
             burnos::brain::Brain::load(Path::new(path))?.ask(&text.join(" "))?
         ),
+        ["--version"] => {
+            println!("BurnOS {}", env!("CARGO_PKG_VERSION"));
+            if let Some(id) = burnos::platform::build::ID {
+                if burnos::platform::build::current().is_none() {
+                    return Err("Invalid embedded build ID".into());
+                }
+                println!("{id}");
+            }
+        }
         ["cards", dir] => burnos::ui::preview(Path::new(dir))?,
         ["preview", out] => burnos::orb::preview(Path::new(out))?,
         ["pack", source, out] => speech::prepare(Path::new(source), Path::new(out))?,

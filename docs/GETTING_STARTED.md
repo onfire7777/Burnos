@@ -2,6 +2,8 @@
 
 This branch builds both desktop apps from the same Rust source. A previous Windows release cannot install this alpha. Use a packaged build or supply the model files below.
 
+Say **“What build are you?”** to identify the running copy. A [paired build](v2/BUILDS.md) shows its number and the first ten characters of the source revision. A development binary without an embedded ID reports that limitation. This works offline.
+
 ## First conversation
 
 1. Open BurnOS. Grant microphone permission in the operating system when you are ready. The orb can listen without signing into a provider.

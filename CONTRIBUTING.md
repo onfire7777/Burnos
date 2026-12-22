@@ -8,4 +8,4 @@ Begin with the [setup guide](docs/GETTING_STARTED.md) and [migration cases](docs
 4. For speed changes, measure the same workload on the same hardware before and after. Keep correctness checks and show regressions alongside improvements.
 5. Include the revision, platform, Rust version, model ID, test case and result in the review. Remove personal paths, accounts, keys, audio, transcripts and memory records.
 
-Keep weights, private configuration, binary builds and profiles out of Git. Contributions are licensed under this repository’s [MIT license](LICENSE). Preserve third-party notices.
+For shared desktop builds, [verify the Mac and Windows pair](docs/v2/BUILDS.md) before announcing a build number. Keep weights, private configuration, binary builds and profiles out of Git. Contributions are licensed under this repository’s [MIT license](LICENSE). Preserve third-party notices.

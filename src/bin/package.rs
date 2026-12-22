@@ -1,6 +1,8 @@
 //! Assemble a new bundle or portable directory. This tool never modifies an install.
 #[path = "shared/memory_bundle.rs"]
 mod bundle;
+#[path = "shared/pair.rs"]
+mod pair;
 use burnos::{Result, browser_runtime, hash_file};
 use std::{env, fs, path::Path};
 const MODELS: [(&str, &str); 7] = [
@@ -38,9 +40,14 @@ fn copy_tree(src: &Path, out: &Path) -> Result<()> {
 }
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if let [command, dir, expected] = args.as_slice()
+        && command == "verify-pair"
+    {
+        return pair::verify(Path::new(dir), expected);
+    }
     let [platform, exe, assets, notices, memory, out, build] = args.as_slice() else {
         return Err(
-            "package mac|windows EXE MODELS NOTICES MEMORY_STAGE NEW_OUTPUT BUILD_NUMBER".into(),
+            "package mac|windows EXE MODELS NOTICES MEMORY_STAGE NEW_OUTPUT BUILD_NUMBER or package verify-pair DIRECTORY BUILD_ID".into(),
         );
     };
     let (root, assets, notices) = (Path::new(out), Path::new(assets), Path::new(notices));
@@ -54,6 +61,7 @@ fn main() -> Result<()> {
     if !matches!(platform.as_str(), "mac" | "windows") {
         return Err("Expected mac or windows".into());
     }
+    pair::check(platform, Path::new(exe), build)?;
     let browser = env::var_os("BURNOS_BROWSER_STAGE")
         .map(|dir| Path::new(&dir).join(platform).join(browser_runtime::FOLDER));
     if let Some(src) = &browser {
@@ -73,6 +81,7 @@ fn main() -> Result<()> {
             fs::create_dir(&r)?;
             fs::copy(exe, bin.join("BurnOS"))?;
             fs::copy("assets/BurnOS.icns", r.join("BurnOS.icns"))?;
+            let mac_version = pair::mac_version(build);
             fs::write(
                 contents.join("Info.plist"),
                 format!(
@@ -84,7 +93,7 @@ fn main() -> Result<()> {
 <key>CFBundleIdentifier</key><string>com.burnos.mac</string>
 <key>CFBundleIconFile</key><string>BurnOS.icns</string>
 <key>CFBundleShortVersionString</key><string>2.0.0</string>
-<key>CFBundleVersion</key><string>{build}</string>
+{mac_version}
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
@@ -143,10 +152,10 @@ fn main() -> Result<()> {
         }
     }
     burnos::speaker::prepare(&models)?;
-    fs::write(
-        resources.join("version.txt"),
-        format!("{} build {build}\n", env!("CARGO_PKG_VERSION")),
-    )?;
+    fs::write(resources.join("version.txt"), pair::version(build))?;
+    if let Some(id) = burnos::platform::build::ID {
+        fs::write(resources.join("build-id.txt"), format!("{id}\n"))?;
+    }
     println!("Built {} for {platform}", root.display());
     Ok(())
 }

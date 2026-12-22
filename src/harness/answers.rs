@@ -3,6 +3,80 @@
 use super::{Card, Harness, Reply, commands, number};
 use std::time::{Duration, Instant};
 
+pub(super) fn build_request(plain: &str) -> bool {
+    matches!(
+        plain,
+        "about burnos"
+            | "about burn os"
+            | "show build info"
+            | "show version"
+            | "which build is running"
+            | "what build is running"
+            | "what build are you"
+            | "what version are you"
+            | "what version am i running"
+            | "what version of burnos am i running"
+            | "what version of burn os am i running"
+            | "what version of burnos is running"
+            | "what version of burn os is running"
+            | "which version of burnos is running"
+            | "which version of burn os is running"
+            | "what build of burnos am i running"
+            | "what build of burn os am i running"
+            | "which burnos build is this"
+            | "which burn os build is this"
+    )
+}
+
+pub(super) fn build_info(build: Option<crate::platform::build::Build<'_>>) -> Reply {
+    let version = env!("CARGO_PKG_VERSION");
+    let platform = if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(windows) {
+        "Windows"
+    } else {
+        std::env::consts::OS
+    };
+    let mut rows = vec![
+        ("Version", version.to_owned()),
+        ("Platform", platform.to_owned()),
+    ];
+    let speech = if let Some(build) = build {
+        rows.push(("Build", build.number.to_string()));
+        rows.push(("Revision", build.revision.chars().take(10).collect()));
+        format!(
+            "You’re running BurnOS build {} on {platform}.",
+            build.number
+        )
+    } else {
+        rows.push(("Build", "Unnumbered".into()));
+        "This copy of BurnOS has no embedded build number.".to_owned()
+    };
+    #[cfg(target_os = "macos")]
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(label) = client_location(
+            &exe,
+            std::env::var_os("HOME")
+                .as_deref()
+                .map(std::path::Path::new),
+        )
+    {
+        rows.push(("Location", label));
+    }
+    let body = rows
+        .iter()
+        .map(|(k, v)| format!("{k} {v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut reply = Reply::new(Card::Caption, body);
+    reply.spoken = speech;
+    reply.view = super::View::Facts {
+        rows,
+        hint: "This running copy · Checked locally",
+    };
+    reply
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn accessibility_status() -> Reply {
     // Check this process. Never ask the OS to prompt or inspect another app.
@@ -218,6 +292,7 @@ pub(crate) fn without_prediction(line: &str) -> bool {
     let plain = commands::polite(line);
     commands::settings(line)
         || commands::require_name(line)
+        || build_request(plain)
         || crate::voice::health::requested(line)
         || super::model_picker::picker_request(plain)
         || question_word(plain).is_some()
@@ -283,6 +358,21 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn about_reports_the_embedded_release_without_speaking_a_path_or_a_revision() {
+        let rev = "13579bdf2468ace013579bdf2468ace013579bdf";
+        let reply = build_info(Some(crate::platform::build::Build {
+            number: 20456,
+            revision: rev,
+        }));
+        assert!(reply.text.contains("Build 20456") && reply.text.contains(&rev[..10]));
+        assert!(reply.spoken.contains("20456") && !reply.spoken.contains(&rev[..6]));
+        assert!(!reply.spoken.contains('/') && !reply.text.contains("/Users/"));
+        assert!(!build_info(None).text.contains("Revision"));
+        assert!(!build_request("what version of rust is running"));
+        assert!(!build_request("open the latest build"));
+    }
 
     #[test]
     fn access_check_exposes_only_known_install_locations() {

@@ -2454,6 +2454,9 @@ impl Harness {
             self.awaiting_setup = true;
             return Ok(Reply::new(Card::Welcome, speaker::SETUP));
         }
+        if answers::build_request(commands::polite(line)) {
+            return Ok(answers::build_info(crate::platform::build::current()));
+        }
         if let Some(reply) = self.voice_health.reply(line, self.profile().require_name) {
             return Ok(reply);
         }
@@ -3215,6 +3218,25 @@ mod tests {
         assert_eq!(h.profile().volume, 30);
         drop(h);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_version_question_does_not_open_a_terminal_or_an_agent() {
+        run(|h, fake| {
+            for line in [
+                "What build are you?",
+                "What version of Burn OS am I running?",
+                "Hey BurnOS, show build info",
+            ] {
+                let r = h.hear(line);
+                assert_eq!(r.card, Card::Caption, "{line}: {r:?}");
+                assert!(
+                    matches!(r.view, View::Facts { .. })
+                        && r.text.contains(env!("CARGO_PKG_VERSION"))
+                );
+            }
+            assert!(h.profile().jobs.is_empty() && fake.0.borrow().is_empty());
+        });
     }
 
     #[test]

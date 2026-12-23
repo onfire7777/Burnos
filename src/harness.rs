@@ -252,6 +252,9 @@ pub struct Harness {
     pub awaiting_setup: bool,
     pub preview_voice: Option<usize>,
     devices: Vec<capta::Device>,
+    // Session-only clipboard history. Nothing here reads the system pasteboard.
+    clipboard_history: crate::clipboard_history::History,
+    clipboard_started: Instant,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
@@ -323,6 +326,11 @@ impl Harness {
             awaiting_setup: false,
             preview_voice: None,
             devices: Vec::new(),
+            clipboard_history: crate::clipboard_history::History::new(
+                crate::clipboard_history::Limits::default(),
+            )
+            .unwrap_or_default(),
+            clipboard_started: Instant::now(),
         })
     }
     /// Desktop and audio diagnostics can consume a two-part spoken reply.
@@ -2360,6 +2368,34 @@ impl Harness {
             self.keep(reply)
         }
     }
+
+    fn clipboard_history_command(&mut self, line: &str) -> Option<Reply> {
+        let asked = commands::polite(line);
+        if !matches!(
+            asked,
+            "what did i copy earlier" | "what did i copy"
+        ) {
+            return None;
+        }
+        let now_ms = self.clipboard_started.elapsed().as_millis() as u64;
+        let previews: Vec<String> = self
+            .clipboard_history
+            .entries(now_ms)
+            .take(4)
+            .map(|entry| {
+                if entry.policy() == crate::clipboard_history::Policy::Protected {
+                    "That item is private.".into()
+                } else {
+                    entry.preview()
+                }
+            })
+            .collect();
+        if previews.is_empty() {
+            return Some(Reply::new(Card::Voice, "There's nothing copied yet."));
+        }
+        Some(Reply::new(Card::Voice, previews.join(". ")))
+    }
+
     fn route(
         &mut self,
         mut line: &str,
@@ -2675,6 +2711,9 @@ impl Harness {
         if let Some(reply) = self.voice_preference(line, raw)? {
             return Ok(reply);
         }
+        if let Some(reply) = self.clipboard_history_command(line) {
+            return Ok(reply);
+        }
         if let Some(answer) = self.instant_answer(line) {
             return Ok(answer);
         }
@@ -2931,6 +2970,35 @@ mod tests {
     fn open(dir: &Path, fake: Fake) -> Harness {
         Harness::open(dir, dir.join("absent"), None, Desktop::new(fake, false)).unwrap()
     }
+
+    #[test]
+    fn spoken_clipboard_history_reports_session_entries_without_reading_the_pasteboard() {
+        run(|h, _| {
+            h.awake = true;
+            let empty = h.hear("what did I copy earlier?");
+            assert_eq!(empty.text, "There's nothing copied yet.");
+            let now = h.clipboard_started.elapsed().as_millis() as u64;
+            h.clipboard_history
+                .capture(now, crate::clipboard_history::Policy::LocalOnly, || {
+                    vec![crate::clipboard_history::Format::Text("Earlier note".into())]
+                })
+                .unwrap();
+            let found = h.hear("what did I copy earlier?");
+            assert!(found.text.contains("Earlier note"), "{}", found.text);
+            let protected = h.clipboard_history.capture(
+                now,
+                crate::clipboard_history::Policy::Protected,
+                || vec![crate::clipboard_history::Format::Text("secret".into())],
+            );
+            assert!(matches!(
+                protected,
+                Ok(crate::clipboard_history::Recorded::Redacted(_))
+            ));
+            let again = h.hear("what did I copy earlier?");
+            assert!(!again.text.contains("secret"), "{}", again.text);
+        });
+    }
+
     fn run(f: impl FnOnce(&mut Harness, Fake)) {
         let dir = fixture();
         let fake = Fake::default();

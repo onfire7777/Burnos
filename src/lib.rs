@@ -32,6 +32,7 @@ pub mod brain;
 pub mod browser_runtime;
 mod cloud;
 pub mod commands;
+pub mod continuity;
 pub mod desktop;
 pub mod harness;
 #[doc(hidden)]

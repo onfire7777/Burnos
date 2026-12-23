@@ -291,6 +291,69 @@ fn office_extension(name: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+fn office_agent_request(asked: &str) -> Option<OfficeRequest<'_>> {
+    for prefix in ["read document ", "show document ", "inspect document "] {
+        if let Some(file) = asked.strip_prefix(prefix) {
+            let file = file.trim();
+            if office_extension(file) {
+                return Some(OfficeRequest {
+                    kind: OfficeKind::Read,
+                    file,
+                });
+            }
+        }
+    }
+    if let Some(file) = asked.strip_prefix("read file ") {
+        let file = file.trim();
+        let lower = file.to_ascii_lowercase();
+        if [".docx", ".xlsx", ".pptx", ".pdf"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+        {
+            return Some(OfficeRequest {
+                kind: OfficeKind::Read,
+                file,
+            });
+        }
+    }
+    for prefix in ["search document ", "search office document "] {
+        if let Some(rest) = asked.strip_prefix(prefix) {
+            if let Some((file, query)) = rest.split_once(" for ") {
+                let file = file.trim();
+                let query = query.trim();
+                if office_extension(file) && !query.is_empty() {
+                    return Some(OfficeRequest {
+                        kind: OfficeKind::Find(query),
+                        file,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn office_capabilities_text() -> String {
+    let registry = crate::office::OfficeRegistry::with_builtins();
+    let names = registry
+        .all_capabilities()
+        .into_iter()
+        .map(|caps| {
+            let name = caps.format.display_name();
+            if caps.read_only {
+                format!("{name} (read only)")
+            } else {
+                name.to_string()
+            }
+        })
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        "No office formats are available.".into()
+    } else {
+        format!("Office formats: {}.", names.join(", "))
+    }
+}
+
 fn office_request(asked: &str) -> Option<OfficeRequest<'_>> {
     for prefix in ["read the document ", "read the report "] {
         if let Some(file) = asked.strip_prefix(prefix) {
@@ -2737,8 +2800,56 @@ impl Harness {
 
     fn office_command(&mut self, line: &str) -> Option<Reply> {
         let asked = commands::polite(line);
+        if matches!(
+            asked,
+            "office capabilities"
+                | "document capabilities"
+                | "what office formats do you support"
+                | "what document formats do you support"
+                | "supported office formats"
+                | "supported document formats"
+        ) {
+            return Some(Reply::new(Card::Voice, office_capabilities_text()));
+        }
+        if let Some(query) = asked
+            .strip_prefix("search documents for ")
+            .or_else(|| asked.strip_prefix("search office documents for "))
+        {
+            let query = query.trim();
+            if query.is_empty() {
+                return None;
+            }
+            return Some(Reply::new(Card::Voice, self.office_workspace_search(query)));
+        }
+        if let Some(request) = office_agent_request(asked) {
+            return Some(Reply::new(Card::Voice, self.office_reply(request)));
+        }
         let request = office_request(asked)?;
         Some(Reply::new(Card::Voice, self.office_reply(request)))
+    }
+
+    fn office_workspace_search(&self, query: &str) -> String {
+        let registry = crate::office::OfficeRegistry::with_builtins();
+        let search = crate::office::SearchQuery::substring(query);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        match registry.search_workspace(&self.workspace, Path::new(""), &search, &cancel) {
+            Ok(report) if report.hits.is_empty() => format!("No matches for {query}."),
+            Ok(report) => report
+                .hits
+                .iter()
+                .take(4)
+                .map(|hit| {
+                    let name = hit.path.display().to_string();
+                    if hit.hit.snippet.trim().is_empty() {
+                        name
+                    } else {
+                        format!("{name}: {}", hit.hit.snippet.trim())
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(". "),
+            Err(error) => office_error(&error),
+        }
     }
 
     fn office_reply(&self, request: OfficeRequest<'_>) -> String {
@@ -3553,6 +3664,75 @@ mod tests {
         });
     }
 
+
+    #[test]
+    fn spoken_office_agent_phrases_use_the_local_document_registry() {
+        run(|h, _| {
+            h.awake = true;
+            fs::write(
+                h.workspace.join("roadmap.md"),
+                "# Release Overview\n\nLocal office reading works.\n",
+            )
+            .unwrap();
+            let read = h.hear("read document roadmap.md");
+            assert!(
+                read.text.contains("Local office reading works"),
+                "{}",
+                read.text
+            );
+            let shown = h.hear("show document roadmap.md");
+            assert!(
+                shown.text.contains("Local office reading works"),
+                "{}",
+                shown.text
+            );
+            let inspected = h.hear("inspect document roadmap.md");
+            assert!(
+                inspected.text.contains("Local office reading works"),
+                "{}",
+                inspected.text
+            );
+            let found = h.hear("search document roadmap.md for office reading");
+            assert!(
+                found.text.contains("Local office reading works"),
+                "{}",
+                found.text
+            );
+            let across = h.hear("search documents for office reading");
+            assert!(across.text.contains("roadmap.md"), "{}", across.text);
+            let caps = h.hear("office capabilities");
+            assert!(caps.text.starts_with("Office formats:"), "{}", caps.text);
+            let plain = h.hear("read file roadmap.md");
+            assert!(
+                plain.text.contains("Local office reading works"),
+                "{}",
+                plain.text
+            );
+            fs::copy(
+                "tests/fixtures/office/docx/handbook.docx",
+                h.workspace.join("handbook.docx"),
+            )
+            .unwrap();
+            let office_file = h.hear("read file handbook.docx");
+            assert!(
+                !office_file.text.is_empty()
+                    && office_file.text != "The document couldn't be opened.",
+                "{}",
+                office_file.text
+            );
+            assert!(
+                !office_file.text.contains("PK"),
+                "{}",
+                office_file.text
+            );
+            let kept = h.hear("read the document roadmap.md");
+            assert!(
+                kept.text.contains("Local office reading works"),
+                "{}",
+                kept.text
+            );
+        });
+    }
 
     #[test]
     fn spoken_durable_job_request_reaches_continuity() {

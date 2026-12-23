@@ -2713,6 +2713,81 @@ impl Harness {
 
 
 
+    fn adapter_pdf_sources_command(&mut self, line: &str) -> Option<Reply> {
+        let asked = commands::polite(line);
+        let file = asked
+            .strip_prefix("show the sources in ")
+            .or_else(|| asked.strip_prefix("show sources in "))?;
+        let file = file.trim();
+        if !file.to_ascii_lowercase().ends_with(".pdf") {
+            return None;
+        }
+        Some(Reply::new(Card::Voice, self.adapter_pdf_sources(file)))
+    }
+
+    fn adapter_pdf_sources(&self, file: &str) -> String {
+        let path = Path::new(file);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return "The document couldn't be opened.".into();
+        }
+        let bytes = match std::fs::read(self.workspace.join(path)) {
+            Ok(bytes) => bytes,
+            Err(_) => return "The document couldn't be opened.".into(),
+        };
+        let source = crate::adapters::pdf::PdfSourceMeta {
+            source_id: file.replace(' ', "_"),
+            title: Some(file.to_string()),
+            retrieved_at_ms: 0,
+            trust: crate::adapters::core::TrustLevel::LocalData,
+        };
+        let cancel = crate::adapters::core::CancelToken::standalone();
+        match crate::adapters::pdf::PdfExtractAdapter::extract_bytes(
+            &bytes,
+            source,
+            &crate::adapters::pdf::PdfExtractOptions::default(),
+            &cancel,
+            None,
+        ) {
+            Ok(result) if result.data.citations.is_empty() => {
+                if result.spoken.headline.trim().is_empty() {
+                    "No sources were found in that PDF.".into()
+                } else {
+                    result.spoken.headline
+                }
+            }
+            Ok(result) => {
+                let mut parts = Vec::new();
+                if !result.spoken.headline.trim().is_empty() {
+                    parts.push(result.spoken.headline.trim().to_string());
+                }
+                for citation in result.data.citations.iter().take(4) {
+                    let excerpt = citation.excerpt.trim();
+                    if excerpt.is_empty() {
+                        parts.push(format!("{} page {}.", citation.citation_id, citation.page));
+                    } else {
+                        parts.push(format!(
+                            "{} page {}: {}",
+                            citation.citation_id, citation.page, excerpt
+                        ));
+                    }
+                }
+                clip_spoken(&parts.join(" "))
+            }
+            Err(error) => {
+                let text = format!("{error:?}");
+                if text.to_lowercase().contains("encrypt") {
+                    "That PDF is encrypted, so its sources can't be read.".into()
+                } else {
+                    "The PDF sources couldn't be read.".into()
+                }
+            }
+        }
+    }
+
     fn registry_voice_command(&mut self, line: &str) -> Option<Reply> {
         let asked = commands::polite(line);
         let query = match asked {
@@ -3439,6 +3514,9 @@ impl Harness {
         if let Some(reply) = self.registry_voice_command(line) {
             return Ok(reply);
         }
+        if let Some(reply) = self.adapter_pdf_sources_command(line) {
+            return Ok(reply);
+        }
         if let Some(answer) = self.instant_answer(line) {
             return Ok(answer);
         }
@@ -3841,6 +3919,24 @@ mod tests {
                 "{}",
                 kept.text
             );
+        });
+    }
+
+    #[test]
+    fn spoken_pdf_sources_use_the_pdf_adapter() {
+        run(|h, _| {
+            h.awake = true;
+            fs::copy(
+                "tests/fixtures/office/pdf/handbook.pdf",
+                h.workspace.join("handbook.pdf"),
+            )
+            .unwrap();
+            let sources = h.hear("show the sources in handbook.pdf");
+            assert!(!sources.text.is_empty(), "{}", sources.text);
+            assert_ne!(sources.text, "The document couldn't be opened.");
+            assert_ne!(sources.text, "The PDF sources couldn't be read.", "{}", sources.text);
+            let memory = h.hear("show sources");
+            assert_ne!(memory.text, sources.text);
         });
     }
 

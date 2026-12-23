@@ -291,6 +291,61 @@ fn office_extension(name: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+fn registry_scope() -> crate::registry::ScopeContext {
+    crate::registry::ScopeContext::read_only_workspace("local", "workspace")
+}
+
+fn registry_layer() -> (
+    crate::registry::BoundedRouter,
+    crate::registry::ScopeContext,
+) {
+    let router = crate::registry::BoundedRouter::new(crate::registry::Registry::new());
+    (router, registry_scope())
+}
+
+fn registry_catalog(query: crate::registry::ListQuery) -> String {
+    let (router, scope) = registry_layer();
+    let layer = crate::registry::VoiceAccessLayer::new(&router);
+    layer
+        .catalog_page(&scope, &query, 1, crate::registry::voice::DEFAULT_CATALOG_PAGE_SIZE)
+        .spoken_summary
+}
+
+fn registry_describe(target: &str) -> String {
+    if target.is_empty() {
+        return "Name the tool or skill to describe.".into();
+    }
+    let (router, scope) = registry_layer();
+    let layer = crate::registry::VoiceAccessLayer::new(&router);
+    match layer.describe(target, &scope) {
+        Some(card) => {
+            let summary = card.spoken_summary.trim();
+            if summary.is_empty() {
+                card.spoken_name
+            } else {
+                format!("{}. {}", card.spoken_name, summary)
+            }
+        }
+        None => format!("I couldn't find {target} in the tool catalog."),
+    }
+}
+
+fn registry_discover(utterance: &str) -> String {
+    if utterance.is_empty() {
+        return "Name the tool to find.".into();
+    }
+    let (router, scope) = registry_layer();
+    let layer = crate::registry::VoiceAccessLayer::new(&router);
+    match layer.discover_utterance(utterance, &scope) {
+        crate::registry::DiscoveryOutcome::ClearMatch { candidate, .. } => {
+            candidate.descriptor.voice.spoken_name.clone()
+        }
+        crate::registry::DiscoveryOutcome::Ambiguous { prompt, .. } => prompt.spoken_prompt,
+        crate::registry::DiscoveryOutcome::Negated { spoken_message, .. }
+        | crate::registry::DiscoveryOutcome::NoMatch { spoken_message, .. } => spoken_message,
+    }
+}
+
 fn office_agent_request(asked: &str) -> Option<OfficeRequest<'_>> {
     for prefix in ["read document ", "show document ", "inspect document "] {
         if let Some(file) = asked.strip_prefix(prefix) {
@@ -2658,6 +2713,40 @@ impl Harness {
 
 
 
+    fn registry_voice_command(&mut self, line: &str) -> Option<Reply> {
+        let asked = commands::polite(line);
+        let query = match asked {
+            "what can i do here" | "show the tool catalog" | "list the tool catalog" => {
+                crate::registry::ListQuery::all()
+            }
+            "list tools" | "show tools" | "what tools are available" => {
+                crate::registry::ListQuery::tools()
+            }
+            "what skills are available" | "list registered skills" => {
+                crate::registry::ListQuery::skills()
+            }
+            _ => {
+                if let Some(target) = asked
+                    .strip_prefix("describe tool ")
+                    .or_else(|| asked.strip_prefix("describe skill "))
+                {
+                    return Some(Reply::new(
+                        Card::Voice,
+                        registry_describe(target.trim()),
+                    ));
+                }
+                if let Some(utterance) = asked.strip_prefix("find a tool ") {
+                    return Some(Reply::new(
+                        Card::Voice,
+                        registry_discover(utterance.trim()),
+                    ));
+                }
+                return None;
+            }
+        };
+        Some(Reply::new(Card::Voice, registry_catalog(query)))
+    }
+
     fn continuity_command(&mut self, raw: &str) -> Option<Reply> {
         crate::continuity::assistant::parse_command(raw, None)?;
         if self.continuity.is_none() {
@@ -3347,6 +3436,9 @@ impl Harness {
         if let Some(reply) = self.continuity_command(raw) {
             return Ok(reply);
         }
+        if let Some(reply) = self.registry_voice_command(line) {
+            return Ok(reply);
+        }
         if let Some(answer) = self.instant_answer(line) {
             return Ok(answer);
         }
@@ -3748,6 +3840,39 @@ mod tests {
                 kept.text.contains("Local office reading works"),
                 "{}",
                 kept.text
+            );
+        });
+    }
+
+    #[test]
+    fn spoken_registry_catalog_uses_the_voice_access_layer() {
+        run(|h, _| {
+            h.awake = true;
+            let catalog = h.hear("what can i do here");
+            assert_eq!(
+                catalog.text,
+                "No matching tools or skills are available in this scope."
+            );
+            let tools = h.hear("list tools");
+            assert_eq!(
+                tools.text,
+                "No matching tools or skills are available in this scope."
+            );
+            let missing = h.hear("describe tool calendar");
+            assert_eq!(missing.text, "I couldn't find calendar in the tool catalog.");
+            let skills = h.hear("list skills");
+            assert_ne!(
+                skills.text,
+                "No matching tools or skills are available in this scope.",
+                "{}",
+                skills.text
+            );
+            let help = h.hear("what can you do");
+            assert_ne!(
+                help.text,
+                "No matching tools or skills are available in this scope.",
+                "{}",
+                help.text
             );
         });
     }

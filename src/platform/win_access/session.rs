@@ -29,6 +29,7 @@ use windows::{
     core::BSTR,
 };
 
+mod agent;
 mod calculator;
 mod grid;
 type Node = IUIAutomationElement;
@@ -569,6 +570,40 @@ impl Session {
         }
         Ok(target)
     }
+    fn checked_control(
+        &self,
+        controls: &[Control],
+        index: usize,
+        ticket: &Ticket,
+    ) -> Result<&Control> {
+        let previous = self.controls.as_deref().ok_or(STALE)?;
+        if previous.len() != controls.len() {
+            return Err(STALE.into());
+        }
+        for (old, new) in previous.iter().zip(controls) {
+            if !ticket.pending() || !self.same_control(old, new)? {
+                return Err(STALE.into());
+            }
+        }
+        previous.get(index).ok_or_else(|| STALE.into())
+    }
+
+    fn enter(&mut self, t: &Target, text: &str, ticket: &Ticket) -> Result<String> {
+        let b = self.bound(t)?;
+        let units = text_units(text).ok_or("Use a short, single-line text insertion.")?;
+        match b.editor {
+            Editor::None => Err("Choose an editable text field first.".into()),
+            Editor::Native => {
+                self.verify(t, ticket)?;
+                let caret = b.os.replace(units, b.selection.ok_or(CHANGED)?, ticket)?;
+                // Continue dictation only at the newly acknowledged caret.
+                self.bound.as_mut().ok_or(UNKNOWN)?.selection = Some((caret, caret));
+                Ok("Inserted text.".into())
+            }
+            Editor::Value => self.append(b, units, ticket),
+        }
+    }
+
     pub fn dispatch(&mut self, ticket: &Ticket, proposal: &Proposal) -> Result<String> {
         let t = &proposal.target;
         let b = self.bound(t)?;
@@ -591,18 +626,11 @@ impl Session {
                 };
                 let controls = self.scan(b, ticket, scan)?;
                 let old = if let Some(index) = proposal.selected_index() {
-                    if previous.len() != controls.len() {
+                    let old = self.checked_control(&controls, index, ticket)?;
+                    if normal(&old.label) != *name {
                         return Err(STALE.into());
                     }
-                    for (old, new) in previous.iter().zip(&controls) {
-                        if !ticket.pending() || !self.same_control(old, new)? {
-                            return Err(STALE.into());
-                        }
-                    }
-                    previous
-                        .get(index)
-                        .filter(|c| normal(&c.label) == *name)
-                        .ok_or(STALE)?
+                    old
                 } else {
                     let old = named(previous, name)?;
                     let new = named(&controls, name)?;
@@ -615,20 +643,7 @@ impl Session {
                 // serves only as evidence that this same action still exists.
                 self.act(b, old, ticket)?
             }
-            Command::Type(text) => {
-                let units = text_units(text).ok_or("Use a short, single-line text insertion.")?;
-                match b.editor {
-                    Editor::None => return Err("Choose an editable text field first.".into()),
-                    Editor::Native => {
-                        self.verify(t, ticket)?;
-                        let caret = b.os.replace(units, b.selection.ok_or(CHANGED)?, ticket)?;
-                        // Continue dictation only at the newly acknowledged caret.
-                        self.bound.as_mut().ok_or(UNKNOWN)?.selection = Some((caret, caret));
-                        "Inserted text.".into()
-                    }
-                    Editor::Value => self.append(b, units, ticket)?,
-                }
-            }
+            Command::Type(text) => self.enter(t, text, ticket)?,
             Command::Press(key) if b.native_focus => {
                 self.verify(t, ticket)?;
                 b.os.press(key, ticket)?

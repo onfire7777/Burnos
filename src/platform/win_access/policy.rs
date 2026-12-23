@@ -1,6 +1,9 @@
 //! Pure guards for the Windows worker. Also runnable with rustc --test on a Mac.
 use std::{
-    sync::atomic::{AtomicU8, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -10,17 +13,30 @@ const CANCELLED: u8 = 2;
 
 /// A single action may cross this boundary once. Abandoning a slow read
 /// prevents the worker from eventually delivering the action after timeout.
+#[derive(Clone)]
 pub(crate) struct Ticket {
     expires: Instant,
-    state: AtomicU8,
+    state: Arc<AtomicU8>,
 }
 
 impl Ticket {
     pub(crate) fn new(budget: Duration) -> Self {
         Self {
             expires: Instant::now() + budget,
-            state: AtomicU8::new(WAITING),
+            state: Arc::new(AtomicU8::new(WAITING)),
         }
+    }
+
+    /// A fresh worker budget must never extend a local review or detach its stop handle.
+    pub(crate) fn limited(&self, budget: Duration) -> Self {
+        Self {
+            expires: self.expires.min(Instant::now() + budget),
+            state: self.state.clone(),
+        }
+    }
+
+    pub(crate) fn same_gate(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
     }
 
     pub(crate) fn pending(&self) -> bool {
@@ -33,6 +49,11 @@ impl Ticket {
                 .state
                 .compare_exchange(WAITING, STARTED, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
+    }
+
+    /// Distinguish a refused request from an uncertain, non-repeatable effect.
+    pub(crate) fn started(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STARTED
     }
 
     pub(crate) fn cancel(&self) -> bool {
@@ -89,6 +110,23 @@ pub(crate) fn fits(selection: (u32, u32), units: usize, length: usize, limit: us
             .is_some_and(|new_length| new_length <= limit)
 }
 
+/// Windows keeps suspended apps and other desktops "visible" but cloaked. An
+/// unreadable state is no evidence that a person can see the window.
+pub(crate) fn uncloaked(status: i32, cloaked: u32) -> bool {
+    status == 0 && cloaked == 0
+}
+
+/// Longest caption, in UTF-16 units, that the foreground check reads whole. The
+/// window list must not accept more, or that window could never be inspected.
+pub(crate) const CAPTION: usize = 512;
+
+/// A caption for the window list. Read one unit past CAPTION to tell a caption
+/// that fits from one that Windows cut short.
+pub(crate) fn caption(units: &[u16]) -> Option<String> {
+    let text = String::from_utf16(units).ok()?;
+    (units.len() <= CAPTION).then(|| text.trim().into())
+}
+
 pub(crate) fn native_edit(class: &str) -> bool {
     matches!(
         class,
@@ -111,6 +149,34 @@ mod tests {
         assert!(sent.start());
         assert!(!sent.start());
         assert!(!sent.cancel()); // Must report unknown outcome, not "nothing was sent".
+    }
+
+    #[test]
+    fn worker_deadline_can_only_shorten_review_and_shares_its_stop_gate() {
+        let review = Ticket::new(Duration::from_secs(30));
+        let expired = review.limited(Duration::ZERO);
+        assert!(!expired.start());
+        assert!(!expired.limited(Duration::from_secs(5)).start());
+        let worker = review.limited(Duration::from_secs(2));
+        assert!(worker.same_gate(&review));
+        assert!(review.cancel());
+        assert!(!worker.start());
+        let other = Ticket::new(Duration::from_secs(30));
+        assert!(!worker.same_gate(&other));
+        assert!(other.limited(Duration::from_secs(2)).start());
+        assert!(other.started());
+        assert!(!other.cancel());
+    }
+
+    #[test]
+    fn agent_can_distinguish_cancellation_from_an_uncertain_effect() {
+        let stopped = Ticket::new(Duration::from_secs(5));
+        assert!(stopped.cancel());
+        assert!(!stopped.started());
+        let dispatched = Ticket::new(Duration::from_secs(5));
+        assert!(!dispatched.started());
+        assert!(dispatched.start());
+        assert!(dispatched.started());
     }
 
     #[test]
@@ -157,6 +223,34 @@ mod tests {
         assert!(!fits((2, 9), 1, 6, 6));
         assert!(!fits((5, 2), 2, 6, 8));
         assert!(!fits((0, 0), 1, usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn a_cloaked_or_unreadable_window_is_not_on_screen() {
+        assert!(uncloaked(0, 0));
+        assert!(!uncloaked(0, 1)); // Hidden by its app.
+        assert!(!uncloaked(0, 2)); // Suspended, or on another desktop.
+        assert!(!uncloaked(0x8007_0006_u32 as i32, 0));
+    }
+
+    #[test]
+    fn a_listed_caption_is_one_the_foreground_check_reads_whole() {
+        // GetWindowTextW copies at most one unit less than the buffer holds.
+        let copied = |text: &str, buffer: usize| -> Vec<u16> {
+            text.encode_utf16().take(buffer - 1).collect()
+        };
+        for length in [1, CAPTION - 1, CAPTION] {
+            let text = "x".repeat(length);
+            let checked = String::from_utf16_lossy(&copied(&text, CAPTION + 1));
+            assert_eq!(caption(&copied(&text, CAPTION + 2)), Some(checked));
+        }
+        for length in [CAPTION + 1, CAPTION + 90] {
+            assert_eq!(caption(&copied(&"x".repeat(length), CAPTION + 2)), None);
+        }
+        // Trailing spaces must not turn a cut caption into one that fits.
+        let padded = format!("Orbit{}more", " ".repeat(CAPTION));
+        assert_eq!(caption(&copied(&padded, CAPTION + 2)), None);
+        assert_eq!(caption(&[0xd83c]), None); // Half of an emoji.
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::{
     Result,
     desktop::{Backend, Proposal, Target},
 };
-use policy::Ticket;
+pub(super) use policy::{CAPTION, Ticket};
 use session::Session;
 use std::{
     sync::{
@@ -70,11 +70,20 @@ pub struct Native {
 }
 
 impl Native {
+    const BUDGET: Duration = Duration::from_millis(1800);
+
     fn call<R: Send + 'static>(
         &mut self,
         operation: impl FnOnce(&mut Session, &Ticket) -> Result<R> + Send + 'static,
     ) -> Result<R> {
-        const BUDGET: Duration = Duration::from_millis(1800);
+        self.call_with_ticket(Ticket::new(Self::BUDGET), operation)
+    }
+
+    fn call_with_ticket<R: Send + 'static>(
+        &mut self,
+        ticket: Ticket,
+        operation: impl FnOnce(&mut Session, &Ticket) -> Result<R> + Send + 'static,
+    ) -> Result<R> {
         if self.worker.is_none() {
             self.worker = Some(worker()?);
         }
@@ -82,8 +91,7 @@ impl Native {
             return Err("The previous window is still responding. Please wait.".into());
         }
         let (reply, result) = mpsc::sync_channel(1);
-        let ticket = Arc::new(Ticket::new(BUDGET));
-        let request = ticket.clone();
+        let request = ticket.limited(Self::BUDGET);
         let busy = Busy(self.busy.clone());
         let job: Job = Box::new(move |session| {
             let outcome = if request.pending() {
@@ -116,7 +124,7 @@ impl Native {
             self.worker = None;
             return Err(unavailable.into());
         }
-        match result.recv_timeout(BUDGET) {
+        match result.recv_timeout(Self::BUDGET) {
             Ok(value) => value,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.worker = None;

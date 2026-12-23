@@ -24,6 +24,8 @@ const CONTROL: u32 = WM_APP + 37;
 static LAST_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static PRESSES: AtomicUsize = AtomicUsize::new(0);
 
+mod agent;
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: only this test process's own window and its child controls.
     unsafe {

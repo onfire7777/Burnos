@@ -1,6 +1,7 @@
 //! Win32 checks independent of an app's UIA provider. All messages have an
 //! explicit recipient. Never change the foreground, keyboard state or clipboard.
-use super::policy::{Ticket, expected_caret, fits, native_edit};
+pub(super) mod inventory;
+use super::policy::{CAPTION, Ticket, expected_caret, fits, native_edit};
 use crate::{Result, desktop::Shortcut};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME, HWND},
@@ -118,7 +119,7 @@ impl Foreground {
     }
 
     pub fn title(&self) -> String {
-        let mut title = [0u16; 512];
+        let mut title = [0u16; CAPTION + 1];
         // SAFETY: read only the top-level caption into a bounded buffer.
         let n = unsafe { GetWindowTextW(self.window, title.as_mut_ptr(), title.len() as i32) };
         let text = String::from_utf16_lossy(&title[..n as usize]);

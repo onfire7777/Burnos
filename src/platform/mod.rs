@@ -25,6 +25,8 @@ mod win_access;
 #[cfg(all(test, not(windows)))]
 #[path = "win_access/policy.rs"]
 mod win_access_policy;
+#[cfg(any(windows, test))]
+pub mod win_agent;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

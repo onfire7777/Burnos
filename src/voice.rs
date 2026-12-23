@@ -198,7 +198,7 @@ pub struct Voice {
     events: pending::Inbox,
     input: Sender<Input>,
     speech: playback::Output,
-    opening: Option<(u64, u64, u64)>,
+    opening: Option<(u64, u64, u64, String)>,
 }
 impl Voice {
     pub fn start(assets: PathBuf, profile: &Profile, preload: bool) -> Self {
@@ -592,7 +592,8 @@ impl Voice {
         preview: Option<usize>,
         delivery: speaker::Delivery,
     ) {
-        let Some(id) = playback::generation(&mut self.opening, delivery, &self.levels.output_epoch)
+        let Some((id, delivery)) =
+            playback::generation(&mut self.opening, delivery, text, &self.levels.output_epoch)
         else {
             return;
         };

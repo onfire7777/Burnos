@@ -44,6 +44,7 @@ pub(super) struct Question {
     cancel: Cancel,
     run: u64,
     source: Option<Source>,
+    opening: Option<String>,
 }
 
 impl Drop for Question {
@@ -207,6 +208,7 @@ impl Harness {
             events,
             cancel,
             run,
+            opening: None,
         });
         Ok(Reply::silent(card, "Answering locally · Unsaved"))
     }
@@ -228,6 +230,9 @@ impl Harness {
                 {
                     let mut r = Reply::new(Card::Caption, words);
                     r.delivery = speaker::Delivery::Opening(0, run);
+                    if let Some(q) = self.question.as_mut() {
+                        q.opening = Some(r.spoken.clone());
+                    }
                     return Some(r);
                 }
                 Ok(Event::Done {
@@ -242,9 +247,13 @@ impl Harness {
                         self.question.take();
                         return Some(self.keep(r));
                     }
-                    self.question.take();
+                    let opening = self.question.take().and_then(|q| q.opening.clone());
                     let mut r = Reply::new(Card::Caption, answer);
-                    if self.early_speech {
+                    if self.early_speech
+                        && opening
+                            .as_deref()
+                            .is_none_or(|prefix| r.spoken.starts_with(prefix))
+                    {
                         r.delivery = speaker::Delivery::Finish(0, run);
                     }
                     return Some(r);
@@ -333,6 +342,7 @@ mod tests {
                 run: 1,
                 events,
                 cancel: Arc::new(AtomicBool::new(false)),
+                opening: None,
             });
             tx.send(Event::Propose {
                 id: 0,
@@ -345,6 +355,38 @@ mod tests {
             .unwrap();
             assert!(h.poll().unwrap().spoken.is_empty());
             assert!(!h.busy() && !h.has_pending() && h.profile().jobs.is_empty());
+        });
+    }
+
+    #[test]
+    fn mismatched_question_done_after_opening_downgrades_to_whole() {
+        fixture(|h| {
+            h.enable_early_speech();
+            let (tx, events) = mpsc::channel();
+            h.question = Some(Question {
+                source: None,
+                run: 2,
+                events,
+                cancel: Arc::new(AtomicBool::new(false)),
+                opening: None,
+            });
+            tx.send(Event::Opening(0, 2, "First clause.".into()))
+                .unwrap();
+            let open = h.poll_question().unwrap();
+            assert_eq!(open.delivery, speaker::Delivery::Opening(0, 2));
+            tx.send(Event::Done {
+                id: 0,
+                run: 2,
+                success: true,
+                style: Default::default(),
+                cited: vec![],
+                answer: "Unrelated replacement answer.".into(),
+                trace: vec![],
+            })
+            .unwrap();
+            let done = h.poll_question().unwrap();
+            assert_eq!(done.spoken, "Unrelated replacement answer.");
+            assert_eq!(done.delivery, speaker::Delivery::Whole);
         });
     }
 }

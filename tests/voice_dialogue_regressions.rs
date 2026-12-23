@@ -453,3 +453,16 @@ fn r38_listen_normally_restores_requests_without_the_name() -> Result<()> {
     assert!(reply.text.contains(':'), "{reply:?}");
     Ok(())
 }
+
+// Slice 3 text regression. This does not play speech, so it does not close
+// the live D-13 retest that speech stops promptly.
+#[test]
+fn d13_no_no_no_stop_acknowledges_the_cancellation() -> Result<()> {
+    let dir = ProfileDir::fresh("d13-stop")?;
+    let mut h = open(&dir)?;
+    let reply = h.hear("No, no, no, stop!");
+    assert_eq!(reply.text, "Stopped", "{reply:?}");
+    let quiet = h.hear("Stop talking.");
+    assert_ne!(quiet.text, "Stopped", "{quiet:?}");
+    Ok(())
+}

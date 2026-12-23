@@ -35,25 +35,35 @@ struct Clip {
     audio: Audio,
 }
 
-// Opening and completion share an interruptible generation. A later
-// command, mute or stop must invalidate both, even in the gap between them.
+// Opening and completion share an interruptible generation only when the
+// completion still begins with that opening clause. A later command, mute,
+// stop or mismatched replacement invalidates the stale opening.
 pub(super) fn generation(
-    opening: &mut Option<(u64, u64, u64)>,
+    opening: &mut Option<(u64, u64, u64, String)>,
     delivery: Delivery,
+    text: &str,
     epoch: &AtomicU64,
-) -> Option<u64> {
+) -> Option<(u64, Delivery)> {
     if let Delivery::Finish(job, run) = delivery
-        && let Some((id, attempt, version)) = *opening
-        && (job, run) == (id, attempt)
+        && let Some((id, attempt, version, clause)) = opening.as_ref()
+        && (job, run) == (*id, *attempt)
     {
+        let (version, matches) = (*version, text.starts_with(clause.as_str()));
         *opening = None;
-        return (version == epoch.load(Acquire)).then_some(version);
+        if version != epoch.load(Acquire) {
+            return None;
+        }
+        return if matches {
+            Some((version, delivery))
+        } else {
+            Some((epoch.fetch_add(1, AcqRel) + 1, Delivery::Whole))
+        };
     }
     let version = epoch.fetch_add(1, AcqRel) + 1;
     if let Delivery::Opening(job, run) = delivery {
-        *opening = Some((job, run, version));
+        *opening = Some((job, run, version, text.to_owned()));
     }
-    Some(version)
+    Some((version, delivery))
 }
 
 fn enqueue(pending: &mut VecDeque<Speak>, request: Speak) {
@@ -249,7 +259,7 @@ mod tests {
     fn completion_shares_an_epoch_but_never_restarts_stopped_audio() {
         let mut opening = None;
         let epoch = AtomicU64::new(0);
-        let mut next = |part| generation(&mut opening, part, &epoch);
+        let mut next = |part| generation(&mut opening, part, "", &epoch).map(|(id, _)| id);
         assert_eq!(next(Delivery::Opening(2, 1)), Some(1));
         assert_eq!(next(Delivery::Finish(2, 1)), Some(1));
         assert_eq!(next(Delivery::Opening(3, 1)), Some(2));
@@ -259,6 +269,39 @@ mod tests {
         assert_eq!(next(Delivery::Whole), Some(5));
         assert_eq!(next(Delivery::Finish(4, 1)), None);
         assert_eq!(next(Delivery::Finish(5, 1)), Some(6));
+    }
+
+    #[test]
+    fn mismatched_finish_starts_a_new_whole_delivery() {
+        let mut opening = None;
+        let epoch = AtomicU64::new(0);
+        assert_eq!(
+            generation(&mut opening, Delivery::Opening(2, 1), "First clause.", &epoch),
+            Some((1, Delivery::Opening(2, 1)))
+        );
+        assert_eq!(
+            generation(
+                &mut opening,
+                Delivery::Finish(2, 1),
+                "Unrelated replacement answer.",
+                &epoch
+            ),
+            Some((2, Delivery::Whole))
+        );
+        assert!(opening.is_none());
+        assert_eq!(
+            generation(&mut opening, Delivery::Opening(3, 1), "Same start.", &epoch),
+            Some((3, Delivery::Opening(3, 1)))
+        );
+        assert_eq!(
+            generation(
+                &mut opening,
+                Delivery::Finish(3, 1),
+                "Same start. And the rest.",
+                &epoch
+            ),
+            Some((3, Delivery::Finish(3, 1)))
+        );
     }
 
     #[test]

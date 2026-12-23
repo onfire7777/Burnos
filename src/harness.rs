@@ -257,7 +257,7 @@ pub struct Harness {
     clipboard_started: Instant,
     // One local OCR service. No production recognizer is installed yet.
     ocr: Option<crate::ocr::Ocr>,
-    continuity: Option<crate::continuity::assistant::ContinuityAssistant<crate::continuity::backend::DurableContinuityBackend>>,
+    continuity: Option<crate::continuity::assistant::VoiceJobs<crate::continuity::backend::DurableContinuityBackend>>,
     continuity_context: Option<crate::continuity::assistant::VoiceContext>,
     pending_office_edit: Option<crate::office::PreparedEdit>,
 }
@@ -2661,12 +2661,13 @@ impl Harness {
     fn continuity_command(&mut self, raw: &str) -> Option<Reply> {
         crate::continuity::assistant::parse_command(raw, None)?;
         if self.continuity.is_none() {
-            match crate::continuity::assistant::ContinuityAssistant::open_durable(
+            match crate::continuity::assistant::VoiceJobs::open_durable(
                 &self.store.dir,
                 &self.workspace,
+                crate::continuity::backend::BackendConfig::default(),
             ) {
-                Ok((assistant, context, _)) => {
-                    self.continuity = Some(assistant);
+                Ok((jobs, context, _)) => {
+                    self.continuity = Some(jobs);
                     self.continuity_context = Some(context);
                 }
                 Err(_) => {
@@ -2678,10 +2679,27 @@ impl Harness {
             }
         }
         let context = self.continuity_context.clone()?;
-        let assistant = self.continuity.as_mut()?;
-        assistant
-            .handle_utterance(raw, &context)
-            .map(|turn| turn.reply)
+        let command =
+            crate::continuity::assistant::parse_command(raw, context.wake_phrase.as_deref())?;
+        let jobs = self.continuity.as_mut()?;
+        if jobs.try_dispatch(command, &context).is_err() {
+            return Some(Reply::new(
+                Card::Voice,
+                "Job continuity isn't available right now.",
+            ));
+        }
+        loop {
+            match jobs.try_finish() {
+                Ok(Some(turn)) => return Some(turn.reply),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
+                Err(_) => {
+                    return Some(Reply::new(
+                        Card::Voice,
+                        "Job continuity isn't available right now.",
+                    ));
+                }
+            }
+        }
     }
 
 

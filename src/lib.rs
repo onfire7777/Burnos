@@ -30,6 +30,7 @@ pub mod app;
 pub mod brain;
 #[doc(hidden)]
 pub mod browser_runtime;
+pub mod clipboard_history;
 mod cloud;
 pub mod commands;
 pub mod continuity;

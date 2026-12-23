@@ -1,0 +1,7 @@
+{
+  "plain": "  Ticket 42\r\nCafé ☕  ",
+  "html": "<p>Ticket <em>42</em><br>Café ☕</p>\r\n",
+  "rtf": "{\\rtf1\\ansi Ticket {\\b 42}\\line Caf\\'e9 \\u9749?}",
+  "url": "https://example.invalid/ticket/42#notes",
+  "files": ["/fictional/Office/plan 42.rtf", "D:\\Synthetic\\draft.txt"]
+}

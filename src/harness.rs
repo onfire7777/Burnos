@@ -257,6 +257,8 @@ pub struct Harness {
     clipboard_started: Instant,
     // One local OCR service. No production recognizer is installed yet.
     ocr: Option<crate::ocr::Ocr>,
+    continuity: Option<crate::continuity::assistant::ContinuityAssistant<crate::continuity::backend::DurableContinuityBackend>>,
+    continuity_context: Option<crate::continuity::assistant::VoiceContext>,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
@@ -531,6 +533,8 @@ impl Harness {
             .unwrap_or_default(),
             clipboard_started: Instant::now(),
             ocr: None,
+            continuity: None,
+            continuity_context: None,
         })
     }
     /// Desktop and audio diagnostics can consume a two-part spoken reply.
@@ -2571,6 +2575,33 @@ impl Harness {
 
 
 
+
+    fn continuity_command(&mut self, raw: &str) -> Option<Reply> {
+        crate::continuity::assistant::parse_command(raw, None)?;
+        if self.continuity.is_none() {
+            match crate::continuity::assistant::ContinuityAssistant::open_durable(
+                &self.store.dir,
+                &self.workspace,
+            ) {
+                Ok((assistant, context, _)) => {
+                    self.continuity = Some(assistant);
+                    self.continuity_context = Some(context);
+                }
+                Err(_) => {
+                    return Some(Reply::new(
+                        Card::Voice,
+                        "Job continuity isn't available right now.",
+                    ));
+                }
+            }
+        }
+        let context = self.continuity_context.clone()?;
+        let assistant = self.continuity.as_mut()?;
+        assistant
+            .handle_utterance(raw, &context)
+            .map(|turn| turn.reply)
+    }
+
     fn office_command(&mut self, line: &str) -> Option<Reply> {
         let asked = commands::polite(line);
         let request = office_request(asked)?;
@@ -3048,6 +3079,9 @@ impl Harness {
         if let Some(reply) = self.office_command(line) {
             return Ok(reply);
         }
+        if let Some(reply) = self.continuity_command(raw) {
+            return Ok(reply);
+        }
         if let Some(answer) = self.instant_answer(line) {
             return Ok(answer);
         }
@@ -3380,6 +3414,25 @@ mod tests {
             assert!(found.text.contains("Local office reading works"), "{}", found.text);
             let missing = h.hear("read the document missing.md");
             assert_eq!(missing.text, "The document couldn't be opened.");
+        });
+    }
+
+
+    #[test]
+    fn spoken_durable_job_request_reaches_continuity() {
+        run(|h, _| {
+            h.awake = true;
+            let listed = h.hear("show jobs");
+            assert!(!listed.text.is_empty(), "{}", listed.text);
+            assert_ne!(listed.text, "Job continuity isn't available right now.");
+            let started = h.hear("start a job to count files");
+            assert!(!started.text.is_empty(), "{}", started.text);
+            let again = h.hear("show jobs");
+            assert!(
+                again.text.to_lowercase().contains("count files"),
+                "{}",
+                again.text
+            );
         });
     }
 

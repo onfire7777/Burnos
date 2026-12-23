@@ -24,8 +24,10 @@ use std::{
 
 mod answers;
 mod context;
+mod probe;
 mod remove;
 pub use answers::Quotation;
+pub use probe::{Probe, probe};
 mod revision;
 mod voice;
 pub(crate) use voice::Choice;
@@ -795,19 +797,7 @@ impl Server {
     }
 }
 
-/// Check a staged migration through the supported API without returning
-/// private records, inside the same fixed identity the app will use.
-pub fn probe(dir: &Path, root: &Path) -> Result<(u64, usize)> {
-    let mut s = Server::open(dir, root)?;
-    let count = s.invoke("list_memories", json!({"limit":1}))?["total"]
-        .as_u64()
-        .ok_or("Missing memory count")?;
-    let n = s.invoke("profile_context", json!({}))?["authoritative"]
-        .as_array()
-        .ok_or("Missing profile data")?
-        .len();
-    Ok((count, n))
-}
+// `probe` is implemented in `src/memory/probe.rs`.
 
 #[cfg(test)]
 mod tests {

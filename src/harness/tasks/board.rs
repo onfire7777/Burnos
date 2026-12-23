@@ -175,17 +175,17 @@ impl Harness {
             ));
         }
         let mut r = board.display(self.profile())?;
-        let jobs: Vec<(u64, Vec<String>)> = self
+        let jobs: Vec<(u64, String, String, Vec<String>)> = self
             .data()
             .jobs
             .iter()
-            .map(|job| (job.id, job.evidence.clone()))
+            .map(|job| (job.id, job.goal.clone(), job.result.clone(), job.evidence.clone()))
             .collect();
         let notes: Vec<String> = jobs
             .iter()
-            .filter(|(id, _)| board.order.iter().any(|key| key.0 == *id))
-            .map(|(id, evidence)| {
-                if job_evidence_verified(*id, evidence) {
+            .filter(|(id, _, _, _)| board.order.iter().any(|key| key.0 == *id))
+            .map(|(id, goal, result, evidence)| {
+                if job_evidence_verified(*id, goal, result, evidence) {
                     format!("Task {id} evidence is verified.")
                 } else {
                     format!("Task {id} evidence is not verified.")

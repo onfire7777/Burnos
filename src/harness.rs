@@ -4061,6 +4061,12 @@ mod tests {
             h.data().jobs[0].evidence.push("Read notes.md".into());
             let verified = h.hear("list tasks");
             assert!(verified.text.contains("Task 1 evidence is verified."), "{}", verified.text);
+            h.data().jobs[0].evidence = vec!["Read notes.md failed".into()];
+            let failed = h.hear("list tasks");
+            assert!(failed.text.contains("Task 1 evidence is not verified."), "{}", failed.text);
+            h.data().jobs[0].evidence = vec!["Listed the downloads folder".into()];
+            let unrelated = h.hear("list tasks");
+            assert!(unrelated.text.contains("Task 1 evidence is not verified."), "{}", unrelated.text);
         });
     }
 

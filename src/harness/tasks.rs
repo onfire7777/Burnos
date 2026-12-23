@@ -145,14 +145,18 @@ impl Harness {
 }
 
 
-fn evidence_snapshot(id: u64, evidence: &[String], after: bool) -> Option<crate::orchestration::Snapshot> {
+fn evidence_snapshot(
+    id: u64,
+    evidence_supports_expected: bool,
+    after: bool,
+) -> Option<crate::orchestration::Snapshot> {
     use crate::orchestration::{
         AppContext, AppId, ControlId, ControlState, LabelId, ProcessId, Snapshot, SnapshotId,
         Surface, WindowId,
     };
     let number = std::num::NonZeroU64::new(id.max(1))?;
     let one = std::num::NonZeroU64::new(1)?;
-    let observed = after && !evidence.is_empty();
+    let observed = after && evidence_supports_expected;
     Some(Snapshot {
         id: SnapshotId(number),
         captured_ms: if after { 1 } else { 0 },
@@ -162,7 +166,7 @@ fn evidence_snapshot(id: u64, evidence: &[String], after: bool) -> Option<crate:
             window: WindowId(one),
         }),
         active: None,
-        revision: if after { evidence.len() as u64 } else { 0 },
+        revision: if after && evidence_supports_expected { 1 } else { 0 },
         slot_ready: observed.then_some(crate::orchestration::SlotId(one)),
         controls: vec![ControlState {
             control: ControlId(one),
@@ -176,11 +180,51 @@ fn evidence_snapshot(id: u64, evidence: &[String], after: bool) -> Option<crate:
     })
 }
 
-fn job_evidence_verified(id: u64, evidence: &[String]) -> bool {
-    let Some(before) = evidence_snapshot(id, evidence, false) else {
+fn evidence_reports_failure(evidence: &[String]) -> bool {
+    evidence.iter().any(|line| {
+        let text = line.to_ascii_lowercase();
+        text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| {
+            matches!(word, "failed" | "failure" | "error" | "errors" | "denied" | "timeout")
+        }) || text.contains("couldn't")
+            || text.contains("could not")
+            || text.contains("unable to")
+    })
+}
+
+fn goal_terms(goal: &str) -> Vec<String> {
+    const SKIP: &[&str] = &[
+        "a", "an", "the", "to", "of", "and", "or", "for", "in", "on", "at", "by", "with",
+        "from", "my", "me", "please", "review", "check", "show", "read", "open", "list",
+        "find", "do", "make", "run", "start", "task",
+    ];
+    goal.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| word.len() > 1 && !SKIP.contains(word))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn evidence_shows_expected_result(goal: &str, result: &str, evidence: &[String]) -> bool {
+    if evidence.is_empty() || evidence_reports_failure(evidence) {
+        return false;
+    }
+    let recorded = evidence.join(" ").to_ascii_lowercase();
+    let mut terms = goal_terms(goal);
+    if terms.is_empty() {
+        terms = goal_terms(result);
+    }
+    if terms.is_empty() {
+        return false;
+    }
+    terms.iter().any(|term| recorded.contains(term))
+}
+
+fn job_evidence_verified(id: u64, goal: &str, result: &str, evidence: &[String]) -> bool {
+    let supports = evidence_shows_expected_result(goal, result, evidence);
+    let Some(before) = evidence_snapshot(id, supports, false) else {
         return false;
     };
-    let Some(after) = evidence_snapshot(id, evidence, true) else {
+    let Some(after) = evidence_snapshot(id, supports, true) else {
         return false;
     };
     let diff = crate::orchestration::diff_snapshots(&before, &after);

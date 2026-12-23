@@ -5,6 +5,7 @@ mod duplex_tests;
 mod echo;
 pub(crate) mod health;
 mod input_quality;
+mod final_repair;
 pub use health::Report as VoiceReport;
 mod interruption;
 #[cfg(test)]
@@ -35,6 +36,9 @@ pub enum Event {
     Problem(String),
     StreamClosed(u64, capta::Error),
     AudioDrop,
+    RepeatHint {
+        epoch: u64,
+    },
     Interrupted {
         epoch: u64,
         action: Interruption,
@@ -229,6 +233,8 @@ impl Voice {
             let _ = tx.send(Event::Loaded(start.elapsed()));
             let mut prepared = None::<Prepared>;
             let mut name = crate::commands::NameWindow::default();
+            let mut repair = final_repair::FinalRepair::new(0);
+            let mut repair_utterance = 0u64;
             loop {
                 // Expire an abandoned preview even when the input device is closed.
                 let message = if prepared.is_some() {
@@ -301,11 +307,51 @@ impl Voice {
                     name.clear();
                     false
                 };
-                if let Some(line) = normalized.as_deref() {
-                    if count && result.as_ref().is_ok_and(|raw| raw.trim().is_empty()) {
+                if let Ok(raw) = result.as_ref() {
+                    if repair.active_generation() != epoch {
+                        let _ = repair.reset(epoch);
+                    }
+                    repair_utterance = repair_utterance.wrapping_add(1);
+                    let addressed = !audio.options.require_name
+                        || continuation
+                        || audio.options.awake;
+                    let outcome = repair.evaluate(
+                        final_repair::TurnKey::new(epoch, repair_utterance),
+                        if reused {
+                            final_repair::DecodeStage::FINAL_REUSED
+                        } else {
+                            final_repair::DecodeStage::FINAL_FRESH
+                        },
+                        final_repair::TurnContext {
+                            turn_open: true,
+                            awake: audio.options.awake || continuation || !audio.options.require_name,
+                            addressing: if addressed {
+                                final_repair::Addressing::Satisfied
+                            } else {
+                                final_repair::Addressing::Unmet
+                            },
+                            muted: audio.options.muted,
+                            input_off: false,
+                            overlap: audio.overlap,
+                            dictating: audio.options.dictating,
+                            review_active: false,
+                            protected_flow: false,
+                        },
+                        raw.clone(),
+                    );
+                    if count && raw.trim().is_empty() {
                         meters.health.missed(health::Miss::Blank);
+                        if outcome.hint().is_some()
+                            && tx
+                                .deliver(Event::RepeatHint { epoch }, ticket)
+                                .is_err()
+                        {
+                            break;
+                        }
                         continue;
                     }
+                }
+                if let Some(line) = normalized.as_deref() {
                     if !audio.options.dictating
                         && !continuation
                         && !crate::commands::accepts_turn(line, wake, audio.options.require_name)

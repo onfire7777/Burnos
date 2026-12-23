@@ -458,6 +458,13 @@ impl App {
                 }
                 Event::Interrupted { action, .. } => self.turn(true, |h| h.interrupt(action)),
                 Event::AudioDrop => self.turn(true, Harness::input_gap),
+                Event::RepeatHint { .. } => {
+                    if !self.h.has_pending() && !self.h.dictating {
+                        self.turn(false, |_| {
+                            Reply::new(Card::Voice, "I missed that. Please repeat.")
+                        })
+                    }
+                }
             }
         }
         if !self.primed && !self.testing && self.loaded && self.stream && !self.h.muted {

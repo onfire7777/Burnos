@@ -210,7 +210,7 @@ fn expand_contracted_negations(text: &str) -> String {
         "didn't", "wasn't", "weren't", "isn't", "hasn't", "haven't", "hadn't",
         "doesn't", "don't", "won't", "can't", "aren't", "shouldn't", "wouldn't",
         "mustn't", "couldn't", "needn't", "mightn't", "shan't", "ain't",
-        "oughtn't", "daren't",
+        "oughtn't", "daren't", "mayn't",
     ] {
         text = text.replace(contraction, " not ");
     }

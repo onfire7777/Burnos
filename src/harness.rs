@@ -4141,6 +4141,8 @@ mod tests {
                 "The notes ain\u{2019}t updated",
                 "The notes oughtn't update",
                 "The notes daren't update",
+                "The notes mayn't update",
+                "The notes mayn\u{2019}t update",
             ] {
                 h.data().jobs[0].evidence = vec![line.into()];
                 let contracted = h.hear("list tasks");

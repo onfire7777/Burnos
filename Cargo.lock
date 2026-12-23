@@ -165,6 +165,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "burnos-termws"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "burnos-termws"
 version = "0.1.0"

@@ -34,6 +34,34 @@ pub(super) struct Picker {
     active: OpenFolder,
     page: Option<(Instant, Page)>,
     reading: Option<Reading>,
+    workspaces: burnos_termws::WorkspaceRegistry,
+    pinned: Option<burnos_termws::PinnedWorkspace>,
+}
+
+fn remember_workspace(
+    registry: &mut burnos_termws::WorkspaceRegistry,
+    root: &Path,
+) -> Result<burnos_termws::WorkspaceId> {
+    use burnos_termws::WorkspaceResolver;
+    if let Some(found) = registry
+        .list()
+        .into_iter()
+        .find(|workspace| workspace.canonical_root == root)
+    {
+        return Ok(found.id);
+    }
+    registry
+        .register(root, None, Vec::new())
+        .map(|workspace| workspace.id)
+        .map_err(|error| error.to_string().into())
+}
+
+fn pin_active(
+    registry: &mut burnos_termws::WorkspaceRegistry,
+    root: &Path,
+) -> Result<burnos_termws::PinnedWorkspace> {
+    let id = remember_workspace(registry, root)?;
+    crate::store::pin_registered(registry, &id)
 }
 
 impl Picker {
@@ -49,11 +77,16 @@ impl Picker {
             store.data.select_project(selected)?;
             store.save()?;
         }
+        let mut workspaces = burnos_termws::WorkspaceRegistry::default();
+        remember_workspace(&mut workspaces, &private.folder.path)?;
+        let pinned = pin_active(&mut workspaces, &active.folder.path)?;
         Ok(Self {
             private,
             active,
             page: None,
             reading: None,
+            workspaces,
+            pinned: Some(pinned),
         })
     }
     pub fn root(&self) -> PathBuf {
@@ -347,6 +380,12 @@ impl Harness {
         if let Some(chosen) = root {
             self.workspace = chosen.folder.path.clone();
             self.projects.active = chosen;
+            if let Ok(pinned) = pin_active(
+                &mut self.projects.workspaces,
+                &self.projects.active.folder.path,
+            ) {
+                self.projects.pinned = Some(pinned);
+            }
             self.task_board = None;
             self.undo = None;
             self.waiting = Default::default();

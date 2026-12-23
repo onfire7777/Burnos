@@ -1216,7 +1216,7 @@ impl Harness {
                 req.step("Running");
                 let res = req
                     .in_workspace(|root| {
-                        tools::execute_with_output(
+                        processes::execute_bounded(
                             &program,
                             root,
                             &req.job.cwd,

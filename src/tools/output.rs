@@ -55,6 +55,9 @@ impl Monitor {
     pub(crate) fn frame(&self) -> Option<ConsoleFrame> {
         self.view.lock().unwrap_or_else(|p| p.into_inner()).console
     }
+    pub(crate) fn publish(&self, text: String) {
+        self.view.lock().unwrap_or_else(|p| p.into_inner()).text = text;
+    }
 }
 
 #[derive(Default)]

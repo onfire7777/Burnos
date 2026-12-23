@@ -14,6 +14,7 @@ default-run = "burnos"
 publish = false
 
 [dependencies]
+burnos-termws = { path = "crates/burnos-termws" }
 alacritty_terminal = { path = "vendor/alacritty-terminal", version = "=0.26.0", default-features = false }
 argus-dom = { path = "vendor/argus-dom" }
 argus-html = { path = "vendor/argus-html" }

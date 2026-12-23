@@ -183,3 +183,12 @@ mod tests {
         Ok(())
     }
 }
+
+/// Pin a workspace already recorded beside the saved project state.
+/// The saved project log, 90-second page expiry and spoken confirmation stay here.
+pub(crate) fn pin_registered(
+    registry: &burnos_termws::WorkspaceRegistry,
+    id: &burnos_termws::WorkspaceId,
+) -> Result<burnos_termws::PinnedWorkspace> {
+    burnos_termws::WorkspaceResolver::get(registry, id).map_err(|error| error.to_string().into())
+}

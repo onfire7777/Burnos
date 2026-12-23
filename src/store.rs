@@ -8,6 +8,7 @@ pub(crate) use commit::{REOPEN, UnconfirmedWrite, sync_parent};
 pub(crate) mod mirror;
 pub mod plan;
 mod projects;
+pub(crate) use projects::pin_registered;
 pub(crate) use mirror::copied_request;
 use serde::{Deserialize, Serialize};
 use std::{

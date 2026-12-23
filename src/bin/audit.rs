@@ -15,15 +15,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 // Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
 // accept a new manifest automatically. The tool has no update or bypass switch.
-const LOCK: &str = "d0b61559f1038618120c8c84201e16114b83fa8be6e359232ce2c57185cfed0c";
+const LOCK: &str = "c0c78fe0869d3fa4dd770a8e4380d6dd174ea8b6175e20796bf018612faf5913";
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
-        "5a3d684ae64781e98c83447b5cd91565819f8039d237aab6fcdc03ddeeac472c",
+        "845c7a09d1b014c3185219f99ac4ec1e61395644ab45a91fa8529f2a114d6769",
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "681c6b4fb2eca994db8e58a67c8b672503d2b9138aeca204024e9a4cdebe0605",
+        "c65b628fbd0b5f10f52d8216b5f00506fd16e0a25a1a95cfb2d71254da815cae",
     ),
 ];
 
@@ -231,6 +231,10 @@ fn digest_files(root: &Path, path: &Path, hash: &mut Sha256, local: bool) -> Res
         for child in entries {
             // Cargo's own cache marker is generated after unpacking.
             if path == root && !local && child.file_name().is_some_and(|s| s == ".cargo-ok") {
+                continue;
+            }
+            // A local crate can keep its own build output. That output is not source.
+            if local && child.is_dir() && child.file_name().is_some_and(|s| s == "target") {
                 continue;
             }
             digest_files(root, &child, hash, local)?;

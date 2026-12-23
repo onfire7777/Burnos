@@ -689,6 +689,18 @@ impl Program {
         }
         Ok(command)
     }
+    pub(crate) fn launch_name(&self) -> &str {
+        &self.name
+    }
+    pub(crate) fn launch_args(&self) -> &[String] {
+        &self.args
+    }
+    pub(crate) fn launch_timeout(&self) -> Duration {
+        self.timeout
+    }
+    pub(crate) fn closed_input(&self) -> bool {
+        self.mode == TerminalMode::Closed
+    }
     pub fn display(&self) -> String {
         shlex::try_join(
             std::iter::once(self.name.as_str()).chain(self.args.iter().map(String::as_str)),

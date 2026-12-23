@@ -42,6 +42,7 @@ pub mod kokoro;
 mod mcp;
 pub mod memory;
 pub mod models;
+pub mod ocr;
 pub mod orb;
 pub mod phonemes;
 pub mod platform;

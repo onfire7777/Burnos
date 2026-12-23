@@ -4129,6 +4129,18 @@ mod tests {
                 "The notes wouldn\u{2019}t update",
                 "The notes mustn't update",
                 "The notes mustn\u{2019}t update",
+                "The notes needn't update",
+                "The notes needn\u{2019}t update",
+                "The notes couldn't update",
+                "The notes couldn\u{2019}t update",
+                "The notes mightn't update",
+                "The notes mightn\u{2019}t update",
+                "The notes shan't update",
+                "The notes shan\u{2019}t update",
+                "The notes ain't updated",
+                "The notes ain\u{2019}t updated",
+                "The notes oughtn't update",
+                "The notes daren't update",
             ] {
                 h.data().jobs[0].evidence = vec![line.into()];
                 let contracted = h.hear("list tasks");

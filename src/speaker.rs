@@ -10,7 +10,7 @@ use crate::{
 use flite_rs::Audio;
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -189,24 +189,16 @@ fn cue_path(root: &Path, index: usize, speed: u16, text: &str) -> Option<PathBuf
 }
 
 pub fn cue(root: &Path, index: usize, speed: u16, text: &str) -> Option<Audio> {
-    let path = cue_path(root, index, speed, text)?;
-    let file = File::open(path).ok()?;
-    let mut data = vec![];
-    file.take(24 * RATE as u64).read_to_end(&mut data).ok()?;
-    let (checksum, sound) = data.split_at_checked(64)?;
-    if sound.is_empty() || sound.len() % 2 != 0 || hash_bytes(sound).as_bytes() != checksum {
-        return None;
+    let request = cue_identity::CueRequest::standard(index, speed, text);
+    match cue_identity::resolve_cue_file(root, &request) {
+        Ok(cue_identity::CueResolution::CacheHit(clip)) => Some(Audio {
+            samples: clip.samples,
+            sample_rate: clip.sample_rate,
+        }),
+        // A missing or mismatched cue, including a legacy unbound file, falls
+        // back to the live render for this same requested voice.
+        _ => None,
     }
-    let samples = sound
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&b| i16::from_le_bytes(b))
-        .collect();
-    Some(Audio {
-        samples,
-        sample_rate: RATE,
-    })
 }
 
 pub fn prepare(root: &Path) -> Result<()> {
@@ -216,15 +208,13 @@ pub fn prepare(root: &Path) -> Result<()> {
         let prompts = if index == 0 { CUES } else { &[] };
         for text in prompts.iter().copied().chain([PREVIEW, CONFIRM]) {
             let audio = synth.render(text, index, 100)?;
-            let path = cue_path(root, index, 100, text).ok_or("Unexpected cue")?;
+            let identity = cue_identity::CueIdentity::fixed(index, 100, RATE, text)
+                .map_err(|e| format!("Unexpected cue: {e:?}"))?;
+            let encoded = cue_identity::encode_cue(&identity, &audio.samples)
+                .map_err(|e| format!("Could not bind voice cue for {voice}: {e:?}"))?;
+            let path = identity.cache_path(root);
             let mut file = File::create_new(path)?;
-            let bytes = audio
-                .samples
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>();
-            file.write_all(hash_bytes(&bytes).as_bytes())?;
-            file.write_all(&bytes)?;
+            file.write_all(&encoded)?;
             drop(file);
             if cue(root, index, 100, text).is_none_or(|a| a.samples != audio.samples) {
                 return Err(format!("Could not verify voice cue for {voice}").into());

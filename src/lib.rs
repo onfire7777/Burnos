@@ -43,6 +43,7 @@ mod mcp;
 pub mod memory;
 pub mod models;
 pub mod ocr;
+pub mod office;
 pub mod orb;
 pub mod phonemes;
 pub mod platform;

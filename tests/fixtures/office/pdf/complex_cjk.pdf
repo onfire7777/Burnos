@@ -1,0 +1,66 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 8 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type0 /BaseFont /NotoSansCJK-Subset /Encoding /Identity-H /ToUnicode 5 0 R >>
+endobj
+5 0 obj
+<<  /Length 186 >>
+stream
+begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+beginbfchar
+<0001> <0041>
+<0002> <006C>
+<0003> <0070>
+<0004> <0068>
+<0005> <0061>
+<0006> <0020>
+<0007> <6771>
+<0008> <4EAC>
+endbfchar
+
+endstream
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type0 /BaseFont /KozMinPro-Regular /Encoding /Identity-H /DescendantFonts [7 0 R] >>
+endobj
+7 0 obj
+<< /Type /Font /Subtype /CIDFontType0 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> >>
+endobj
+8 0 obj
+<<  /Length 97 >>
+stream
+BT /F1 12 Tf 72 720 Td <00010002000300040005000600070008> Tj /F2 12 Tf 0 -24 Td <01020304> Tj ET
+
+endstream
+endobj
+9 0 obj
+<< /Title (CJK Encoding Fixture) >>
+endobj
+xref
+0 10
+0000000000 65535 f 
+0000000015 00000 n 
+0000000064 00000 n 
+0000000145 00000 n 
+0000000257 00000 n 
+0000000375 00000 n 
+0000000613 00000 n 
+0000000738 00000 n 
+0000000866 00000 n 
+0000001014 00000 n 
+trailer
+<< /Size 10 /Root 1 0 R /Info 9 0 R >>
+startxref
+1065
+%%EOF

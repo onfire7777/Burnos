@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="10" uniqueCount="10">
+  <si><t>Category</t></si>
+  <si><t>Amount</t></si>
+  <si><t>Status</t></si>
+  <si><t>Review Date</t></si>
+  <si><r><t>Café </t></r><r><rPr><b/></rPr><t>Revenue — Zürich</t></r><rPh sb="0" eb="4"><t>IGNORED_PHONETIC</t></rPh></si>
+  <si><t>Contingency Reserve</t></si>
+  <si><t>Hardware &amp; Cloud</t></si>
+  <si><t>Travel</t></si>
+  <si><t>Tax Rate</t></si>
+  <si><t>Notes</t></si>
+</sst>

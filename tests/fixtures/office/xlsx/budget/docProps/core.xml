@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <dc:title>Q4 Operating Budget</dc:title>
+  <dc:creator>A. Rivera</dc:creator>
+  <dc:subject>FY2026 Planning</dc:subject>
+  <dc:description>Synthetic multi-sheet budget fixture for BurnOS XLSX verification.</dc:description>
+  <dc:language>en-US</dc:language>
+  <dcterms:created xsi:type="dcterms:W3CDTF">2026-10-01T09:00:00Z</dcterms:created>
+  <dcterms:modified xsi:type="dcterms:W3CDTF">2026-12-22T18:30:00Z</dcterms:modified>
+</cp:coreProperties>

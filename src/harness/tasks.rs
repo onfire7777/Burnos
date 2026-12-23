@@ -204,11 +204,22 @@ fn goal_terms(goal: &str) -> Vec<String> {
         .collect()
 }
 
+fn expand_contracted_negations(text: &str) -> String {
+    let mut text = text.replace(['\u{2019}', '\u{2018}', '\u{02bc}'], "'");
+    for contraction in [
+        "didn't", "wasn't", "weren't", "isn't", "hasn't", "haven't", "hadn't",
+        "doesn't", "don't", "won't", "can't",
+    ] {
+        text = text.replace(contraction, " not ");
+    }
+    text.replace("cannot", " not ")
+}
+
 fn evidence_shows_expected_result(goal: &str, result: &str, evidence: &[String]) -> bool {
     if evidence.is_empty() || evidence_reports_failure(evidence) {
         return false;
     }
-    let recorded = evidence.join(" ").to_ascii_lowercase();
+    let recorded = expand_contracted_negations(&evidence.join(" ").to_ascii_lowercase());
     let mut terms = goal_terms(goal);
     if terms.is_empty() {
         terms = goal_terms(result);

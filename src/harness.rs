@@ -4079,6 +4079,32 @@ mod tests {
             h.data().jobs[0].evidence = vec!["The notes were unchanged".into()];
             let unchanged = h.hear("list tasks");
             assert!(unchanged.text.contains("Task 1 evidence is not verified."), "{}", unchanged.text);
+            for line in [
+                "The notes didn't update",
+                "The notes wasn't updated",
+                "The notes weren't updated",
+                "The notes isn't updated",
+                "The notes hasn't updated",
+                "The notes haven't updated",
+                "The notes hadn't updated",
+                "The notes doesn't update",
+                "The notes don't update",
+                "The notes won't update",
+                "The notes can't update",
+                "The notes cannot update",
+                "The notes weren\u{2019}t updated",
+            ] {
+                h.data().jobs[0].evidence = vec![line.into()];
+                let contracted = h.hear("list tasks");
+                assert!(
+                    contracted.text.contains("Task 1 evidence is not verified."),
+                    "{line}: {}",
+                    contracted.text
+                );
+            }
+            h.data().jobs[0].evidence = vec!["Read notes.md".into()];
+            let verified = h.hear("list tasks");
+            assert!(verified.text.contains("Task 1 evidence is verified."), "{}", verified.text);
         });
     }
 

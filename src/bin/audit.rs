@@ -15,15 +15,15 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 // Reviewed snapshots. A mismatch is an instruction to inspect the diff, never to
 // accept a new manifest automatically. The tool has no update or bypass switch.
-const LOCK: &str = "4b0e8c38e416812e079376576ef71e1d733413a94c77afb938e563a71166aea9";
+const LOCK: &str = "d0b61559f1038618120c8c84201e16114b83fa8be6e359232ce2c57185cfed0c";
 const TARGETS: [(&str, &str); 2] = [
     (
         "aarch64-apple-darwin",
-        "6ca933255ced59308445ee14d75bec1951bcc35868609744e1ccf832b9a1a31e",
+        "5a3d684ae64781e98c83447b5cd91565819f8039d237aab6fcdc03ddeeac472c",
     ),
     (
         "x86_64-pc-windows-gnullvm",
-        "9507912eb8d99fcc585dfaa6e3c9608c55e80679cac159e533f034218de93dca",
+        "681c6b4fb2eca994db8e58a67c8b672503d2b9138aeca204024e9a4cdebe0605",
     ),
 ];
 
@@ -68,11 +68,14 @@ impl Package {
         {
             return Err(format!("{id} declares an unreviewed native link to {links}").into());
         }
-        if self.license.is_none() {
+        if let Some(license) = &self.license {
+            check_spdx_policy(&id, license)?;
+        } else {
             return Err(format!("Missing license for {id}").into());
         }
         let local = match self.name.as_str() {
             "burnos" => Some(root.to_owned()),
+            "alacritty_terminal" => Some(root.join("vendor/alacritty-terminal")),
             "argus-dom" | "argus-html" => Some(root.join("vendor").join(&self.name)),
             "frink-cuda" => Some(root.join("cpu/cuda")),
             "frink-metal" => Some(root.join("cpu/metal")),
@@ -550,6 +553,477 @@ Only GGUF data is used. No Ollama executable or service is included.
 User-supplied model files carry their own terms.
 "#;
 
+const PERMISSIVE: [&str; 8] = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+];
+
+// SPDX precedence: parentheses, then WITH, then AND, then OR. A license that is
+// not listed above fails until someone reviews it. Two older crates still use
+// Cargo's legacy slash, which means OR.
+fn check_spdx_policy(id: &str, expr: &str) -> Result<()> {
+    fn any(t: &mut &[&str]) -> Option<bool> {
+        let mut ok = all(t)?;
+        while let Some(("OR", rest)) = t.split_first().map(|(a, b)| (*a, b)) {
+            *t = rest;
+            ok |= all(t)?;
+        }
+        Some(ok)
+    }
+    fn all(t: &mut &[&str]) -> Option<bool> {
+        let mut ok = one(t)?;
+        while let Some(("AND", rest)) = t.split_first().map(|(a, b)| (*a, b)) {
+            *t = rest;
+            ok &= one(t)?;
+        }
+        Some(ok)
+    }
+    fn one(t: &mut &[&str]) -> Option<bool> {
+        let (name, rest) = t.split_first()?;
+        *t = rest;
+        if *name == "(" {
+            let ok = any(t)?;
+            let (")", rest) = t.split_first().map(|(a, b)| (*a, b))? else {
+                return None;
+            };
+            *t = rest;
+            return Some(ok);
+        }
+        if matches!(*name, ")" | "OR" | "AND" | "WITH") {
+            return None;
+        }
+        let mut ok = PERMISSIVE.contains(name);
+        if let Some(("WITH", rest)) = t.split_first().map(|(a, b)| (*a, b)) {
+            let (exception, rest) = rest.split_first()?;
+            ok &= *exception == "LLVM-exception";
+            *t = rest;
+        }
+        Some(ok)
+    }
+    let spaced = expr
+        .replace('/', " OR ")
+        .replace('(', " ( ")
+        .replace(')', " ) ");
+    let words = spaced.split_whitespace().collect::<Vec<_>>();
+    let mut rest = words.as_slice();
+    match any(&mut rest) {
+        Some(true) if rest.is_empty() => Ok(()),
+        Some(false) if rest.is_empty() => {
+            Err(format!("{id} has no reviewed permissive license option in {expr}").into())
+        }
+        _ => Err(format!("Unreadable license expression for {id}: {expr}").into()),
+    }
+}
+
+fn collect_license_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries = fs::read_dir(dir)?
+        .map(|r| r.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort();
+    for path in entries {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            // Skip test/benchmark/example trees that are never compiled into release targets.
+            if matches!(
+                name.as_str(),
+                "tests" | "benches" | "examples" | "testing-tools" | "tools"
+            ) {
+                continue;
+            }
+            collect_license_files(root, &path, out)?;
+        } else if meta.is_file() {
+            let Some(label) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let upper = label.to_ascii_uppercase();
+            if upper.starts_with("LICENSE")
+                || upper.starts_with("NOTICE")
+                || matches!(
+                    upper.as_str(),
+                    "UNLICENSE" | "COPYING" | "THIRD-PARTY-LICENSES.MD"
+                )
+            {
+                let rel = path.strip_prefix(root)?.to_path_buf();
+                if !out.contains(&rel) {
+                    out.push(rel);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct VcsInfo {
+    git: Option<VcsGit>,
+    path_in_vcs: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VcsGit {
+    sha1: String,
+}
+
+fn read_vcs_origin(dir: &Path) -> Result<Option<String>> {
+    let path = dir.join(".cargo_vcs_info.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let info: VcsInfo = serde_json::from_slice(&fs::read(path)?)?;
+    let Some(git) = info.git else {
+        return Ok(None);
+    };
+    let path_in_vcs = info.path_in_vcs.unwrap_or_default();
+    if path_in_vcs.is_empty() {
+        Ok(Some(git.sha1))
+    } else {
+        Ok(Some(format!("{} (path: {path_in_vcs})", git.sha1)))
+    }
+}
+
+fn extract_source_notice(content: &str) -> Option<(Option<String>, String)> {
+    let normalized = content.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.is_empty() || trimmed.starts_with("#![") || trimmed.starts_with("use ") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut in_block = false;
+    let mut is_inner_doc = false;
+    let mut has_copyright = false;
+    let mut origin = None;
+    let mut raw = Vec::new();
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if !in_block && trimmed.is_empty() {
+            if has_copyright {
+                let mut next = i + 1;
+                while next < lines.len() && lines[next].trim().is_empty() {
+                    next += 1;
+                }
+                if next >= lines.len() {
+                    break;
+                }
+                let next_trimmed = lines[next].trim();
+                let next_is_comment =
+                    next_trimmed.starts_with("//") || next_trimmed.starts_with("/*");
+                let next_is_inner_doc =
+                    next_trimmed.starts_with("//!") || next_trimmed.starts_with("/*!");
+                if !next_is_comment || (!is_inner_doc && next_is_inner_doc) {
+                    break;
+                }
+            }
+            raw.push(String::new());
+            i += 1;
+            continue;
+        }
+
+        let clean = if in_block {
+            let body = if let Some((before, _)) = trimmed.split_once("*/") {
+                in_block = false;
+                before.trim()
+            } else {
+                trimmed
+            };
+            let body = body.strip_prefix('*').unwrap_or(body);
+            body.strip_prefix(' ').unwrap_or(body).trim_end().to_owned()
+        } else if let Some(rest) = trimmed.strip_prefix("/*") {
+            let body = if let Some((before, _)) = rest.split_once("*/") {
+                before.trim()
+            } else {
+                in_block = true;
+                rest.trim()
+            };
+            body.strip_prefix(' ').unwrap_or(body).trim_end().to_owned()
+        } else if trimmed.starts_with("//") {
+            if raw.is_empty() && trimmed.starts_with("//!") {
+                is_inner_doc = true;
+            }
+            let body = trimmed
+                .strip_prefix("//!")
+                .or_else(|| trimmed.strip_prefix("//-"))
+                .or_else(|| trimmed.strip_prefix("//"))
+                .unwrap_or(trimmed);
+            let body = body.strip_suffix("*/").unwrap_or(body);
+            body.strip_prefix(' ').unwrap_or(body).trim_end().to_owned()
+        } else {
+            break;
+        };
+
+        let clean_lower = clean.to_ascii_lowercase();
+        if origin.is_none() && clean_lower.starts_with("origin:") {
+            origin = Some(clean.clone());
+        } else {
+            if clean_lower.contains("copyright") {
+                has_copyright = true;
+            }
+            let is_sun_end = has_copyright && clean.len() >= 10 && clean.bytes().all(|b| b == b'=');
+            raw.push(clean);
+            if is_sun_end {
+                i += 1;
+                if in_block {
+                    while i < lines.len() && in_block {
+                        if lines[i].contains("*/") {
+                            in_block = false;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    // Capture trailing attribution lines immediately following a `//` Sun box
+                    // (for example, `Optimized by Bruce D. Evans.` in libm's `rem_pio2.rs`).
+                    let mut j = i;
+                    while j < lines.len() {
+                        let t = lines[j].trim();
+                        if !t.starts_with("//") {
+                            break;
+                        }
+                        let tail = t.strip_prefix("//").unwrap_or(t);
+                        let tail = tail.strip_suffix("*/").unwrap_or(tail).trim();
+                        if tail.is_empty() {
+                            j += 1;
+                            continue;
+                        }
+                        if tail.contains("Bruce D. Evans") {
+                            raw.push(String::new());
+                            raw.push(tail.to_owned());
+                            j += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    if !has_copyright {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    for line in raw {
+        if line.is_empty() {
+            if !out.is_empty() && !out.last().is_some_and(String::is_empty) {
+                out.push(line);
+            }
+        } else {
+            out.push(line);
+        }
+    }
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    Some((origin, out.join("\n")))
+}
+
+fn collect_rust_sources(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries = fs::read_dir(dir)?
+        .map(|r| r.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort();
+    for path in entries {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_rust_sources(root, &path, out)?;
+        } else if meta.is_file() && path.extension().is_some_and(|e| e == "rs") {
+            out.push(path.strip_prefix(root)?.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+fn collect_source_notices(
+    id: &str,
+    repo: &str,
+    crate_dir: &Path,
+    paths: Option<&[&str]>,
+) -> Result<Option<String>> {
+    let files = match paths {
+        Some(list) => list.iter().map(PathBuf::from).collect::<Vec<_>>(),
+        None => {
+            let src = crate_dir.join("src");
+            if !src.is_dir() {
+                return Ok(None);
+            }
+            let mut found = Vec::new();
+            collect_rust_sources(crate_dir, &src, &mut found)?;
+            found.sort();
+            found
+        }
+    };
+
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel in files {
+        let full = crate_dir.join(&rel);
+        let content = fs::read_to_string(&full)?;
+        let Some((origin, body)) = extract_source_notice(&content) else {
+            continue;
+        };
+        let rel_display = rel.to_string_lossy().replace('\\', "/");
+        let entry = match origin {
+            Some(orig) => format!("{rel_display} ({orig})"),
+            None => rel_display,
+        };
+        grouped.entry(body).or_default().push(entry);
+    }
+
+    if grouped.is_empty() {
+        return Ok(None);
+    }
+
+    let mut sections: Vec<(Vec<String>, String)> = grouped
+        .into_iter()
+        .map(|(body, mut sources)| {
+            sources.sort();
+            (sources, body)
+        })
+        .collect();
+    sections.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut doc = format!("Source notices extracted from {id}\nRepository: {repo}\n");
+    if let Some(vcs) = read_vcs_origin(crate_dir)? {
+        doc.push_str(&format!("Pinned revision: {vcs}\n"));
+    }
+    for (sources, body) in sections {
+        doc.push_str(
+            "\n------------------------------------------------------------------------\n",
+        );
+        doc.push_str("Files:\n");
+        for source in sources {
+            doc.push_str(&format!("- {source}\n"));
+        }
+        doc.push('\n');
+        doc.push_str(&body);
+        doc.push('\n');
+    }
+    Ok(Some(doc))
+}
+
+fn verify_required_notices(out: &Path) -> Result<()> {
+    let required: [(&str, &[&str]); 8] = [
+        (
+            "regex-syntax-0.8.12/src/unicode_tables/LICENSE-UNICODE",
+            &["UNICODE"],
+        ),
+        (
+            "minijinja-2.24.0/src/vendor/self_cell/LICENSE",
+            &["Apache License"],
+        ),
+        (
+            "libm-0.2.16/SOURCE-NOTICES.txt",
+            &[
+                "dfd2203a4d6110820ad7bb65cafe1bf331a03a3d",
+                "src/math/erf.rs",
+                "src/math/exp2.rs",
+                "src/math/exp2f.rs",
+                "Copyright (c) 2005 David Schultz <das@FreeBSD.ORG>",
+                "Redistribution and use in source and binary forms",
+                "SUCH DAMAGE.",
+                "Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.",
+                "Developed at SunPro, a Sun Microsystems, Inc. business.",
+                "Developed at SunSoft, a Sun Microsystems, Inc. business.",
+                "Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.",
+                "Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.",
+                "Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.",
+                "Bruce D. Evans.",
+                "Copyright (c) 2021-2022 Alexei Sibidanov.",
+            ],
+        ),
+        (
+            "fontdue-0.9.5/SOURCE-NOTICES.txt",
+            &[
+                "1a84e6d31ad8f91be74a2d446a8e966e2bf4ba88",
+                "src/platform/float/atan.rs",
+                "src/platform/float/atan2.rs",
+                "origin: FreeBSD /usr/src/lib/msun/src/s_atanf.c",
+                "Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.",
+                "Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.",
+                "Developed at SunPro, a Sun Microsystems, Inc. business.",
+                "Copyright 2015 The Rust Project Developers.",
+                "Copyright 2016 The xi-editor Authors.",
+            ],
+        ),
+        (
+            "frink-core-0.80.0/SOURCE-NOTICES.txt",
+            &[
+                "0efa9a530661eb4b53c597ea07726e970e254987",
+                "src/erf.rs",
+                "Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.",
+                "Developed at SunPro, a Sun Microsystems, Inc. business.",
+                "Conversion to float by Ian Lance Taylor, Cygnus Support.",
+            ],
+        ),
+        (
+            "fancy-regex-0.14.0/SOURCE-NOTICES.txt",
+            &[
+                "810a8f3c1662ea33f8dbfb1864d31aa0d2da6c3c",
+                "src/lib.rs",
+                "Copyright 2016 The Fancy Regex Authors.",
+                "Permission is hereby granted, free of charge",
+            ],
+        ),
+        (
+            "fancy-regex-0.18.0/SOURCE-NOTICES.txt",
+            &[
+                "895301dadc30cbf466ba845c063a4158619a09b5",
+                "src/lib.rs",
+                "src/optimize.rs",
+                "src/vm.rs",
+                "Copyright 2016 The Fancy Regex Authors.",
+                "Copyright 2025 The Fancy Regex Authors.",
+                "Copyright 2026 The Fancy Regex Authors.",
+                "Permission is hereby granted, free of charge",
+            ],
+        ),
+        (
+            "PACKAGES.txt",
+            &[
+                "frink-core v0.80.0 • Apache-2.0 • Apache-2.0.txt, frink-core-0.80.0/SOURCE-NOTICES.txt",
+            ],
+        ),
+    ];
+
+    for (rel, needles) in required {
+        let path = out.join(rel);
+        let text = fs::read_to_string(&path)
+            .map_err(|err| format!("Missing required exported notice {rel}: {err}"))?;
+        for needle in needles {
+            if !text.contains(needle) {
+                return Err(
+                    format!("Exported notice {rel} is missing expected text: {needle}").into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn notices(audit: &Audit, out: &Path) -> Result<()> {
     fs::create_dir(out)?;
     let mut index = String::from(
@@ -592,33 +1066,39 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
         let repo = p.repository.as_deref().unwrap_or("local BurnOS source");
         let mut files = Vec::new();
         let dir = p.dir()?;
-        for file in fs::read_dir(dir)? {
-            let f = file?;
-            let label = f
-                .file_name()
-                .into_string()
-                .map_err(|_| "Bad license file name")?;
-            let name = label.to_ascii_uppercase();
-            if f.file_type()?.is_file()
-                && (name.starts_with("LICENSE")
-                    || name.starts_with("NOTICE")
-                    || matches!(
-                        name.as_str(),
-                        "UNLICENSE" | "COPYING" | "THIRD-PARTY-LICENSES.MD"
-                    ))
-            {
-                files.push(PathBuf::from(label));
+        collect_license_files(dir, dir, &mut files)?;
+        if p.name == "loqui-g2p" {
+            let extra = PathBuf::from("data/LICENSE-misaki-Apache-2.0");
+            if !files.contains(&extra) {
+                files.push(extra);
             }
         }
-        if p.name == "loqui-g2p" {
-            files.push("data/LICENSE-misaki-Apache-2.0".into());
-        }
         if p.name == "fontdue" {
-            files.push("licenses/rust-lang/libm".into());
-            files.push("licenses/xi-editor/xi-unicode".into());
+            for extra in ["licenses/rust-lang/libm", "licenses/xi-editor/xi-unicode"] {
+                let extra = PathBuf::from(extra);
+                if !files.contains(&extra) {
+                    files.push(extra);
+                }
+            }
         }
+        files.sort();
+        let source_notice = match p.name.as_str() {
+            "libm" | "fontdue" | "fancy-regex" => collect_source_notices(id, repo, dir, None)?,
+            "frink-core" => collect_source_notices(id, repo, dir, Some(&["src/erf.rs"]))?,
+            _ => None,
+        };
+        if let Some(doc) = &source_notice {
+            let dest = out.join(&key).join("SOURCE-NOTICES.txt");
+            fs::create_dir_all(dest.parent().ok_or("Missing notice folder")?)?;
+            fs::write(dest, doc)?;
+        }
+        // Note: frink-quant 0.80.0 (ggml tables in src/iq_tables.rs), frink-models 0.80.0
+        // (llama.cpp grammar port and verbatim grammars in src/grammar/), and frink-core 0.80.0
+        // (FreeToken/flashlib ports) also refer to `docs/THIRD_PARTY_NOTICES.md` in upstream
+        // `antonellof/frink` at 0efa9a530661eb4b53c597ea07726e970e254987, which is not packaged
+        // inside the crates.io archives and remains open pending offline acquisition.
         let location = if files.is_empty() {
-            if p.source.is_none() && license == "MIT" {
+            let base = if p.source.is_none() && license == "MIT" {
                 "BurnOS-LICENSE.txt"
             } else if matches!(
                 p.name.as_str(),
@@ -637,6 +1117,11 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
                 "Apache-2.0.txt"
             } else {
                 return Err(format!("Missing notice for {id}").into());
+            };
+            if source_notice.is_some() {
+                format!("{base}, {key}/SOURCE-NOTICES.txt")
+            } else {
+                base.to_owned()
             }
         } else {
             for file in files {
@@ -644,11 +1129,12 @@ fn notices(audit: &Audit, out: &Path) -> Result<()> {
                 fs::create_dir_all(to.parent().ok_or("Missing notice folder")?)?;
                 fs::copy(dir.join(file), to)?;
             }
-            key.as_str()
+            key.clone()
         };
         index.push_str(&format!("{id} • {license} • {location}\n{repo}\n\n"));
     }
     fs::write(out.join("PACKAGES.txt"), index)?;
+    verify_required_notices(out)?;
     println!("Notices • {}", out.display());
     Ok(())
 }
@@ -766,5 +1252,242 @@ mod tests {
         assert!(p.check(root).is_ok());
         p.version = "2.0.0".into();
         assert!(p.check(root).is_err());
+        let mut alacritty = Package {
+            name: "alacritty_terminal".into(),
+            version: "0.26.0".into(),
+            source: Some(CRATES_IO.into()),
+            manifest_path: "burnos/vendor/alacritty-terminal/Cargo.toml".into(),
+            targets: vec![],
+            license: Some("Apache-2.0".into()),
+            repository: Some("https://github.com/alacritty/alacritty".into()),
+            links: None,
+        };
+        assert!(
+            alacritty.check(root).is_err(),
+            "alacritty_terminal must come from the local vendored path"
+        );
+        alacritty.source = None;
+        assert!(alacritty.check(root).is_ok());
+        alacritty.manifest_path = "burnos/vendor/other/Cargo.toml".into();
+        assert!(alacritty.check(root).is_err());
+    }
+
+    #[test]
+    fn license_expressions_follow_spdx_precedence() {
+        for good in [
+            "MIT OR Apache-2.0",
+            "MIT/Apache-2.0",
+            "(MIT OR Apache-2.0) AND Unicode-3.0",
+            "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+            "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
+            "MIT OR Apache-2.0 AND GPL-3.0-only",
+        ] {
+            assert!(check_spdx_policy("sample v1", good).is_ok(), "{good}");
+        }
+        for bad in [
+            "GPL-3.0-only",
+            "MIT AND GPL-2.0-only",
+            "(MIT OR Apache-2.0) AND GPL-3.0-only",
+            "GPL-2.0-only WITH LLVM-exception",
+            "SSPL-1.0",
+            "",
+            "MIT OR",
+            "MIT Apache-2.0",
+            "(MIT OR Apache-2.0",
+            "MIT)",
+        ] {
+            assert!(check_spdx_policy("sample v1", bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn nested_license_discovery_captures_unicode_tables_and_vendored_licenses() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("burnos-audit-lic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/unicode_tables"))?;
+        fs::create_dir_all(dir.join("src/vendor/self_cell"))?;
+        fs::create_dir_all(dir.join("tests/fixtures"))?;
+        fs::write(dir.join("LICENSE-MIT"), b"MIT")?;
+        fs::write(dir.join("src/unicode_tables/LICENSE-UNICODE"), b"Unicode")?;
+        fs::write(dir.join("src/vendor/self_cell/LICENSE"), b"Apache-2.0")?;
+        fs::write(dir.join("tests/fixtures/LICENSE-TEST"), b"Ignored")?;
+
+        let mut files = Vec::new();
+        collect_license_files(&dir, &dir, &mut files)?;
+        files.sort();
+        assert!(files.contains(&PathBuf::from("LICENSE-MIT")));
+        assert!(files.contains(&PathBuf::from("src/unicode_tables/LICENSE-UNICODE")));
+        assert!(files.contains(&PathBuf::from("src/vendor/self_cell/LICENSE")));
+        assert!(!files.contains(&PathBuf::from("tests/fixtures/LICENSE-TEST")));
+
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn source_notice_extraction_captures_origin_and_stops_before_docs() {
+        let sun_after_use = "use super::exp;\n\
+/* origin: FreeBSD /usr/src/lib/msun/src/s_erf.c */\n\
+/*\n\
+ * ====================================================\n\
+ * Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.\n\
+ *\n\
+ * Developed at SunPro, a Sun Microsystems, Inc. business.\n\
+ * Permission to use, copy, modify, and distribute this\n\
+ * software is freely granted, provided that this notice\n\
+ * is preserved.\n\
+ * ====================================================\n\
+ */\n\
+/* double erf(double x)\n\
+ * Algorithm details should not be copied.\n\
+ */\n\
+pub fn erf(x: f64) -> f64 { x }\n";
+        let (origin, body) = extract_source_notice(sun_after_use).expect("Sun notice");
+        assert_eq!(
+            origin.as_deref(),
+            Some("origin: FreeBSD /usr/src/lib/msun/src/s_erf.c")
+        );
+        assert!(body.contains("Copyright (C) 1993 by Sun Microsystems, Inc."));
+        assert!(!body.contains("Algorithm details"));
+
+        let mit_before_block_doc = "// Copyright 2016 The Fancy Regex Authors.\n\
+//\n\
+// Permission is hereby granted, free of charge.\n\
+\n\
+/*!\n\
+Crate docs should not be copied.\n\
+*/\n";
+        let (origin, body) = extract_source_notice(mit_before_block_doc).expect("MIT notice");
+        assert!(origin.is_none());
+        assert!(body.contains("Copyright 2016 The Fancy Regex Authors."));
+        assert!(!body.contains("Crate docs"));
+
+        let inner_doc = "//! Header explanation.\n\
+//!\n\
+//! Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.\n\
+\n\
+#![allow(clippy::excessive_precision)]\n";
+        let (_, body) = extract_source_notice(inner_doc).expect("inner doc notice");
+        assert!(body.contains("Copyright (C) 1993 by Sun Microsystems, Inc."));
+
+        assert!(extract_source_notice("// Just a regular comment\npub fn x() {}\n").is_none());
+    }
+
+    #[test]
+    fn exported_notices_include_required_third_party_texts_and_fail_if_missing() -> Result<()> {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("burnos-audit-notices-{}", std::process::id())),
+        );
+        let _ = fs::remove_dir_all(&dir.0);
+
+        let mut audit = Audit::default();
+        for (target, expected) in TARGETS {
+            assert_eq!(audit.graph(target, false)?, expected);
+        }
+        notices(&audit, &dir.0)?;
+        verify_required_notices(&dir.0)?;
+
+        // Ensure crate documentation did not leak into fancy-regex 0.14.0's extracted notices.
+        let fancy_14 = fs::read_to_string(dir.0.join("fancy-regex-0.14.0/SOURCE-NOTICES.txt"))?;
+        assert!(!fancy_14.contains("# Usage"));
+
+        // Verify that removing any required notice file causes verification to fail.
+        for rel in [
+            "regex-syntax-0.8.12/src/unicode_tables/LICENSE-UNICODE",
+            "minijinja-2.24.0/src/vendor/self_cell/LICENSE",
+            "libm-0.2.16/SOURCE-NOTICES.txt",
+            "fontdue-0.9.5/SOURCE-NOTICES.txt",
+            "frink-core-0.80.0/SOURCE-NOTICES.txt",
+            "fancy-regex-0.14.0/SOURCE-NOTICES.txt",
+            "fancy-regex-0.18.0/SOURCE-NOTICES.txt",
+        ] {
+            let path = dir.0.join(rel);
+            let backup = fs::read(&path)?;
+            fs::remove_file(&path)?;
+            assert!(
+                verify_required_notices(&dir.0).is_err(),
+                "removing {rel} must fail verification"
+            );
+            fs::write(&path, backup)?;
+            verify_required_notices(&dir.0)?;
+        }
+
+        // Verify that dropping any individual required notice clause causes verification to fail.
+        for (rel, clause) in [
+            (
+                "libm-0.2.16/SOURCE-NOTICES.txt",
+                "Copyright (c) 2005 David Schultz <das@FreeBSD.ORG>",
+            ),
+            (
+                "libm-0.2.16/SOURCE-NOTICES.txt",
+                "Developed at SunPro, a Sun Microsystems, Inc. business.",
+            ),
+            (
+                "libm-0.2.16/SOURCE-NOTICES.txt",
+                "Developed at SunSoft, a Sun Microsystems, Inc. business.",
+            ),
+            (
+                "libm-0.2.16/SOURCE-NOTICES.txt",
+                "Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.",
+            ),
+            (
+                "libm-0.2.16/SOURCE-NOTICES.txt",
+                "Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.",
+            ),
+            ("libm-0.2.16/SOURCE-NOTICES.txt", "src/math/erf.rs"),
+            (
+                "fontdue-0.9.5/SOURCE-NOTICES.txt",
+                "src/platform/float/atan.rs",
+            ),
+            (
+                "fontdue-0.9.5/SOURCE-NOTICES.txt",
+                "src/platform/float/atan2.rs",
+            ),
+            (
+                "fontdue-0.9.5/SOURCE-NOTICES.txt",
+                "Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.",
+            ),
+            (
+                "frink-core-0.80.0/SOURCE-NOTICES.txt",
+                "Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.",
+            ),
+            (
+                "fancy-regex-0.14.0/SOURCE-NOTICES.txt",
+                "Copyright 2016 The Fancy Regex Authors.",
+            ),
+            (
+                "fancy-regex-0.18.0/SOURCE-NOTICES.txt",
+                "Copyright 2025 The Fancy Regex Authors.",
+            ),
+            (
+                "fancy-regex-0.18.0/SOURCE-NOTICES.txt",
+                "Copyright 2026 The Fancy Regex Authors.",
+            ),
+            (
+                "PACKAGES.txt",
+                "frink-core v0.80.0 • Apache-2.0 • Apache-2.0.txt, frink-core-0.80.0/SOURCE-NOTICES.txt",
+            ),
+        ] {
+            let path = dir.0.join(rel);
+            let backup = fs::read_to_string(&path)?;
+            let tampered = backup.replace(clause, "");
+            assert_ne!(tampered, backup, "expected {clause} in {rel}");
+            fs::write(&path, tampered)?;
+            assert!(
+                verify_required_notices(&dir.0).is_err(),
+                "removing `{clause}` from {rel} must fail verification"
+            );
+            fs::write(&path, backup)?;
+            verify_required_notices(&dir.0)?;
+        }
+
+        Ok(())
     }
 }

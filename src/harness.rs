@@ -4067,6 +4067,18 @@ mod tests {
             h.data().jobs[0].evidence = vec!["Listed the downloads folder".into()];
             let unrelated = h.hear("list tasks");
             assert!(unrelated.text.contains("Task 1 evidence is not verified."), "{}", unrelated.text);
+            h.data().jobs[0].evidence = vec!["The notes were not updated".into()];
+            let negated = h.hear("list tasks");
+            assert!(negated.text.contains("Task 1 evidence is not verified."), "{}", negated.text);
+            h.data().jobs[0].evidence = vec!["The notes were never updated".into()];
+            let never = h.hear("list tasks");
+            assert!(never.text.contains("Task 1 evidence is not verified."), "{}", never.text);
+            h.data().jobs[0].evidence = vec!["No notes were updated".into()];
+            let none = h.hear("list tasks");
+            assert!(none.text.contains("Task 1 evidence is not verified."), "{}", none.text);
+            h.data().jobs[0].evidence = vec!["The notes were unchanged".into()];
+            let unchanged = h.hear("list tasks");
+            assert!(unchanged.text.contains("Task 1 evidence is not verified."), "{}", unchanged.text);
         });
     }
 

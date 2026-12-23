@@ -216,7 +216,22 @@ fn evidence_shows_expected_result(goal: &str, result: &str, evidence: &[String])
     if terms.is_empty() {
         return false;
     }
-    terms.iter().any(|term| recorded.contains(term))
+    let words: Vec<&str> = recorded
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    terms.iter().any(|term| {
+        words.iter().enumerate().any(|(index, word)| {
+            if *word != term.as_str() && !word.contains(term) {
+                return false;
+            }
+            let start = index.saturating_sub(4);
+            let end = (index + 5).min(words.len());
+            !words[start..end]
+                .iter()
+                .any(|near| matches!(*near, "not" | "never" | "no" | "unchanged"))
+        })
+    })
 }
 
 fn job_evidence_verified(id: u64, goal: &str, result: &str, evidence: &[String]) -> bool {

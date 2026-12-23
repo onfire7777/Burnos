@@ -276,3 +276,39 @@ fn explicit_literal_quotation_never_executes_embedded_voice_commands() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn d08_topic_recall_keeps_a_statement_whose_reply_was_superseded() -> Result<()> {
+    let dir = ProfileDir::fresh("d08-topic")?;
+    let mut h = open(&dir)?;
+    h.hear("I've been thinking about telescopes lately");
+    let reply = h.hear("What have I been thinking about?");
+    assert!(
+        reply.spoken.to_lowercase().contains("telescopes")
+            && reply.spoken.starts_with("You")
+            && !reply.spoken.contains("I've")
+            && !reply.spoken.to_lowercase().contains("i've been thinking"),
+        "{reply:?}"
+    );
+    h.hear("New conversation.");
+    let cleared = h.hear("What have I been thinking about?");
+    assert!(
+        !cleared.spoken.to_lowercase().contains("telescopes"),
+        "{cleared:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn d01_open_discord_is_not_spoken_back_as_the_reply() -> Result<()> {
+    let dir = ProfileDir::fresh("d01-echo")?;
+    let mut h = open(&dir)?;
+    let reply = h.hear("open discord");
+    let spoken = reply.spoken.to_lowercase();
+    assert!(
+        spoken != "open discord" && spoken != "open discord.",
+        "{reply:?}"
+    );
+    assert!(!spoken.starts_with("you said"), "{reply:?}");
+    Ok(())
+}

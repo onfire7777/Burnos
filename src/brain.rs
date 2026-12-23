@@ -923,9 +923,25 @@ fn repeats_input(req: &Request, hits: &[crate::memory::Hit], answer: &str) -> bo
         })
 }
 
+fn unverified_learning(answer: &str) -> bool {
+    let text = tools::normal(answer);
+    [
+        "ive been learning from the past",
+        "i have been learning from the past",
+        "ive learned from the past",
+        "i have learned from the past",
+        "im learning from the past",
+        "i am learning from the past",
+        "ive been learning from your past",
+        "i have been learning from past conversations",
+    ]
+    .iter()
+    .any(|claim| text.contains(claim))
+}
+
 fn checked_reply(req: &Request, hits: &[crate::memory::Hit], answer: String) -> Result<String> {
     let clean = reliable_reply(&req.job.goal, answer)?;
-    if opening::claims_action(&clean) {
+    if opening::claims_action(&clean) || unverified_learning(&clean) {
         return Err(
             "I haven't taken that action. Could you tell me what you want me to work on?".into(),
         );
@@ -1881,4 +1897,16 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn d09_rejects_an_unverified_claim_of_learning_from_the_past() {
+        assert!(unverified_learning(
+            "I've been learning from the past as I work towards a better future."
+        ));
+        assert!(!unverified_learning(
+            "Learning from the past helps us grow and make better decisions."
+        ));
+        assert!(!unverified_learning("I'm learning how telescopes work."));
+    }
+
 }

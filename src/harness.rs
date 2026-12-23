@@ -233,6 +233,10 @@ pub struct Harness {
     name_until: Option<Instant>,
     pub(crate) voice_health: crate::voice::health::Health,
     next_word: Option<answers::NextWord>,
+    // Talk goals heard in this process, including a turn whose reply was
+    // superseded before it could enter history. Topic recall reads these
+    // when the finished conversation has not kept the user's statement.
+    heard_statements: Vec<(u64, String)>,
     replay_router: std::cell::OnceCell<Option<crate::intent::Router>>,
     picker: model_picker::Picker,
     providers: providers::Providers,
@@ -283,6 +287,7 @@ impl Harness {
             name_until: None,
             voice_health: Default::default(),
             next_word: None,
+            heard_statements: Vec::new(),
             replay_router: Default::default(),
             model: brain::start(library.clone()),
             picker: model_picker::Picker::new(library),
@@ -610,6 +615,13 @@ impl Harness {
             JobInput::Hosted(label, grant) => {
                 job.provider = Some(label);
                 job.grant = Some(grant);
+            }
+        }
+        if job.role == Role::Talk {
+            let conversation = self.profile().conversation;
+            self.heard_statements.push((conversation, job.goal.clone()));
+            if self.heard_statements.len() > 16 {
+                self.heard_statements.remove(0);
             }
         }
         self.start(job, program, context)
@@ -2104,6 +2116,69 @@ impl Harness {
     pub(crate) fn expecting_request(&self) -> bool {
         self.name_until.is_some_and(|until| Instant::now() <= until)
     }
+    fn unfinished_topic(&mut self, line: &str) -> Option<Reply> {
+        let line = commands::polite(line);
+        let line = line
+            .strip_suffix(" lately")
+            .or_else(|| line.strip_suffix(" recently"))
+            .unwrap_or(line);
+        let predicates: &[&str] = match line {
+            "what have i been thinking about"
+            | "what was i thinking about"
+            | "what did i say i was thinking about"
+            | "what did i tell you i was thinking about" => &[
+                "ive been thinking about ",
+                "i have been thinking about ",
+                "i was thinking about ",
+                "im thinking about ",
+                "i am thinking about ",
+            ],
+            "what have i been reading about" | "what was i reading about" => &[
+                "ive been reading about ",
+                "i have been reading about ",
+                "i was reading about ",
+                "im reading about ",
+            ],
+            "what have i been working on" | "what was i working on" => &[
+                "ive been working on ",
+                "i have been working on ",
+                "i was working on ",
+                "im working on ",
+            ],
+            _ => return None,
+        };
+        let conversation = self.profile().conversation;
+        let answer = self.heard_statements.iter().rev().find_map(|(session, request)| {
+            if *session != conversation || request.len() > 340 || request.ends_with('…') {
+                return None;
+            }
+            let request = normal(request);
+            let request = request.strip_prefix("actually ").unwrap_or(&request);
+            let prefix = predicates.iter().find(|prefix| request.starts_with(**prefix))?;
+            let tail = request.strip_prefix(prefix)?;
+            let tail = tail
+                .strip_suffix(" lately")
+                .or_else(|| tail.strip_suffix(" recently"))
+                .unwrap_or(tail);
+            if tail.is_empty()
+                || tail.contains(['.', '!', '?', ':', '"'])
+                || tail.split_whitespace().any(|w| {
+                    matches!(
+                        w,
+                        "i" | "we" | "my" | "im" | "ive" | "you" | "your" | "not" | "instead" | "but"
+                    )
+                })
+            {
+                return None;
+            }
+            Some(format!("You mentioned {tail}."))
+        });
+        answer.map(|answer| {
+            self.memory.sources = vec!["You said this in our current conversation.".into()];
+            Reply::new(Card::Memory, answer)
+        })
+    }
+
     pub fn hear(&mut self, raw: &str) -> Reply {
         let now = Instant::now();
         let continuation =
@@ -2590,6 +2665,9 @@ impl Harness {
             return Ok(answer);
         }
         if let Some(answer) = self.topic_follow_up(line) {
+            return Ok(answer);
+        }
+        if let Some(answer) = self.unfinished_topic(line) {
             return Ok(answer);
         }
         if let Some(answer) = self.name_follow_up(line)? {

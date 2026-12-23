@@ -226,3 +226,22 @@ fn near_duplicate_filter_keeps_changed_facts_in_context() {
     }
     assert!(lost.is_empty(), "Distinct answers suppressed: {lost:?}");
 }
+
+#[test]
+fn d09_side_speech_for_skydive_is_not_repeated_or_acted_on() -> Result<()> {
+    let dir = ProfileDir::fresh("d09-side")?;
+    let mut h = open(&dir)?;
+    let before = h.profile().jobs.len();
+    for line in [
+        "Hey Skydive, open the calendar.",
+        "Skydive, open the calendar",
+    ] {
+        let reply = h.hear(line);
+        assert!(
+            reply.spoken.is_empty() && reply.text.is_empty(),
+            "{line}: {reply:?}"
+        );
+    }
+    assert_eq!(h.profile().jobs.len(), before);
+    Ok(())
+}

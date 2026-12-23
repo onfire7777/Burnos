@@ -208,7 +208,8 @@ fn expand_contracted_negations(text: &str) -> String {
     let mut text = text.replace(['\u{2019}', '\u{2018}', '\u{02bc}'], "'");
     for contraction in [
         "didn't", "wasn't", "weren't", "isn't", "hasn't", "haven't", "hadn't",
-        "doesn't", "don't", "won't", "can't",
+        "doesn't", "don't", "won't", "can't", "aren't", "shouldn't", "wouldn't",
+        "mustn't",
     ] {
         text = text.replace(contraction, " not ");
     }

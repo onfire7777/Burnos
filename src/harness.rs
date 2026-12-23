@@ -6,6 +6,8 @@ mod browser;
 mod calculator;
 mod clarify;
 mod computer;
+#[cfg(any(windows, test))]
+mod windows_agent;
 mod controls;
 mod conversation;
 mod decision;
@@ -169,6 +171,10 @@ enum Action {
     FillField(crate::desktop::Proposal, String),
     Team(Box<decision::Team>),
     Capture(crate::desktop::Target),
+    #[cfg(any(windows, test))]
+    WindowsCapture,
+    #[cfg(any(windows, test))]
+    WindowsReviewed,
     Desktop(crate::desktop::Proposal, Option<controls::Inspect>),
     Calculate(Box<calculator::Calculation>),
     NamedEntry(
@@ -264,6 +270,14 @@ pub struct Harness {
     job_workflows: BTreeMap<u64, crate::orchestration::WorkflowEngine>,
     // One tool and skill registry, reused by every spoken catalog request.
     tool_registry: crate::registry::Registry,
+    #[cfg(any(windows, test))]
+    windows_agent: Option<crate::platform::win_agent::Adapter>,
+    #[cfg(any(windows, test))]
+    windows_review: Option<crate::platform::win_agent::Review>,
+    #[cfg(any(windows, test))]
+    windows_snapshot: Option<u64>,
+    #[cfg(any(windows, test))]
+    windows_list: Option<(u64, usize)>,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
@@ -789,6 +803,14 @@ impl Harness {
             pending_office_edit: None,
             job_workflows: BTreeMap::new(),
             tool_registry: registered_app_tools(),
+            #[cfg(any(windows, test))]
+            windows_agent: None,
+            #[cfg(any(windows, test))]
+            windows_review: None,
+            #[cfg(any(windows, test))]
+            windows_snapshot: None,
+            #[cfg(any(windows, test))]
+            windows_list: None,
         })
     }
     /// Desktop and audio diagnostics can consume a two-part spoken reply.
@@ -870,6 +892,8 @@ impl Harness {
         self.last_dictation.clear();
         self.stop_all_jobs();
         self.desktop.clear();
+        #[cfg(any(windows, test))]
+        self.clear_windows_agent();
         if let Err(e) = self.store.save() {
             return Reply::error(e);
         }
@@ -1932,6 +1956,10 @@ impl Harness {
             }
             Action::FocusApp(app, check) => self.focus_for_task(app, check),
             Action::Capture(target) => self.desktop.capture(&target, "").map(controls::display),
+            #[cfg(any(windows, test))]
+            Action::WindowsCapture => self.capture_windows_controls(),
+            #[cfg(any(windows, test))]
+            Action::WindowsReviewed => self.perform_windows_review(),
             Action::Desktop(proposal, inspect) => self.dispatch_desktop(proposal, inspect),
             Action::Calculate(calculation) => self.start_calculation(*calculation),
             Action::NamedEntry(front, proposal) => self.perform_named_entry(front, proposal),
@@ -4093,6 +4121,14 @@ mod tests {
                 "The notes can't update",
                 "The notes cannot update",
                 "The notes weren\u{2019}t updated",
+                "The notes aren't updated",
+                "The notes aren\u{2019}t updated",
+                "The notes shouldn't update",
+                "The notes shouldn\u{2019}t update",
+                "The notes wouldn't update",
+                "The notes wouldn\u{2019}t update",
+                "The notes mustn't update",
+                "The notes mustn\u{2019}t update",
             ] {
                 h.data().jobs[0].evidence = vec![line.into()];
                 let contracted = h.hear("list tasks");

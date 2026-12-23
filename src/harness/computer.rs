@@ -168,6 +168,11 @@ impl Harness {
                 return Ok((Action::FocusApp(name, check), summary));
             }
             Computer::Capture { .. } => {
+                #[cfg(windows)]
+                {
+                    return self.propose_windows_capture();
+                }
+                #[cfg(not(windows))]
                 let target = self.desktop.available()?;
                 let msg = format!(
                     "Show the accessible controls in “{}” locally?",
@@ -183,6 +188,12 @@ impl Harness {
                 {
                     return Err("Choose a control number from the current list.".into());
                 }
+                #[cfg(windows)]
+                {
+                    let _ = capture_after;
+                    return self.propose_windows_click(element);
+                }
+                #[cfg(not(windows))]
                 return Ok(proposal(
                     self.desktop.choose(&element.to_string())?,
                     capture_after.then_some(Inspect::List),
@@ -210,7 +221,15 @@ impl Harness {
                 capture_after,
             } => {
                 self.check_agent_text(&text)?;
-                (Command::Type(text), capture_after)
+                #[cfg(windows)]
+                {
+                    let _ = capture_after;
+                    return self.propose_windows_type(text);
+                }
+                #[cfg(not(windows))]
+                {
+                    (Command::Type(text), capture_after)
+                }
             }
         };
         Ok(proposal(

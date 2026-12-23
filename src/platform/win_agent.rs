@@ -317,6 +317,11 @@ impl Adapter {
     pub fn new(scope: Scope) -> Self {
         Self::with_provider(scope, super::win_access::Native::default())
     }
+    /// Mac tests compile the task connection, but this host has no Windows worker.
+    #[cfg(all(test, not(windows)))]
+    pub fn new(scope: Scope) -> Self {
+        Self::with_provider(scope, NoWindows)
+    }
     fn with_provider(scope: Scope, provider: impl Provider + 'static) -> Self {
         Self {
             scope,
@@ -620,5 +625,21 @@ impl Failure {
             }
             Self::Uncertain => "Do not repeat it. List windows and inspect.",
         }
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+struct NoWindows;
+
+#[cfg(all(test, not(windows)))]
+impl Provider for NoWindows {
+    fn commit(&mut self, _: Plan, _: Ticket) -> Result<Effect, Failure> {
+        Err(Failure::Unavailable)
+    }
+    fn inventory(&mut self, _: Scope, _: Option<u64>) -> Result<Inventory, Failure> {
+        Err(Failure::Unavailable)
+    }
+    fn capture(&mut self, _: &Window, _: View) -> Result<Vec<ControlState>, Failure> {
+        Err(Failure::Unavailable)
     }
 }

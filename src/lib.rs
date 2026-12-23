@@ -1,5 +1,6 @@
 //! BurnOS desktop. All platform-independent behavior lives in this crate.
 pub mod registry;
+pub mod adapters;
 pub mod speaker;
 pub mod speech;
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

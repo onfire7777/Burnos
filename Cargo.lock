@@ -146,6 +146,7 @@ dependencies = [
  "libc",
  "loqui-g2p",
  "matrixmultiply",
+ "miniz_oxide 0.9.1",
  "objc2",
  "objc2-foundation",
  "png",

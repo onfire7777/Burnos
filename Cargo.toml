@@ -17,6 +17,7 @@ alacritty_terminal = { version = "=0.26.0", default-features = false }
 argus-dom = { path = "vendor/argus-dom" }
 argus-html = { path = "vendor/argus-html" }
 iri-string = "=0.7.16"
+miniz_oxide = { version = "=0.9.1", default-features = false, features = ["with-alloc"] }
 rayon = "1.12"
 regex = "=1.13.2"
 shlex = "=2.0.1"

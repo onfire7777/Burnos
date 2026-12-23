@@ -260,9 +260,8 @@ fn digest_files(root: &Path, path: &Path, hash: &mut Sha256, local: bool) -> Res
 // carry assembly for other processors or systems are listed too. An unlisted crate
 // fails the audit, and so does an entry that no longer applies.
 // See item 2 of rust/DECISIONS.md.
-const ASM: [(&str, &str); 14] = [
+const ASM: [(&str, &str); 13] = [
     ("cmov v0.5.4", "Mac and Windows, constant-time selection"),
-    ("concurrent-queue v2.5.0", "Windows, memory fence"),
     ("cpufeatures v0.3.2", "not compiled, LoongArch"),
     (
         "frink-core v0.80.0",

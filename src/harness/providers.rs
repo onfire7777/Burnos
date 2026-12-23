@@ -31,6 +31,9 @@ pub(super) struct Providers {
     pub(super) chat: Option<Route>,
     agents: Option<Route>,
     generation: u64,
+    /// Routes from before the last provider change. Some((None, None)) means
+    /// the previous state was local. None means there is nothing to undo.
+    undo_routes: Option<(Option<Route>, Option<Route>)>,
 }
 
 pub(super) fn local_read(task: &str) -> bool {
@@ -286,7 +289,43 @@ impl Harness {
         }
         r
     }
+
+    fn route_name(route: &Option<Route>) -> String {
+        route
+            .as_ref()
+            .map(|r| r.label())
+            .unwrap_or_else(|| "local".into())
+    }
+
+    fn remember_provider_change(&mut self, before: (Option<Route>, Option<Route>)) {
+        let same = |a: &Option<Route>, b: &Option<Route>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.connection.provider == b.connection.provider && a.model == b.model
+            }
+            _ => false,
+        };
+        if !same(&before.0, &self.providers.chat) || !same(&before.1, &self.providers.agents) {
+            self.providers.undo_routes = Some(before);
+        }
+    }
+
+    fn undo_provider_change(&mut self) -> Result<Reply> {
+        let Some((chat, agents)) = self.providers.undo_routes.take() else {
+            return Ok(Reply::new(Card::Cloud, "There is no provider change to undo."));
+        };
+        let previous = if chat.is_some() {
+            Self::route_name(&chat)
+        } else {
+            Self::route_name(&agents)
+        };
+        self.providers.chat = chat;
+        self.providers.agents = agents;
+        Ok(Reply::new(Card::Cloud, format!("Back to {previous}.")))
+    }
+
     pub(super) fn deactivate_roles(&mut self, chat: bool, agents: bool) -> Result<()> {
+        let before = (self.providers.chat.clone(), self.providers.agents.clone());
         let reset = chat && self.providers.chat.take().is_some();
         if agents {
             self.providers.agents = None
@@ -308,6 +347,7 @@ impl Harness {
         for id in running {
             result = result.and(self.cancel(id, false));
         }
+        self.remember_provider_change(before);
         if reset {
             self.session.clear();
             self.memory.sources.clear();
@@ -317,6 +357,7 @@ impl Harness {
         result
     }
     fn disconnect_provider(&mut self, provider: Option<Provider>) -> Result<Reply> {
+        let before = (self.providers.chat.clone(), self.providers.agents.clone());
         self.providers.cancel_prompt();
         let affected = |r: &Route| provider.is_none_or(|p| p == r.connection.provider);
         let chat = self.providers.chat.as_ref().is_some_and(affected);
@@ -334,6 +375,7 @@ impl Harness {
                 .map(|c| c.connection.provider);
         }
         self.deactivate_roles(chat, agents)?;
+        self.remember_provider_change(before);
         if self.providers.catalogs.is_empty() {
             Ok(Reply::new(
                 Card::Privacy,
@@ -344,6 +386,7 @@ impl Harness {
         }
     }
     pub(super) fn activate_route(&mut self, choice: Choice) -> Result<Reply> {
+        let before = (self.providers.chat.clone(), self.providers.agents.clone());
         let c = self
             .providers
             .catalog(choice.provider)
@@ -381,9 +424,17 @@ impl Harness {
             }
             _ => return Err("Only chats or agents can use a cloud model.".into()),
         };
+        self.remember_provider_change(before.clone());
+        let old = if choice.role == Role::Talk {
+            Self::route_name(&before.0)
+        } else {
+            Self::route_name(&before.1)
+        };
         Ok(Reply::new(
             Card::Cloud,
-            format!("{name} is on for {role}. {scope} Say use local to disconnect."),
+            format!(
+                "Provider changed from {old} to {name}. {name} is on for {role}. {scope} Say undo to go back."
+            ),
         ))
     }
 
@@ -428,6 +479,13 @@ impl Harness {
             .and_then(provider)
         {
             return self.providers.list(p, "").map(Some);
+        }
+        if matches!(
+            line,
+            "undo" | "undo that" | "undo the provider change" | "undo provider change"
+        ) && self.providers.undo_routes.is_some()
+        {
+            return self.undo_provider_change().map(Some);
         }
         match line {
             "sign in" | "show providers" | "show connections" | "connect an account"
@@ -1012,6 +1070,70 @@ mod tests {
         assert!(h.profile().history.is_empty());
         finish.send(()).unwrap();
         t.join().unwrap();
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn seed(h: &mut Harness, provider: Provider, model: &str) {
+        let connection = Connection::new(provider, Secret::parse(FAKE.as_bytes().to_vec()).unwrap());
+        h.providers.catalogs.push(Catalog {
+            connection,
+            models: vec![model.into()],
+        });
+    }
+
+    fn use_chat(h: &mut Harness, provider: Provider) -> Reply {
+        h.providers.list(provider, "").unwrap();
+        assert_eq!(h.hear("Use cloud chat model one").card, Card::Approval);
+        approve(h)
+    }
+
+    #[test]
+    fn spoken_undo_restores_the_previous_cloud_provider() {
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        seed(&mut h, Provider::OpenAI, "gpt-nano");
+        seed(&mut h, Provider::OpenRouter, "router-example");
+        let first = use_chat(&mut h, Provider::OpenAI);
+        assert!(first.text.contains("OpenAI"), "{}", first.text);
+        assert_eq!(
+            h.providers.chat.as_ref().unwrap().connection.provider,
+            Provider::OpenAI
+        );
+        let second = use_chat(&mut h, Provider::OpenRouter);
+        assert!(
+            second.text.contains("Provider changed from") && second.text.contains("OpenRouter"),
+            "{}",
+            second.text
+        );
+        assert_eq!(
+            h.providers.chat.as_ref().unwrap().connection.provider,
+            Provider::OpenRouter
+        );
+        let back = h.hear("Undo");
+        assert!(back.text.starts_with("Back to OpenAI"), "{back:?}");
+        assert_eq!(
+            h.providers.chat.as_ref().unwrap().connection.provider,
+            Provider::OpenAI
+        );
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn spoken_undo_restores_local_after_a_cloud_provider() {
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        seed(&mut h, Provider::OpenAI, "gpt-nano");
+        use_chat(&mut h, Provider::OpenAI);
+        let local = h.hear("use local");
+        assert!(h.providers.chat.is_none(), "{local:?}");
+        let back = h.hear("undo");
+        assert!(back.text.starts_with("Back to OpenAI"), "{back:?}");
+        assert_eq!(
+            h.providers.chat.as_ref().unwrap().connection.provider,
+            Provider::OpenAI
+        );
         drop(h);
         fs::remove_dir_all(dir).unwrap();
     }

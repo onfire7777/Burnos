@@ -247,6 +247,8 @@ pub struct Harness {
     pending: Option<Pending>,
     last_challenge: String,
     undo: Option<Edit>,
+    last_request: Option<String>,
+    continuing_request: bool,
     pub awaiting_setup: bool,
     pub preview_voice: Option<usize>,
     devices: Vec<capta::Device>,
@@ -308,6 +310,8 @@ impl Harness {
             pending: None,
             last_challenge: String::new(),
             undo: None,
+            last_request: None,
+            continuing_request: false,
             dictating: false,
             quit: false,
             epoch: 0,
@@ -2340,6 +2344,16 @@ impl Harness {
         if !self.replaying && !line.is_empty() && !recall::sources_command(&line) {
             self.memory.clear_selection();
         }
+        if !self.continuing_request
+            && !line.is_empty()
+            && reply.card != Card::Error
+            && !(reply.text.is_empty() && reply.spoken.is_empty())
+        {
+            let control = commands::address(&line, self.profile().wake.as_deref()).unwrap_or(&line);
+            if !commands::unspecified_goal(control) {
+                self.last_request = Some(raw.to_owned());
+            }
+        }
         if self.replaying {
             reply
         } else {
@@ -2723,7 +2737,18 @@ impl Harness {
                 "I didn't catch that. Could you say it again in English?",
             ));
         }
+        if matches!(line, "hey whats up" | "hey what s up" | "whats up" | "hows it going") {
+            return Ok(Reply::new(Card::Conversation, "Hello! What's up?"));
+        }
         if commands::unspecified_goal(line) {
+            if let Some(previous) = self.last_request.clone()
+                && !self.continuing_request
+            {
+                self.continuing_request = true;
+                let reply = self.hear(&previous);
+                self.continuing_request = false;
+                return Ok(reply);
+            }
             return Ok(Reply::new(Card::Caption, "What would you like me to do?"));
         }
         if let Some(r) = self.past_command(line)? {

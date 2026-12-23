@@ -466,3 +466,40 @@ fn d13_no_no_no_stop_acknowledges_the_cancellation() -> Result<()> {
     assert_ne!(quiet.text, "Stopped", "{quiet:?}");
     Ok(())
 }
+
+
+// Slice 4 text regressions. These are text replays, not live voice checks.
+#[test]
+fn d10_unspecified_do_that_continues_the_prior_request() -> Result<()> {
+    let dir = ProfileDir::fresh("d10-continue")?;
+    let mut h = open(&dir)?;
+    let first = h.hear("what time is it?");
+    assert!(first.text.contains(':'), "{first:?}");
+    let again = h.hear("Can you do that for me?");
+    assert!(again.text.contains(':'), "{again:?}");
+    assert_ne!(again.text, "What would you like me to do?", "{again:?}");
+    assert!(
+        h.profile().jobs.iter().all(|job| !job.goal.to_lowercase().contains("which file")
+            && !job.progress.to_lowercase().contains("which file")),
+        "{:?}",
+        h.profile().jobs
+    );
+
+    let dir = ProfileDir::fresh("d10-no-prior")?;
+    let mut h = open(&dir)?;
+    let alone = h.hear("Can you do that for me?");
+    assert_eq!(alone.text, "What would you like me to do?", "{alone:?}");
+    assert!(h.profile().jobs.is_empty(), "{:?}", h.profile().jobs);
+    Ok(())
+}
+
+#[test]
+fn d12_hey_whats_up_gets_a_conversational_reply() -> Result<()> {
+    let dir = ProfileDir::fresh("d12-greeting")?;
+    let mut h = open(&dir)?;
+    let reply = h.hear("Hey, what's up?");
+    assert_eq!(reply.text, "Hello! What's up?", "{reply:?}");
+    assert_ne!(reply.text, "Thinking", "{reply:?}");
+    assert!(h.profile().jobs.is_empty(), "{:?}", h.profile().jobs);
+    Ok(())
+}

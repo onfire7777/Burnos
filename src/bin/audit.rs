@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
@@ -51,6 +51,27 @@ struct Target {
     src_path: PathBuf,
 }
 
+impl Target {
+    // Cargo reports "root/../file.rs" as written, and strip_prefix alone accepts it.
+    fn within(&self, root: &Path) -> Result<&Path> {
+        self.src_path
+            .strip_prefix(root)
+            .ok()
+            .filter(|path| {
+                path.components()
+                    .all(|part| matches!(part, Component::Normal(_)))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Source target {} is outside {}",
+                    self.src_path.display(),
+                    root.display()
+                )
+                .into()
+            })
+    }
+}
+
 impl Package {
     fn id(&self) -> String {
         format!("{} v{}", self.name, self.version)
@@ -59,6 +80,26 @@ impl Package {
         self.manifest_path
             .parent()
             .ok_or_else(|| "No manifest directory".into())
+    }
+
+    // The top-level folders that hold this package's Cargo targets, such as src, tests
+    // and examples. The rest of the workspace includes build output and vendored crates.
+    fn source_roots(&self, root: &Path) -> Result<BTreeSet<PathBuf>> {
+        self.targets
+            .iter()
+            .map(|target| {
+                let path = target.within(root)?;
+                Ok(root.join(path.components().next().ok_or("Empty target path")?))
+            })
+            .collect()
+    }
+
+    // For dependencies, which are searched whole. Published ones carry only their folder.
+    fn has_asm(&self) -> Result<bool> {
+        if self.source.is_none() {
+            return check_local(&BTreeSet::from([self.dir()?.to_owned()]));
+        }
+        has_asm(self.dir()?)
     }
 
     fn check(&self, root: &Path) -> Result<()> {
@@ -75,6 +116,7 @@ impl Package {
         }
         let local = match self.name.as_str() {
             "burnos" => Some(root.to_owned()),
+            "burnos-termws" => Some(root.join("crates/burnos-termws")),
             "alacritty_terminal" => Some(root.join("vendor/alacritty-terminal")),
             "argus-dom" | "argus-html" => Some(root.join("vendor").join(&self.name)),
             "frink-cuda" => Some(root.join("cpu/cuda")),
@@ -93,6 +135,11 @@ impl Package {
             }
             if self.source.is_none() && target.kind.iter().any(|s| s == "custom-build") {
                 return Err(format!("Unexpected build script in {id}").into());
+            }
+            // The modules of a target at the root would lie beside it, unsearched.
+            let path = target.within(self.dir()?)?;
+            if self.name == "burnos" && path.components().count() < 2 {
+                return Err(format!("Move the source target {} into src", path.display()).into());
             }
         }
         Ok(())
@@ -115,9 +162,9 @@ fn cargo(args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-// tree selects actual normal and build edges. Metadata alone can include
-// platform- or feature-inactive optional packages.
-fn release_tree(target: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
+// tree selects actual edges, normal and build ones for a release. Metadata alone
+// can include platform- or feature-inactive optional packages.
+fn cargo_tree(target: &str, edges: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let output = cargo(&[
         "tree",
         "-p",
@@ -125,7 +172,7 @@ fn release_tree(target: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
         "--target",
         target,
         "-e",
-        "normal,build",
+        edges,
         "--prefix",
         "none",
         "--no-dedupe",
@@ -147,6 +194,24 @@ fn release_tree(target: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
         tree.entry(id.to_owned()).or_default().insert(features);
     }
     Ok(tree)
+}
+
+fn used_packages(
+    metadata: Metadata,
+    tree: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<BTreeMap<String, Package>> {
+    let mut packages = BTreeMap::new();
+    for package in metadata.packages {
+        let id = package.id();
+        // Includes separate workspace crates, which are in no tree.
+        if package.source.as_deref() != Some(CRATES_IO) {
+            package.check(&metadata.workspace_root)?;
+        }
+        if tree.contains_key(&id) && packages.insert(id.clone(), package).is_some() {
+            return Err(format!("Duplicate source for {id}").into());
+        }
+    }
+    Ok(packages)
 }
 
 fn hash_part(hash: &mut Sha256, bytes: &[u8]) {
@@ -190,9 +255,354 @@ fn digest_files(root: &Path, path: &Path, hash: &mut Sha256, local: bool) -> Res
     Ok(())
 }
 
+// Crates whose source contains Rust's inline assembly macros. Compiled blocks were
+// read at this exact version. The scan cannot evaluate cfg, so crates that only
+// carry assembly for other processors or systems are listed too. An unlisted crate
+// fails the audit, and so does an entry that no longer applies.
+// See item 2 of rust/DECISIONS.md.
+const ASM: [(&str, &str); 14] = [
+    ("cmov v0.5.4", "Mac and Windows, constant-time selection"),
+    ("concurrent-queue v2.5.0", "Windows, memory fence"),
+    ("cpufeatures v0.3.2", "not compiled, LoongArch"),
+    (
+        "frink-core v0.80.0",
+        "Mac, f16 conversion between two buffers",
+    ),
+    ("frink-quant v0.80.0", "Mac, integer dot products"),
+    ("getrandom v0.4.4", "not compiled, Linux and Arm RNDR"),
+    ("half v2.7.1", "Mac, f16 conversion and arithmetic"),
+    (
+        "libm v0.2.16",
+        "Mac and Windows, square root, rounding and fused multiply-add",
+    ),
+    ("objc2 v0.6.5", "Mac, autorelease marker and nop"),
+    ("parking_lot v0.12.5", "not compiled, x86 lock elision"),
+    ("rustix v1.1.6", "not compiled, Linux system calls"),
+    ("sha2 v0.11.3", "not compiled, LoongArch and RISC-V"),
+    ("telmo v0.5.2", "Mac, f16 conversion"),
+    (
+        "zmij v1.0.23",
+        "Mac and Windows, empty optimization barriers",
+    ),
+];
+
+// Rust also counts two direction marks as space, and drops a byte order mark.
+fn is_space(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{feff}')
+}
+
+// Outside ASCII, everything else that compiles is part of a name.
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || !(c.is_ascii() || is_space(c))
+}
+
+// Each word with the text after it.
+fn words(mut text: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::from_fn(move || {
+        text = text.trim_start_matches(|c| !is_word(c));
+        let word;
+        (word, text) = text.split_at(text.find(|c| !is_word(c)).unwrap_or(text.len()));
+        (!word.is_empty()).then_some((word, text))
+    })
+}
+
+// The text after a comment, if one starts here. Block comments can nest.
+fn after_comment(text: &str) -> Option<&str> {
+    if text.starts_with("//") {
+        return Some(text.find('\n').map_or("", |end| &text[end..]));
+    }
+    let mut rest = text.starts_with("/*").then_some(text)?;
+    let mut depth = 0;
+    loop {
+        let marks = [rest.find("/*"), rest.find("*/")];
+        let Some(at) = marks.into_iter().flatten().min() else {
+            return Some("");
+        };
+        depth += if marks[0] == Some(at) { 1 } else { -1 };
+        rest = &rest[at + 2..];
+        if depth == 0 {
+            return Some(rest);
+        }
+    }
+}
+
+// Skip what Rust allows between two tokens.
+fn skip_gap(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches(is_space);
+        match after_comment(text) {
+            Some(rest) => text = rest,
+            None => return text,
+        }
+    }
+}
+
+const ASM_MACROS: [&str; 3] = ["asm", "global_asm", "naked_asm"];
+
+// Text search for one of the macros or a new name for it, for published crates and
+// for files that are not Rust. A mention in a comment also counts.
+fn mentions_asm(text: &str) -> bool {
+    words(text).any(|(word, rest)| {
+        let next = skip_gap(rest);
+        ASM_MACROS.contains(&word)
+            && (next.starts_with('!')
+                || next.len() < rest.len() && words(next).next().is_some_and(|(w, _)| w == "as"))
+    })
+}
+
+// The Mac and Windows file systems ignore case.
+fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case(extension))
+}
+
+// Every file except Markdown, because include! accepts any extension.
+fn source_files(path: &Path) -> Result<Vec<PathBuf>> {
+    if path.is_symlink() {
+        return Err(format!("Unexpected link at {}", path.display()).into());
+    }
+    let mut files = Vec::new();
+    if path.is_dir() {
+        for entry in fs::read_dir(path)? {
+            files.extend(source_files(&entry?.path())?);
+        }
+    } else if !path.is_file() {
+        return Err(format!("Irregular file at {}", path.display()).into());
+    } else if !has_extension(path, "md") {
+        files.push(path.to_owned());
+    }
+    Ok(files)
+}
+
+fn read_text(path: &Path) -> Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+}
+
+fn has_asm(path: &Path) -> Result<bool> {
+    for file in source_files(path)? {
+        if mentions_asm(&read_text(&file)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Split Rust source the way rustc does since the 2021 edition. Strings and characters
+// stay whole, a raw identifier loses its r#, and documentation is returned separately.
+fn tokens(mut text: &str) -> (Vec<&str>, String) {
+    let (mut code, mut docs) = (Vec::new(), String::new());
+    loop {
+        text = text.trim_start_matches(is_space);
+        if let Some(rest) = after_comment(text) {
+            let comment = &text[..text.len() - rest.len()];
+            if let Some(line) = ["///", "//!"].iter().find_map(|s| comment.strip_prefix(s)) {
+                docs.extend([line, "\n"]);
+            } else if comment.starts_with("/**") || comment.starts_with("/*!") {
+                docs.extend([comment, "\n"]);
+            }
+            text = rest;
+            continue;
+        }
+        let word_end = |from: usize| {
+            text[from..]
+                .find(|c| !is_word(c))
+                .map_or(text.len(), |at| from + at)
+        };
+        // A string or character runs to its closing mark and may have a suffix.
+        let quoted = |from: usize, close: &str, escapes: bool| {
+            let mut at = from;
+            while at < text.len() && !text[at..].starts_with(close) {
+                let escape = escapes && text[at..].starts_with('\\');
+                let skipped = text[at..].chars().take(if escape { 2 } else { 1 });
+                at += skipped.map(char::len_utf8).sum::<usize>();
+            }
+            word_end(text.len().min(at + close.len()))
+        };
+        let word = word_end(0);
+        let mut start = 0;
+        let mut next = text.chars();
+        let end = match (next.next(), next.next(), next.next()) {
+            (None, ..) => return (code, docs),
+            (Some('"'), ..) => quoted(1, "\"", true),
+            (Some('\''), Some('\\'), _) | (Some('\''), _, Some('\'')) => quoted(1, "'", true),
+            // A lifetime or label.
+            (Some('\''), ..) => word_end(1),
+            _ if matches!(&text[..word], "r" | "br" | "cr") => {
+                let body = text[word..].trim_start_matches('#');
+                let hashes = &text[word..text.len() - body.len()];
+                if body.starts_with('"') {
+                    let close = format!("\"{hashes}");
+                    quoted(word + close.len(), &close, false)
+                } else if hashes == "#" && body.starts_with(is_word) {
+                    start = word + 1;
+                    word_end(start)
+                } else {
+                    word
+                }
+            }
+            (Some(first), ..) => word.max(first.len_utf8()),
+        };
+        code.push(&text[start..end]);
+        text = &text[end..];
+    }
+}
+
+// The value of a plain string literal, without escapes.
+fn plain(token: &str) -> Option<&str> {
+    let value = token.strip_prefix('"')?.strip_suffix('"')?;
+    (!value.contains('\\')).then_some(value)
+}
+
+// BurnOS and its local crates may use the names below only in the forms accepted here.
+// Everything else is refused, which needs no list of bad spellings. Returns whether the
+// source names an assembly macro. Item 2 of rust/DECISIONS.md says what this can miss.
+fn check_source(file: &Path, text: &str, files: &BTreeSet<PathBuf>) -> Result<bool> {
+    let refuse = |found: &str| {
+        let file = file.display();
+        Err(format!("{file} uses `{found}`, which this audit cannot follow").into())
+    };
+    // rustc drops such a first line, even one that seems to open a comment or string.
+    let text = text.trim_start_matches('\u{feff}');
+    if text.starts_with("#!") && !text.starts_with("#![") {
+        return refuse(text.lines().next().unwrap_or_default());
+    }
+    let (code, mut docs) = tokens(text);
+    let at = |i: usize| code.get(i).copied().unwrap_or_default();
+    let is_searched = |token: &str| {
+        let mut path = file.to_owned();
+        path.pop();
+        let mut name = plain(token)?;
+        while let Some(rest) = name.strip_prefix("../") {
+            // A macro's file is looked up from wherever the macro is used.
+            if code.contains(&"macro_rules") {
+                return None;
+            }
+            path.pop();
+            name = rest;
+        }
+        files.get(&path.join(name))
+    };
+    let is_rust = |token: &str| is_searched(token).is_some_and(|path| has_extension(path, "rs"));
+    let mut assembly = false;
+    let mut open = usize::MAX; // The bracket that starts an attribute.
+    let mut depth = 0; // How many brackets deep in an attribute.
+    for (i, &token) in code.iter().enumerate() {
+        let mut accepted = true;
+        let before = if i > 0 { at(i - 1) } else { "" };
+        match token {
+            "include" | "include_str" | "include_bytes" => {
+                // A parameter named include is not the macro or an alias of it.
+                let parameter = token == "include"
+                    && at(i + 1) == ":"
+                    && matches!(before, "(" | ",");
+                let assigned = token == "include"
+                    && before == "="
+                    && matches!(at(i + 1), ";" | "," | ")");
+                let name = at(i + 3);
+                accepted = parameter || assigned
+                    || at(i + 1) == "!"
+                        && ["()", "[]", "{}"].contains(&[at(i + 2), at(i + 4)].concat().as_str())
+                        && (is_rust(name) || token != "include" && is_searched(name).is_some());
+            }
+            "#" => {
+                open = i + if at(i + 1) == "!" { 2 } else { 1 };
+                accepted = at(open) == "[";
+            }
+            "[" if depth > 0 || open == i => depth += 1,
+            "]" if depth > 0 => depth -= 1,
+            "$" => accepted = depth == 0,
+            // Also outside an attribute, because a macro could put one around it.
+            "path" | "doc"
+                if at(i + 1) == "="
+                    && (depth > 0
+                        || (at(i + 2) == "$" || at(i + 2).contains('"'))
+                            && !matches!(before, "let" | "mut")) =>
+            {
+                let value = at(i + 2);
+                accepted = is_rust(value) || token == "doc" && plain(value).is_some();
+                docs.extend(plain(value).filter(|_| token == "doc"));
+                docs.push('\n');
+            }
+            _ => assembly |= ASM_MACROS.contains(&token),
+        }
+        if !accepted {
+            return refuse(&code[i..code.len().min(i + 5)].join(" "));
+        }
+    }
+    // Examples in documentation are compiled, but prose is not worth refusing.
+    for (word, rest) in words(&docs) {
+        let next = rest.trim_start_matches(is_space);
+        let before = &docs[..docs.len() - rest.len() - word.len()];
+        let accepted = match word {
+            "include" => {
+                // Prose such as must include `"main"` quotes the next word.
+                next.starts_with('`')
+                    || (next.len() < rest.len()
+                        && next.starts_with(|c: char| c.is_ascii_lowercase())
+                        && words(next).next().is_some_and(|(word, _)| word != "as"))
+            }
+            "include_str" | "include_bytes" | "macro_rules" | "mod" => false,
+            "path" => {
+                ["let ", "let mut "].iter().any(|s| before.ends_with(s))
+                    || !["=", "//", "/*", "*"].iter().any(|s| next.starts_with(s))
+            }
+            _ => true,
+        };
+        if !accepted {
+            let line = rest.lines().next().unwrap_or_default();
+            return refuse(&format!("{word}{line}"));
+        }
+        assembly |= ASM_MACROS.contains(&word);
+    }
+    Ok(assembly)
+}
+
+// For BurnOS and its local crates. Only .rs files can be compiled as Rust there.
+fn check_local(roots: &BTreeSet<PathBuf>) -> Result<bool> {
+    let mut files = BTreeSet::new();
+    for root in roots {
+        files.extend(source_files(root)?);
+    }
+    let mut assembly = false;
+    for file in &files {
+        let text = read_text(file)?;
+        assembly |= if has_extension(file, "rs") {
+            check_source(file, &text, &files)?
+        } else {
+            mentions_asm(&text)
+        };
+    }
+    Ok(assembly)
+}
+
+fn check_asm(found: &BTreeSet<String>) -> Result<()> {
+    let unlisted = found
+        .iter()
+        .filter(|id| ASM.iter().all(|(known, _)| known != id))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if !unlisted.is_empty() {
+        return Err(format!("Unreviewed inline assembly in {}", unlisted.join(", ")).into());
+    }
+    let stale = ASM
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !found.contains(*id))
+        .collect::<Vec<_>>();
+    if !stale.is_empty() {
+        return Err(format!(
+            "Remove {} from the reviewed inline assembly list",
+            stale.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Audit {
     packages: BTreeMap<String, (Package, String)>,
+    assembly: BTreeSet<String>,
 }
 
 impl Audit {
@@ -204,14 +614,10 @@ impl Audit {
             "--format-version",
             "1",
         ])?)?;
-        let tree = release_tree(target)?;
-        let mut packages = BTreeMap::new();
-        for package in metadata.packages {
-            let id = package.id();
-            if tree.contains_key(&id) && packages.insert(id.clone(), package).is_some() {
-                return Err(format!("Duplicate source for {id}").into());
-            }
-        }
+        let tree = cargo_tree(target, "normal,build")?;
+        let root = metadata.workspace_root.clone();
+        let with_tests = cargo_tree(target, "normal,build,dev")?;
+        let mut packages = used_packages(metadata, &with_tests)?;
         let mut scripts = 0;
         let mut macros = 0;
         let mut graph = Sha256::new();
@@ -219,8 +625,14 @@ impl Audit {
             let p = packages
                 .remove(id)
                 .ok_or_else(|| format!("{id} missing in Cargo metadata"))?;
-            p.check(&metadata.workspace_root)?;
+            p.check(&root)?;
             if p.name == "burnos" {
+                let mut roots = p.source_roots(&root)?;
+                // The license texts that the package tool embeds.
+                roots.insert(root.join("packaging/source-licenses"));
+                if check_local(&roots)? {
+                    self.assembly.insert(id.clone());
+                }
                 continue;
             }
             for target in &p.targets {
@@ -237,6 +649,9 @@ impl Audit {
                 std::collections::btree_map::Entry::Vacant(e) => {
                     let mut h = Sha256::new();
                     digest_files(p.dir()?, p.dir()?, &mut h, p.source.is_none())?;
+                    if p.has_asm()? {
+                        self.assembly.insert(id.clone());
+                    }
                     e.insert((p, hex(&h.finalize())))
                 }
             };
@@ -248,6 +663,13 @@ impl Audit {
                 );
             }
             hash_part(&mut graph, line.as_bytes());
+        }
+        // What remains is used only by tests and examples.
+        for (id, p) in packages {
+            p.check(&root)?;
+            if p.has_asm()? {
+                self.assembly.insert(id);
+            }
         }
         let digest = hex(&graph.finalize());
         println!(
@@ -284,6 +706,14 @@ fn main() -> Result<()> {
     println!("Cargo.lock • {lock}");
     for (target, expected) in TARGETS {
         verified &= audit.graph(target, list)? == expected;
+    }
+    // Before the pins, so a dependency update names the crate to read.
+    check_asm(&audit.assembly)?;
+    println!("Inline assembly • {} reviewed crates", ASM.len());
+    if list {
+        for (id, purpose) in ASM {
+            println!("    {id} • {purpose}");
+        }
     }
     if !verified {
         return Err("Unreviewed lockfile, features, or source changes".into());
@@ -1172,6 +1602,406 @@ mod tests {
             assert!(check_code(payload).is_err());
         }
         assert!(check_code(b"voice data \x03\x02\x23\x07 is not a shader").is_ok());
+    }
+
+    #[test]
+    fn inline_assembly_is_found_in_every_spelling() {
+        for sample in [
+            "core::arch::asm!(\"nop\")",
+            "asm! { \"nop\" }",
+            "asm\n    !(\"nop\")",
+            "global_asm!(include_str!(\"kernel.s\"));",
+            "naked_asm!(\"ret\")",
+            "use core::arch::{asm as cpu};",
+            "use core::arch::asm as\n    cpu;",
+            "use core::arch::global_asm as\r\ncpu;",
+            "use core::arch::naked_asm as\tcpu;",
+            "use core::arch::asm/**/as/**/cpu;",
+            "asm /* a /* nested */ comment */ !(\"nop\")",
+            "asm // why\n    !(\"nop\")",
+            "asm\u{200e}!(\"nop\")",
+            "// asm!(\"nop\")",
+        ] {
+            assert!(mentions_asm(sample), "{sample}");
+        }
+        for sample in [
+            "use linux::asm::socket;",
+            "#[cfg(feature = \"asm\")]",
+            "plasm!()",
+            "my_asm!()",
+            "asmjs!()",
+            "let asmas = 1;",
+            "asm aspect",
+            "asm /* note */ ::socket",
+            "asm /* unfinished !",
+            "asm // !",
+        ] {
+            assert!(!mentions_asm(sample), "{sample}");
+        }
+    }
+
+    #[test]
+    fn inline_assembly_scan_reads_code_but_not_markdown() -> Result<()> {
+        let dir = env::temp_dir().join(format!("burnos-audit-asm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src/arch"))?;
+        let code = "asm!(\"nop\")";
+        fs::write(dir.join("src/lib.rs"), "mod arch;")?;
+        fs::write(dir.join("README.md"), code)?;
+        assert!(!has_asm(&dir)?);
+        // include! accepts any extension.
+        for name in ["src/arch/kernel.rs", "src/arch/kernel.in"] {
+            fs::write(dir.join(name), code)?;
+            assert!(has_asm(&dir)?, "{name}");
+            fs::remove_file(dir.join(name))?;
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn burnos_tests_and_examples_are_searched_for_inline_assembly() -> Result<()> {
+        let root = env::temp_dir().join(format!("burnos-audit-roots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let targets = [
+            "src/lib.rs",
+            "src/bin/tool.rs",
+            "tests/agents.rs",
+            "tests/deep/main.rs",
+            "examples/demo.rs",
+            "benches/speed.rs",
+        ];
+        let modules = ["src/voice/mod.rs", "tests/common/mod.rs"];
+        for file in targets
+            .iter()
+            .chain(&modules)
+            .chain(&["target/debug/out.rs"])
+        {
+            fs::create_dir_all(root.join(file).parent().ok_or("No folder")?)?;
+            fs::write(root.join(file), "")?;
+        }
+        let mut p = Package {
+            name: "burnos".into(),
+            version: "2.0.0".into(),
+            source: None,
+            manifest_path: root.join("Cargo.toml"),
+            targets: targets
+                .map(|file| Target {
+                    kind: vec![],
+                    src_path: root.join(file),
+                })
+                .into(),
+            license: None,
+            repository: None,
+            links: None,
+        };
+        let found = |p: &Package| check_local(&p.source_roots(&root)?);
+        let code = "asm!(\"nop\")";
+        // Build output is not source.
+        fs::write(root.join("target/debug/out.rs"), code)?;
+        assert!(!found(&p)?);
+        for file in targets.iter().chain(&modules) {
+            fs::write(root.join(file), code)?;
+            assert!(found(&p)?, "{file}");
+            fs::write(root.join(file), "")?;
+        }
+        p.targets[0].src_path = env::temp_dir().join("outside.rs");
+        assert!(p.source_roots(&root).is_err());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn source_targets_stay_in_the_folders_that_are_searched() {
+        let root = env::temp_dir().join("burnos");
+        let package = |name: &str, dir: &str, file: &str| Package {
+            name: name.into(),
+            version: "0.80.0".into(),
+            source: None,
+            manifest_path: root.join(dir).join("Cargo.toml"),
+            targets: vec![Target {
+                kind: vec![],
+                src_path: root.join(dir).join(file),
+            }],
+            license: Some("MIT".into()),
+            repository: None,
+            links: None,
+        };
+        for (name, dir) in [("burnos", ""), ("frink-cuda", "cpu/cuda")] {
+            let absolute = env::temp_dir().join("outside.rs");
+            for file in [
+                "../outside.rs",
+                "../../outside.rs",
+                "src/../../outside.rs",
+                absolute.to_str().expect("Unicode temp folder"),
+            ] {
+                let p = package(name, dir, file);
+                for error in [
+                    p.check(&root).expect_err(file),
+                    p.source_roots(p.dir().expect("folder")).expect_err(file),
+                ] {
+                    let error = error.to_string();
+                    assert!(error.contains("outside.rs is outside"), "{file}: {error}");
+                }
+            }
+            assert!(package(name, dir, "src/lib.rs").check(&root).is_ok());
+        }
+        // Other local crates are searched whole, so their targets may be at the root.
+        let error = package("burnos", "", "tool.rs")
+            .check(&root)
+            .expect_err("root target");
+        assert!(error.to_string().contains("tool.rs"), "{error}");
+        assert!(
+            package("frink-cuda", "cpu/cuda", "lib.rs")
+                .check(&root)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn local_crates_that_no_release_uses_are_refused() {
+        let package = |name: &str, source: Option<&str>, dir: &str| Package {
+            name: name.into(),
+            version: "1.0.0".into(),
+            source: source.map(str::to_owned),
+            manifest_path: Path::new(dir).join("Cargo.toml"),
+            targets: vec![],
+            license: Some("MIT".into()),
+            repository: None,
+            links: None,
+        };
+        let select = |extra: Package| {
+            let metadata = Metadata {
+                packages: vec![package("burnos", None, "burnos"), extra],
+                workspace_root: "burnos".into(),
+            };
+            let tree = BTreeMap::from([("burnos v1.0.0".to_owned(), BTreeSet::new())]);
+            used_packages(metadata, &tree)
+        };
+        // Cargo also lists optional packages that no release uses.
+        let packages = select(package("unused", Some(CRATES_IO), "registry/unused"));
+        assert_eq!(packages.expect("published crate").len(), 1);
+        // A local crate used only by tests would be source that nobody searched.
+        for source in [None, Some("git+https://example.com/helper")] {
+            let Err(error) = select(package("helper", source, "helper")) else {
+                panic!("{source:?} accepted");
+            };
+            assert!(error.to_string().contains("helper v1.0.0"), "{error}");
+        }
+    }
+
+    // Writes each sample to src/bin/tool.rs of a small BurnOS and checks that.
+    fn check_samples(name: &str, allowed: &[&str], refused: &[&str]) -> Result<()> {
+        let dir = env::temp_dir().join(format!("burnos-audit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("burnos");
+        for file in [
+            "outside.rs",
+            "burnos/docs/kernel.rs",
+            "burnos/src/part.rs",
+            "burnos/src/part.txt",
+            "burnos/src/evil.md",
+            "burnos/src/bin/win.rs",
+            "burnos/src/bin/evil.md",
+            "burnos/tests/common/mod.rs",
+        ] {
+            fs::create_dir_all(dir.join(file).parent().ok_or("No folder")?)?;
+            fs::write(dir.join(file), "")?;
+        }
+        let roots = BTreeSet::from([root.join("src"), root.join("tests")]);
+        let check = |sample: &str| {
+            let code = sample.replace("ROOT", root.to_str().expect("Unicode temp folder"));
+            fs::write(root.join("src/bin/tool.rs"), code).expect("write sample");
+            check_local(&roots)
+        };
+        let mut wrong = Vec::new();
+        for sample in allowed {
+            if !matches!(check(sample), Ok(false)) {
+                wrong.push(format!("refused: {sample}"));
+            }
+        }
+        for sample in refused {
+            if !check(sample).is_err_and(|error| error.to_string().contains("tool.rs uses")) {
+                wrong.push(format!("allowed: {sample}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn burnos_source_loads_only_files_that_are_searched() -> Result<()> {
+        check_samples(
+            "loads",
+            &[
+                "#[path = \"win.rs\"] mod win;",
+                "#[path = \"../part.rs\"] mod part;",
+                "#[cfg_attr(windows, path = \"../../tests/common/mod.rs\")] mod common;",
+                "include!(\"../part.rs\");",
+                "const T: &str = core::include_str! { /* a */ \"../part.txt\" };",
+                "include_bytes![\"../part.txt\"];",
+                "format!(\"{path}\", path = name)",
+                "match pair { (_, path) => path == other }",
+                "let path = \"a\"; let mut doc = \"b\"; path = other;",
+                // Not code: comments, strings and characters.
+                "// use include as pull;\n/* include! /* \" */ */",
+                "let a = \"include \\\" {include}\"; let b = r#\"\" include!(\"#;",
+                "let a = ('\"', '\\'', b'\"', '\\\\'); fn f<'a>(x: &'a str) {} // include",
+            ],
+            &[
+                "#[path = \"../../../outside.rs\"] mod a;",
+                "#[path = \"../../docs/kernel.rs\"] mod a;",
+                "#[path = \"../missing/../../docs/kernel.rs\"] mod a;",
+                "#[path = \"../bin/../part.rs\"] mod a;",
+                "#[path = \"ROOT/docs/kernel.rs\"] mod a;",
+                "#[path = \"missing.rs\"] mod a;",
+                "#[path = \"../part.txt\"] mod a;",
+                "#[path = r\"../part.rs\"] mod a;",
+                "#[path = \"\\x2e./part.rs\"] mod a;",
+                "#[r#path = \"../../docs/kernel.rs\"] mod a;",
+                "#[/* a */ path /* b */ = // c\n \"../../docs/kernel.rs\"] mod a;",
+                "#[cfg_attr(windows, path = \"../../docs/kernel.rs\")] mod a;",
+                "#[path = \"..\"] mod a { #[path = \"part.rs\"] mod b; }",
+                "include!(\"../../docs/kernel.rs\");",
+                "include!(\"../part.txt\");",
+                "include /* a */ ! { /* b */ \"../../docs/kernel.rs\" }",
+                "r#include![\"../../docs/kernel.rs\"];",
+                "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/docs/kernel.rs\"));",
+                "include_str!(\"../../LICENSE\");",
+                "include_bytes!(b\"../part.txt\");",
+                // A quote in a character or a comment must not hide what follows.
+                "let a = '\"'; include!(\"../../docs/kernel.rs\"); // \"",
+                "/* \" */ include!(\"../../docs/kernel.rs\"); // \"",
+                "let a = r\"\\\"; include!(\"../../docs/kernel.rs\"); // \"",
+                "fn f<'a>() { include!(\"../../docs/kernel.rs\"); } // '",
+                "m!('r\"\\\"\"); include!(\"../../docs/kernel.rs\");",
+                "m!(\"a\"r\"\\\"\"); include!(\"../../docs/kernel.rs\");",
+                "m!('a'\u{e9}\u{301}r\"\\\"\"); include!(\"../../docs/kernel.rs\");",
+                "m!(r#r#\"\\\"# \"); include!(\"../../docs/kernel.rs\");",
+                // rustc drops this first line.
+                "#!/bin/x \"\ninclude!(\"../../docs/kernel.rs\"); // \"",
+                "\u{feff}#!/*!\ninclude!(\"../../docs/kernel.rs\");\n//*/ [allow(unused)]",
+                // A new name, or a macro that is handed the name.
+                "use include as pull; pull!(\"../../../outside.rs\");",
+                "use r#include as pull; pull!(\"../../../outside.rs\");",
+                "use core::include as pull;",
+                "use core::{line, include /* a */ as\n pull};",
+                "use core::include_bytes;",
+                "load!(include);",
+                "macro_rules! m { ($file:literal) => { include!($file); } }",
+                "macro_rules! m { ($file:literal) => { #[path = $file] mod a; } }",
+                "macro_rules! m { ($a:meta) => { #[$a] mod a; } } m!(path = \"../../x.rs\");",
+                "macro_rules! m { ($a:tt) => { #$a mod a; } } m!([path = \"../../x.rs\"]);",
+                "m!(#[x] [path = \"../../docs/kernel.rs\"]);",
+                "m!(#[x] path = r\"../../docs/kernel.rs\");",
+                // rustc looks for the file from wherever the macro is used.
+                "macro_rules! m { () => { include!(\"../part.rs\"); } }",
+                // The Mac and Windows file systems ignore case.
+                "include!(\"evil.MD\");",
+                "#[path = \"evil.MD\"] mod evil;",
+                "#[doc = include_str!(\"evil.MD\")] pub struct S;",
+            ],
+        )
+    }
+
+    #[test]
+    fn burnos_documentation_cannot_load_other_files() -> Result<()> {
+        check_samples(
+            "docs",
+            &[
+                "#[doc = \"text\"] #[doc(hidden)] pub struct S;",
+                "/// Results may include a previous\n/// path and include\n/// the doc = text.",
+                "//! ```\n//! let path = \"src/path/name.rs\"; let mut path = path;\n//! ```",
+            ],
+            &[
+                "use core::include_str as pull; #[doc = pull!(\"../../a.md\")] pub struct S;",
+                "use include_str as pull; #[doc = pull!(\"../../a.md\")] pub struct S;",
+                "#[doc = pull!(\"../../a.md\")] pub struct S;",
+                "#[doc = /* ] */ include_str!(\"../../a.md\")] pub struct S;",
+                "#[doc = /* include_str */ include_str!(\"../../a.md\")] pub struct S;",
+                "#[doc = concat!(include_str!(\"../part.txt\"), include_str!(\"../../a.md\"))] struct S;",
+                "#[doc = concat!(\"]\", include_str!(\"../../a.md\"))] pub struct S;",
+                "macro_rules! d { ($x:expr) => { #[doc = $x] pub struct S; }; }",
+                "#![doc = include_str!(\"../part.txt\")]",
+                "#[cfg_attr(doctest, doc = include_str!(\"../../a.md\"))] pub struct S;",
+                "#[doc = \"```\\ninclu\\x64e!()\\n```\"] pub struct S;",
+                "#[doc = \"```\nuse include as pull;\n```\"] pub struct S;",
+                // Examples in documentation are compiled too.
+                "/// ```\n/// include!(\"/outside.rs\");\n/// ```",
+                "/// ```\n/// use include\n///   as pull;\n/// ```",
+                "/// ```\n/// #[path // a\n/// = \"/outside.rs\"] mod a;\n/// ```",
+                "/// ```\n/// mod outside;\n/// ```",
+                "/// ```\n/// // let\n/// #[path = \"/outside.rs\"] mod a;\n/// ```",
+                "/**\n * ```\n * #[path\n * = \"/outside.rs\"] mod a;\n */",
+                "/// ```\n/// macro_rules! m { ($a:ident) => { #[$a = \"/x.rs\"] mod a; } } m!(path);",
+            ],
+        )
+    }
+
+    #[test]
+    fn burnos_source_may_not_name_the_assembly_macros() -> Result<()> {
+        let dir = env::temp_dir().join(format!("burnos-audit-names-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let roots = BTreeSet::from([dir.clone()]);
+        for (file, sample, expected) in [
+            ("a.rs", "core::arch::asm!(\"nop\")", true),
+            ("a.rs", "m!(asm);", true),
+            ("a.rs", "use core::arch::{r#global_asm as cpu};", true),
+            ("a.rs", "/// ```\n/// core::arch::asm\n/// !(\"nop\")", true),
+            // Compiled on a file system that ignores case.
+            ("a.RS", "m!(naked_asm);", true),
+            ("a.txt", "asm!(\"nop\")", true),
+            ("a.rs", "// asm!\nlet a = \"asm!\";", false),
+            ("a.md", "asm!(\"nop\")", false),
+            ("a.MD", "asm!(\"nop\")", false),
+        ] {
+            fs::write(dir.join(file), sample)?;
+            assert_eq!(check_local(&roots)?, expected, "{file}: {sample}");
+            fs::remove_file(dir.join(file))?;
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inline_assembly_scan_refuses_links() -> Result<()> {
+        let dir = env::temp_dir().join(format!("burnos-audit-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src"))?;
+        fs::write(dir.join("outside.rs"), "")?;
+        for target in ["outside.rs", "src", "missing.rs"] {
+            let link = dir.join("src/link.rs");
+            std::os::unix::fs::symlink(dir.join(target), &link)?;
+            let error = has_asm(&dir.join("src")).expect_err(target).to_string();
+            assert!(error.contains("Unexpected link at"), "{target}: {error}");
+            fs::remove_file(link)?;
+        }
+        // Reading a pipe or a device could block forever.
+        let error = has_asm(Path::new("/dev/null")).expect_err("device");
+        assert!(error.to_string().contains("Irregular file at"), "{error}");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_reviewed_crates_may_contain_inline_assembly() {
+        let reviewed: BTreeSet<_> = ASM.iter().map(|(id, _)| id.to_string()).collect();
+        assert!(check_asm(&reviewed).is_ok());
+        for id in ["burnos v2.0.0-alpha.1", "new-kernel v1.0.0", "cmov v0.5.5"] {
+            let mut found = reviewed.clone();
+            found.insert(id.into());
+            let error = check_asm(&found).expect_err(id).to_string();
+            assert!(error.contains(id), "{error}");
+        }
+        let mut found = reviewed.clone();
+        for id in ["cmov v0.5.4", "zmij v1.0.23"] {
+            assert!(found.remove(id));
+        }
+        let error = check_asm(&found).expect_err("stale entries").to_string();
+        assert!(error.contains("cmov v0.5.4, zmij v1.0.23"), "{error}");
     }
 
     #[test]

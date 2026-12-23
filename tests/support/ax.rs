@@ -32,6 +32,9 @@ struct Tree {
     hook: Option<(u32, A, u32, A, V<u32>)>,
     tick: Option<(u32, A)>,
     editor: Option<u32>,
+    hit_target: Option<u32>,
+    browser: bool,
+    events: Vec<String>,
 }
 #[derive(Clone, Default)]
 struct Mock(Rc<RefCell<Tree>>, Clock);
@@ -228,17 +231,40 @@ impl AxProvider for Mock {
         }
         Ok(())
     }
-    fn element_at_position(&self, _: &u32, _: f32, _: f32) -> Result<u32, AxStatus> {
-        panic!("unexpected hit test")
+    fn element_at_position(&self, _: &u32, x: f32, y: f32) -> Result<u32, AxStatus> {
+        let mut t = self.0.borrow_mut();
+        t.events.push(format!("hit:{x:.0},{y:.0}"));
+        if let Some(e) = t.fail {
+            return Err(e);
+        }
+        t.hit_target.ok_or(AxStatus::NoValue)
     }
-    fn post_scroll(&self, _: i32, _: i32) -> Result<(), AxStatus> {
-        panic!("unexpected scroll")
+    fn is_known_browser(&self, pid: i32) -> bool {
+        pid == PID && self.0.borrow().browser
     }
-    fn post_key(&self, _: i32, _: u16, _: u64) -> Result<(), AxStatus> {
-        panic!("unexpected key")
+    fn post_scroll(&self, pid: i32, delta: i32) -> Result<(), AxStatus> {
+        let mut t = self.0.borrow_mut();
+        t.events.push(format!("scroll:{pid}:{delta}"));
+        if let Some(e) = t.reject {
+            return Err(e);
+        }
+        Ok(())
     }
-    fn post_mouse_click(&self, _: i32, _: i32, _: i32, _: Button) -> Result<(), AxStatus> {
-        panic!("unexpected pointer")
+    fn post_key(&self, pid: i32, code: u16, flags: u64) -> Result<(), AxStatus> {
+        let mut t = self.0.borrow_mut();
+        t.events.push(format!("key:{pid}:{code}:{flags}"));
+        if let Some(e) = t.reject {
+            return Err(e);
+        }
+        Ok(())
+    }
+    fn post_mouse_click(&self, pid: i32, x: i32, y: i32, button: Button) -> Result<(), AxStatus> {
+        let mut t = self.0.borrow_mut();
+        t.events.push(format!("click:{pid}:{x},{y}:{button:?}"));
+        if let Some(e) = t.reject {
+            return Err(e);
+        }
+        Ok(())
     }
 }
 type Adapter = MacAxAdapter<Mock, Clock>;

@@ -1,6 +1,7 @@
 //! Offline speech generation. Each call yields complete clauses so playback
 //! of the first clause can overlap synthesis of the next. The packaged cues
 //! contain only fixed app text. No user request or response is cached to disk.
+mod cue_identity;
 use crate::{
     Result, hash_bytes,
     kokoro::{Kokoro, RATE, VOICES},

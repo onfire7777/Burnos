@@ -20,7 +20,7 @@ use AxAttrValue as V;
 use AxError as E;
 use ReadPolicy::{IncludePublicValue as Values, PublicMetadataOnly as Public};
 use TextEntryMode::{ReplaceAll, ReplaceSelection};
-use burnos::desktop::{Backend, Bounds, Button, Command, Desktop};
+use burnos::desktop::{Backend, Bounds, Button, Command, Desktop, Shortcut};
 include!("support/ax.rs");
 fn window(a: &mut Adapter) -> WindowId {
     a.enumerate_windows(WindowScope::FocusedApplication)
@@ -1059,4 +1059,389 @@ fn spoken_fill_uses_the_same_editor_after_review() -> burnos::Result<()> {
         assert!(h.profile().jobs.is_empty());
     }
     Ok(())
+}
+
+#[test]
+fn qa_window_focus_invalid_minimized_and_uncertain_paths() {
+    let m = Mock::new();
+    m.node(3, APP, "AXWindow", "Minimized");
+    m.put(3, A::Minimized, V::Bool(true));
+    m.actions(3, &["AXRaise"]);
+    m.0.borrow_mut().setters.insert((3, A::Main));
+    m.node(4, APP, "AXWindow", "Silent");
+    m.actions(4, &["AXRaise"]);
+    m.0.borrow_mut().setters.insert((4, A::Main));
+    m.put(APP, A::Windows, V::Elements(vec![WIN, 3, 4]));
+
+    let mut a = m.adapter();
+    for bad_pid in [0, -1, 1000] {
+        assert!(matches!(
+            a.enumerate_windows(WindowScope::ApplicationPid(bad_pid)),
+            Err(E::InvalidTarget { .. })
+        ));
+    }
+    let wins = a
+        .enumerate_windows(WindowScope::FocusedApplication)
+        .unwrap()
+        .items;
+    let unknown = WindowId {
+        snapshot: wins[0].id.snapshot,
+        ordinal: 99,
+    };
+    assert!(matches!(
+        a.focus_window(unknown),
+        Err(E::WindowNotFound { .. })
+    ));
+    assert!(matches!(
+        a.focus_window(wins[1].id),
+        Err(E::FocusFailed {
+            disposition: DeliveryDisposition::NotDelivered,
+            ..
+        })
+    ));
+    m.no_writes();
+
+    m.0.borrow_mut().silent = true;
+    let err = a.focus_window(wins[2].id).unwrap_err();
+    assert_eq!(err.disposition(), DeliveryDisposition::Uncertain);
+    assert!(matches!(
+        err,
+        E::FocusFailed {
+            disposition: DeliveryDisposition::Uncertain,
+            ..
+        }
+    ));
+    assert_eq!(m.writes(), [(4, "AXRaise".into()), (4, "AXMain".into())]);
+}
+
+#[test]
+fn qa_table_rows_contents_and_max_depth_limits() {
+    let m = Mock::new();
+    m.node(3, WIN, "AXTable", "");
+    m.node(4, 3, "AXRow", "");
+    m.node(5, 4, "AXButton", "RowAction");
+    m.0.borrow_mut().attrs.remove(&(3, A::Children));
+    m.put(3, A::Rows, V::Elements(vec![4]));
+    m.0.borrow_mut().attrs.remove(&(4, A::Children));
+    m.put(4, A::Contents, V::Elements(vec![5]));
+
+    let mut strict = MacAxAdapter::with_provider_and_clock(
+        m.clone(),
+        m.1.clone(),
+        AxLimits {
+            max_depth: 2,
+            truncation: TruncationPolicy::Error,
+            ..Default::default()
+        },
+    );
+    let w = window(&mut strict);
+    assert!(matches!(
+        strict.enumerate_controls(w, Public),
+        Err(E::TreeLimitExceeded { limit: 2, .. })
+    ));
+
+    let mut truncated = MacAxAdapter::with_provider_and_clock(
+        m.clone(),
+        m.1.clone(),
+        AxLimits {
+            max_depth: 2,
+            truncation: TruncationPolicy::Truncate,
+            ..Default::default()
+        },
+    );
+    let w = window(&mut truncated);
+    let out = truncated.enumerate_controls(w, Public).unwrap();
+    assert!(out.truncated);
+    assert_eq!(out.truncation_reason, Some(TruncationReason::MaxDepth));
+    assert_eq!(out.items.len(), 2);
+
+    let full = nodes(&mut m.adapter());
+    assert_eq!(labels(&full), ["RowAction"]);
+    m.no_writes();
+}
+
+#[test]
+fn qa_grid_point_twice_checked_and_negative_origin() {
+    let m = Mock::new();
+    m.bounds(WIN, -1440., 40., 1200., 800.);
+    m.button(3, "Apply");
+    m.bounds(3, -900., 400., 120., 80.);
+    m.0.borrow_mut().hit_target = Some(3);
+
+    let mut d = Desktop::new(m.native(), false);
+    d.show_grid().unwrap();
+
+    // Pin disabled or protected control -> rejected at pin time, zero mouse clicks posted.
+    m.put(3, A::Enabled, V::Bool(false));
+    assert!(d.grid_click(5, Button::Left).is_err());
+    m.put(3, A::Enabled, V::Bool(true));
+    m.put(3, A::ContainsProtectedContent, V::Bool(true));
+    d.show_grid().unwrap();
+    assert!(d.grid_click(5, Button::Left).is_err());
+    m.put(3, A::ContainsProtectedContent, V::Bool(false));
+
+    // Pin then mutate title before dispatch -> rejected, zero mouse clicks posted.
+    d.show_grid().unwrap();
+    let stale_proposal = d.grid_click(5, Button::Left).unwrap();
+    m.string(3, A::Title, "Changed");
+    assert!(d.perform(&stale_proposal).is_err());
+    assert!(!m.0.borrow().events.iter().any(|e| e.starts_with("click:")));
+
+    // Valid twice-checked pin + dispatch posts exactly one click to verified PID.
+    m.string(3, A::Title, "Apply");
+    m.0.borrow_mut().events.clear();
+    d.show_grid().unwrap();
+    let proposal = d.grid_click(5, Button::Left).unwrap();
+    d.perform(&proposal).unwrap();
+    assert_eq!(
+        m.0.borrow().events,
+        ["hit:-840,439", "hit:-840,439", "click:4100:-840,439:Left"]
+    );
+    // Replay after consumption fails cleanly with zero extra clicks.
+    assert!(d.perform(&proposal).is_err());
+    assert_eq!(
+        m.0.borrow()
+            .events
+            .iter()
+            .filter(|e| e.starts_with("click:"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn qa_native_locations_clock_cap_and_cross_mode_rejection() {
+    let m = Mock::new();
+    m.button(3, "One");
+    m.bounds(3, 10., 20., 50., 24.);
+    m.button(4, "Two");
+    m.bounds(4, 80., 20., 50., 24.);
+    m.field(5, "Note", "secret");
+
+    let mut n = m.native();
+    let t = n.focus().unwrap();
+    assert_eq!(n.labels(&t).unwrap(), ["One", "Two"]);
+    assert_eq!(
+        n.locations(&t, &[0, 1]).unwrap(),
+        [
+            Bounds::checked(10, 20, 50, 24),
+            Bounds::checked(80, 20, 50, 24)
+        ]
+    );
+    // >4 indexes returns empty.
+    assert!(n.locations(&t, &[0, 1, 0, 1, 0]).unwrap().is_empty());
+
+    // Virtual clock exceeding 90ms cutoff returns None for subsequent bounds.
+    m.0.borrow_mut().tick = Some((3, A::Position));
+    let timed = n.locations(&t, &[0, 1]).unwrap();
+    assert_eq!(timed, [Bounds::checked(10, 20, 50, 24), None]);
+    m.0.borrow_mut().tick = None;
+    m.1.0.set(Duration::ZERO);
+
+    // Cross-mode safety: button list active while requesting FocusField, or stale Click after fields().
+    let mut d = Desktop::new(m.native(), false);
+    d.controls("").unwrap();
+    let p_click = d.propose(Command::Click("one".into())).unwrap();
+    let _ = d.fields("").unwrap();
+    assert!(d.perform(&p_click).is_err());
+    m.no_writes();
+}
+
+#[test]
+fn qa_native_scroll_keyboard_and_browser_routing() {
+    let m = Mock::new();
+    m.0.borrow_mut().browser = true;
+    let n = m.native();
+    assert!(n.browser(PID));
+    assert!(!n.browser(PID + 1));
+
+    let mut d = Desktop::new(m.native(), false);
+    for cmd in [
+        Command::Scroll(-12),
+        Command::Press("enter".into()),
+        Command::Shortcut(Shortcut::Reload),
+        Command::SwitchTab(true),
+        Command::SwitchTab(false),
+        Command::Zoom(true),
+        Command::Zoom(false),
+    ] {
+        let p = d.propose(cmd).unwrap();
+        d.perform(&p).unwrap();
+    }
+    let bad_key = d.propose(Command::Press("unknown_key".into())).unwrap();
+    assert!(d.perform(&bad_key).is_err());
+    assert_eq!(
+        m.0.borrow().events,
+        [
+            "scroll:4100:-12",
+            "key:4100:36:0",
+            "key:4100:15:1048576",
+            "key:4100:48:262144",
+            "key:4100:48:393216",
+            "key:4100:24:1048576",
+            "key:4100:27:1048576",
+        ]
+    );
+}
+
+#[test]
+fn reconciled_focus_for_entry_returns_verified_editable_target_and_supports_type() {
+    let m = Mock::new();
+    m.field(3, "Subject", "");
+    m.field(4, "Search", "Unlisted value");
+    m.focus(4);
+
+    // Direct Native::focus_for_entry returns the exact verified Target for typing
+    // (preserving Backend::focus_for_entry from base f50629f3).
+    let mut n = m.native();
+    let mut d = Desktop::new(m.native(), false);
+    let _ = d.fields("").unwrap();
+    let proposal = d.propose(Command::FocusField("one".into())).unwrap();
+
+    let before = n.focus().unwrap();
+    assert_eq!(n.fields(&before).unwrap(), ["Subject", "Search"]);
+    let bound = n.focus_for_entry(&proposal).unwrap();
+    assert!(bound.editable);
+    assert!(!bound.secure);
+    assert_eq!(bound.pid, PID);
+    assert_eq!(bound.window, "Inbox");
+    // Re-observing immediately yields the identical bound Target (no epoch drift)
+    // so Desktop::fill's `insert.target == bound` check passes.
+    assert_eq!(n.focus().unwrap(), bound);
+    assert_eq!(m.value(4), "Unlisted value");
+    assert_eq!(m.writes(), [(3, "AXFocused".into())]);
+
+    // Subsequent Command::Type inserts UTF-8/UTF-16 text into the verified field.
+    let mut d2 = Desktop::new(m.native(), false);
+    let type_prop = d2.propose(Command::Type("Orbit café".into())).unwrap();
+    assert_eq!(d2.perform(&type_prop).unwrap(), "Inserted text.");
+    assert_eq!(m.value(3), "Orbit café");
+    assert_eq!(m.value(4), "Unlisted value");
+
+    // Inner field editor child (depth 1 under target field) also verifies cleanly.
+    let m_inner = Mock::new();
+    m_inner.field(3, "Outer", "");
+    m_inner.field(4, "Inner", "");
+    m_inner.put(4, A::Parent, V::Element(3));
+    m_inner.put(WIN, A::Children, V::Elements(vec![3]));
+    m_inner.0.borrow_mut().editor = Some(4);
+    let mut d_inner = Desktop::new(m_inner.native(), false);
+    let _ = d_inner.fields("").unwrap();
+    let p_inner = d_inner.propose(Command::FocusField("one".into())).unwrap();
+    let mut n_inner = m_inner.native();
+    let before_inner = n_inner.focus().unwrap();
+    assert_eq!(n_inner.fields(&before_inner).unwrap(), ["Outer"]);
+    let bound_inner = n_inner.focus_for_entry(&p_inner).unwrap();
+    assert!(bound_inner.editable);
+    assert!(!bound_inner.secure);
+    assert_eq!(n_inner.focus().unwrap(), bound_inner);
+}
+
+#[test]
+fn reconciled_focus_for_entry_rejects_invalid_cross_mode_stale_and_protected() {
+    let m = Mock::new();
+    m.button(3, "Apply");
+    m.field(4, "Subject", "");
+    m.field(5, "Search", "Keep");
+
+    let mut d = Desktop::new(m.native(), false);
+    let p_click = d.propose(Command::Click("apply".into())).unwrap();
+    let mut n = m.native();
+    let before = n.focus().unwrap();
+    let _ = n.fields(&before).unwrap();
+
+    // Non-FocusField proposal rejected with zero writes.
+    assert!(n.focus_for_entry(&p_click).is_err());
+    m.no_writes();
+
+    // Cross-mode rejection: controls list active while calling focus_for_entry.
+    let _ = d.fields("").unwrap();
+    let p_field = d.propose(Command::FocusField("one".into())).unwrap();
+    let _ = n.labels(&before).unwrap();
+    assert!(matches!(
+        n.focus_for_entry(&p_field).unwrap_err().downcast_ref::<E>(),
+        Some(E::InvalidTarget { .. })
+    ));
+    m.no_writes();
+
+    // Stale/protected field rejected before writing AXFocused.
+    let _ = n.fields(&before).unwrap();
+    m.put(4, A::ContainsProtectedContent, V::Bool(true));
+    assert!(matches!(
+        n.focus_for_entry(&p_field).unwrap_err().downcast_ref::<E>(),
+        Some(E::StaleElement { .. })
+    ));
+    m.no_writes();
+    m.put(4, A::ContainsProtectedContent, V::Bool(false));
+
+    // Silent refusal leaves focus unconfirmed and returns Err (no retry).
+    m.0.borrow_mut().silent = true;
+    let _ = n.fields(&before).unwrap();
+    let err = n.focus_for_entry(&p_field).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<E>(),
+            Some(E::FocusFailed {
+                disposition: DeliveryDisposition::Uncertain,
+                ..
+            })
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(err.to_string().contains("verify focus"), "{err}");
+    assert_eq!(m.writes(), [(4, "AXFocused".into())]);
+    assert_eq!(m.value(5), "Keep");
+
+    // Unrelated sibling editor (parent == WIN, not target field) rejected.
+    let m_sib = Mock::new();
+    m_sib.field(3, "Outer", "");
+    m_sib.field(4, "Sibling", "");
+    m_sib.0.borrow_mut().editor = Some(4);
+    let mut d_sib = Desktop::new(m_sib.native(), false);
+    let _ = d_sib.fields("").unwrap();
+    let p_sib = d_sib.propose(Command::FocusField("one".into())).unwrap();
+    let mut n_sib = m_sib.native();
+    let b_sib = n_sib.focus().unwrap();
+    let _ = n_sib.fields(&b_sib).unwrap();
+    assert!(n_sib.focus_for_entry(&p_sib).is_err());
+    assert_eq!(m_sib.writes(), [(3, "AXFocused".into())]);
+}
+
+#[test]
+fn reconciled_focus_for_entry_rejects_post_focus_drift_before_typing() {
+    let m = Mock::new();
+    m.field(3, "Subject", "");
+    m.field(4, "Other", "Untouched");
+
+    let mut d = Desktop::new(m.native(), false);
+    let _ = d.fields("").unwrap();
+    let p_field = d.propose(Command::FocusField("one".into())).unwrap();
+
+    let mut n = m.native();
+    let before = n.focus().unwrap();
+    let _ = n.fields(&before).unwrap();
+
+    // Right after focus_element verifies node 3's SelectedTextRange, simulate
+    // focus drifting to node 4 before focus_for_entry's final self.focus() read.
+    m.0.borrow_mut().hook = Some((
+        3,
+        A::SelectedTextRange,
+        APP,
+        A::FocusedUiElement,
+        V::Element(4),
+    ));
+    let drift_err = n.focus_for_entry(&p_field).unwrap_err();
+    assert!(
+        matches!(
+            drift_err.downcast_ref::<E>(),
+            Some(E::FocusFailed {
+                disposition: DeliveryDisposition::Uncertain,
+                ..
+            })
+        ),
+        "unexpected drift error: {drift_err:?}"
+    );
+    assert_eq!(m.writes(), [(3, "AXFocused".into())]);
+    assert_eq!(m.value(3), "");
+    assert_eq!(m.value(4), "Untouched");
 }

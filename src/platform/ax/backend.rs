@@ -232,8 +232,31 @@ impl<P: AxProvider, C: AxClock> Backend for Native<P, C> {
                 self.click_at(&p.target, *point, pinned)
             }
             Command::FocusField(label) => {
+                let before = active.window.clone();
                 let id = self.chosen(p, label, true)?;
+                let handle = self
+                    .ax
+                    .elements
+                    .get(&id)
+                    .ok_or_else(E::stale)?
+                    .node
+                    .clone();
                 self.ax.focus_element(id)?;
+                let target = self
+                    .focus()
+                    .map_err(|_| super::adapter::focus_failure(true))?;
+                let confirmed = self.active.as_ref().is_some_and(|cur| {
+                    !target.secure
+                        && target.editable
+                        && target.pid == p.target.pid
+                        && target.window == p.target.window
+                        && cur.window.node == before.node
+                        && self.ax.is_focus_within(&cur.field, &handle, &cur.window)
+                });
+                if !confirmed {
+                    self.invalidate();
+                    return Err(super::adapter::focus_failure(true).into());
+                }
                 Ok("Field focused. Say type, then the text.".into())
             }
             Command::Click(label) => {

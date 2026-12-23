@@ -1268,6 +1268,19 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
             range,
         })
     }
+    pub(super) fn is_focus_within(
+        &self,
+        focused: &P::Element,
+        target: &P::Element,
+        w: &Window<P::Element>,
+    ) -> bool {
+        let Ok(path) = self.ancestry(focused, &w.node, w.pid) else {
+            return false;
+        };
+        path.iter()
+            .take(self.limits.max_focus_child_depth.saturating_add(1))
+            .any(|node| node == target)
+    }
     pub(super) fn bind_window(&mut self, w: Window<P::Element>) -> WindowId {
         let id = w.info.id;
         self.windows.clear();

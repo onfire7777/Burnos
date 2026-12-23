@@ -585,6 +585,7 @@ fn sample_voice_report() -> View {
             elsewhere: 1,
             blank: 0,
             lost: 0,
+            warnings: Default::default(),
             latest: Some(crate::voice::health::Latency {
                 total: D::from_millis(927),
                 endpoint: D::from_millis(680),

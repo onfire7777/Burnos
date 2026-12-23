@@ -213,6 +213,7 @@ fn default_address(original: String) -> String {
         "bern wess",
         "bernwess",
         "bernaus",
+        "bern os",
     ]
     .into_iter()
     .find(|alias| {
@@ -242,6 +243,8 @@ fn only_a_whole_recognizer_address_can_be_repaired() {
             "Hey Bernaues, listen normally",
             "Hey BurnOS, listen normally",
         ),
+        ("Hey Bern OS, what time is it?", "Hey BurnOS, what time is it?"),
+        ("Hey Bern OS.", "Hey BurnOS."),
     ] {
         assert_eq!(default_address(spoken.into()), expected);
     }
@@ -256,6 +259,8 @@ fn only_a_whole_recognizer_address_can_be_repaired() {
         "burnous open Calculator",
         "hello",
         "hey burner",
+        "Hey bern also open settings",
+        "I said hey bern os",
     ] {
         assert_eq!(default_address(unchanged.into()), unchanged);
     }

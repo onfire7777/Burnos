@@ -234,7 +234,10 @@ impl Painter {
                     },
                     MINT,
                     if report.latest.is_some() { 222. } else { 98. },
-                    "This session only. Say “Clear voice diagnostics”",
+                    report
+                        .warnings
+                        .advice()
+                        .unwrap_or("This session only. Say “Clear voice diagnostics”"),
                 );
                 let right_edge = W - EDGE;
                 let y = if let Some(t) = report.latest {

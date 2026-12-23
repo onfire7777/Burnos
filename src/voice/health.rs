@@ -1,5 +1,6 @@
 //! Session-only voice diagnostics. The callback never locks this meter.
-//! Only counters and the latest durations survive delivery to the orb.
+//! Only counters, input warnings and the latest durations reach the orb.
+use super::input_quality::Warnings;
 use crate::harness::{Card, Reply, View};
 use std::{
     sync::{Arc, Mutex},
@@ -15,6 +16,7 @@ pub struct Report {
     pub(crate) elsewhere: u32,
     pub(crate) blank: u32,
     pub(crate) lost: u32,
+    pub(crate) warnings: Warnings,
     pub(crate) latest: Option<Latency>,
 }
 
@@ -53,12 +55,21 @@ pub(crate) fn requested(line: &str) -> bool {
             | "voice diagnostics"
             | "check voice diagnostics"
             | "show voice timing"
+            | "check my microphone"
+            | "check my mic"
+            | "check microphone quality"
             | "clear voice diagnostics"
             | "reset voice diagnostics"
     )
 }
 
 impl Health {
+    pub(super) fn observed(&self, warning: Warnings) {
+        let mut report = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        report.warnings.noise |= warning.noise;
+        report.warnings.clipped |= warning.clipped;
+    }
+
     pub(super) fn missed(&self, reason: Miss) {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let count = match reason {
@@ -137,6 +148,12 @@ impl Health {
             speech.push_str(" I skipped speech addressed elsewhere.");
         }
         let mut r = Reply::new(Card::Voice, format!("{summary}\n{details}"));
+        if let Some(advice) = data.warnings.advice() {
+            r.text.push('\n');
+            r.text.push_str(advice);
+            speech.push(' ');
+            speech.push_str(advice);
+        }
         r.view = View::VoiceReport {
             report: data,
             name_required,
@@ -149,6 +166,30 @@ impl Health {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reports_session_warnings_without_claiming_they_caused_a_skip() {
+        let health = Health::default();
+        health.observed(Warnings {
+            noise: true,
+            clipped: false,
+        });
+        health.observed(Warnings {
+            noise: false,
+            clipped: true,
+        });
+        let r = health.reply("check my mic", false).unwrap();
+        assert!(r.spoken.contains("Noise and clipping"));
+        assert!(r.text.contains("Audio errors 0"));
+        health.reply("clear voice diagnostics", false).unwrap();
+        assert!(
+            !health
+                .reply("check my microphone", false)
+                .unwrap()
+                .spoken
+                .contains("clipping")
+        );
+    }
+
     #[test]
     fn show_reports_only_the_previous_turn_and_clears_session_counts() {
         let stats = Health::default();

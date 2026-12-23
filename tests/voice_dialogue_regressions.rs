@@ -312,3 +312,144 @@ fn d01_open_discord_is_not_spoken_back_as_the_reply() -> Result<()> {
     assert!(!spoken.starts_with("you said"), "{reply:?}");
     Ok(())
 }
+
+// Slice 2 text regressions. These are synthetic text replays through `hear`.
+// They do not close any live Mac retest, and the D-22 cases do not close D-22.
+
+#[test]
+fn d14_name_only_instruction_is_captured_whole() -> Result<()> {
+    let dir = ProfileDir::fresh("d14-whole")?;
+    let mut h = open(&dir)?;
+    let reply = h.hear("Hey BurnOS, only respond when I say your name");
+    assert!(h.profile().require_name, "{reply:?}");
+    assert!(
+        !reply.text.contains("Say my name and your request together")
+            && !reply.spoken.contains("Say my name and your request together"),
+        "{reply:?}"
+    );
+    assert!(!reply.text.is_empty(), "{reply:?}");
+    Ok(())
+}
+
+#[test]
+fn d14_pause_after_the_name_keeps_the_name_only_instruction() -> Result<()> {
+    let dir = ProfileDir::fresh("d14-pause")?;
+    let mut h = open(&dir)?;
+    h.hear("Hey BurnOS, only respond when I say your name");
+    assert!(h.profile().require_name);
+    let cue = h.hear("Hey BurnOS");
+    assert!(cue.text.is_empty() && cue.spoken.is_empty(), "{cue:?}");
+    let reply = h.hear("only respond when I say your name");
+    assert!(h.profile().require_name, "{reply:?}");
+    assert_eq!(reply.card, Card::Settings, "{reply:?}");
+    assert!(
+        !reply.text.contains("Say my name and your request together")
+            && !reply.spoken.contains("Say my name and your request together"),
+        "{reply:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn d15_named_time_request_is_answered() -> Result<()> {
+    let dir = ProfileDir::fresh("d15-time")?;
+    let mut h = open(&dir)?;
+    h.hear("Hey BurnOS, only respond when I say your name");
+    let reply = h.hear("BurnOS, what time is it?");
+    assert!(
+        reply.text.contains(':') && !reply.spoken.is_empty(),
+        "{reply:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn d16_first_named_calculator_request_is_handled() -> Result<()> {
+    let dir = ProfileDir::fresh("d16-calc")?;
+    let mut h = open(&dir)?;
+    h.hear("Hey BurnOS, only respond when I say your name");
+    let reply = h.hear("BurnOS, open Calculator");
+    assert!(
+        !reply.text.is_empty() || !reply.spoken.is_empty(),
+        "first named Calculator request stayed quiet: {reply:?}"
+    );
+    // Detached desktop preview is not a live Calculator launch.
+    assert!(
+        reply.text.contains("Preview only") || reply.spoken.contains("Preview only") || reply.text.to_lowercase().contains("calculator"),
+        "{reply:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn d19_maple_request_is_acknowledged_and_recalled() -> Result<()> {
+    let dir = ProfileDir::fresh("d19-maple")?;
+    let mut h = open(&dir)?;
+    let remember = h.hear("remember the word maple for my next question");
+    assert!(
+        remember.spoken.to_lowercase().contains("maple") || remember.text.to_lowercase().contains("maple"),
+        "{remember:?}"
+    );
+    let next = h.hear("what word did I ask you to remember?");
+    assert!(
+        next.spoken.contains("maple") || next.text.contains("maple"),
+        "{next:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn d20_named_five_plus_three_answers_eight() -> Result<()> {
+    let dir = ProfileDir::fresh("d20-sum")?;
+    let mut h = open(&dir)?;
+    h.hear("Hey BurnOS, only respond when I say your name");
+    let reply = h.hear("BurnOS, what is five plus three?");
+    assert_eq!(reply.spoken, "That’s 8.", "{reply:?}");
+    Ok(())
+}
+
+#[test]
+fn d21_pause_after_the_name_still_opens_settings() -> Result<()> {
+    let dir = ProfileDir::fresh("d21-settings")?;
+    let mut h = open(&dir)?;
+    h.hear("Hey BurnOS, only respond when I say your name");
+    let cue = h.hear("BurnOS");
+    assert!(cue.text.is_empty() && cue.spoken.is_empty(), "{cue:?}");
+    let reply = h.hear("open settings");
+    assert_eq!(reply.card, Card::Settings, "{reply:?}");
+    assert!(!reply.text.is_empty(), "{reply:?}");
+    Ok(())
+}
+
+#[test]
+fn d22_text_hey_bern_os_is_answered_and_near_phrases_stay_quiet() -> Result<()> {
+    let dir = ProfileDir::fresh("d22-text")?;
+    let mut h = open(&dir)?;
+    h.hear("Hey BurnOS, only respond when I say your name");
+    let variant = h.hear("Hey Bern OS, what time is it?");
+    assert!(
+        variant.text.contains(':') && !variant.spoken.is_empty(),
+        "{variant:?}"
+    );
+    let also = h.hear("Hey bern also open settings");
+    assert!(also.text.is_empty() && also.spoken.is_empty(), "{also:?}");
+    let said = h.hear("I said hey bern os");
+    assert!(said.text.is_empty() && said.spoken.is_empty(), "{said:?}");
+    let bare = h.hear("bern os, what time is it?");
+    assert!(bare.text.is_empty() && bare.spoken.is_empty(), "{bare:?}");
+    Ok(())
+}
+
+#[test]
+fn r38_listen_normally_restores_requests_without_the_name() -> Result<()> {
+    let dir = ProfileDir::fresh("r38-open")?;
+    let mut h = open(&dir)?;
+    h.hear("Hey BurnOS, only respond when I say your name");
+    assert!(h.profile().require_name);
+    assert!(h.hear("what time is it?").text.is_empty());
+    let back = h.hear("BurnOS, listen normally");
+    assert!(!h.profile().require_name, "{back:?}");
+    let reply = h.hear("what time is it?");
+    assert!(reply.text.contains(':'), "{reply:?}");
+    Ok(())
+}

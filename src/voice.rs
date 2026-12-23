@@ -4,6 +4,7 @@
 mod duplex_tests;
 mod echo;
 pub(crate) mod health;
+mod input_quality;
 pub use health::Report as VoiceReport;
 mod interruption;
 #[cfg(test)]
@@ -503,6 +504,12 @@ impl Voice {
                 if buffer.interrupted {
                     stamp.cut(&meters);
                 }
+                let warning = buffer.quality.take();
+                if warning != input_quality::Warnings::default()
+                    && stamp.epoch == meters.epoch.load(Acquire)
+                {
+                    meters.health.observed(warning);
+                }
                 if let Some(utterance) = speech {
                     if !queue_final(&utterances, utterance, &tx) {
                         buffer.reset();
@@ -668,6 +675,7 @@ struct Buffer {
     started: Instant,
     stream: u64,
     filter: echo::Canceller,
+    quality: input_quality::Quality,
     interrupted: bool,
     isolated: bool,
     vad: vad::VoiceDetector,
@@ -681,6 +689,7 @@ impl Buffer {
             started: Instant::now(),
             stream: 0,
             filter: echo::Canceller::default(),
+            quality: Default::default(),
             interrupted: false,
             isolated: false,
             epoch: 0,
@@ -698,6 +707,7 @@ impl Buffer {
         self.stream = self.stream.wrapping_add(1);
         self.vad.reset();
         self.filter.reset();
+        self.quality = Default::default();
         self.interrupted = false;
         self.isolated = false;
         self.overlap = false;
@@ -729,6 +739,16 @@ impl Buffer {
         self.vad
             .playback_reference(piece.stamp.playing != 0, piece.output_level, filtered);
         let samples = self.vad.push(&frame, options.threshold, options.pause);
+        if options.muted || options.dictating {
+            self.quality = Default::default();
+        } else {
+            self.quality.observe(
+                piece.when,
+                &frame,
+                active || self.vad.active() || !self.vad.probability().is_finite() || self.vad.probability() >= 0.25,
+                piece.stamp.playing != 0 || filtered,
+            );
+        }
         let interruption = self.vad.take_interruption();
         if !active && self.vad.active() && self.filter.returned_speech() {
             self.vad.reject_return();

@@ -262,6 +262,8 @@ pub struct Harness {
     pending_office_edit: Option<crate::office::PreparedEdit>,
     // Verification state for jobs already on the ledger. Not a second job list.
     job_workflows: BTreeMap<u64, crate::orchestration::WorkflowEngine>,
+    // One tool and skill registry, reused by every spoken catalog request.
+    tool_registry: crate::registry::Registry,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
@@ -297,27 +299,138 @@ fn registry_scope() -> crate::registry::ScopeContext {
     crate::registry::ScopeContext::read_only_workspace("local", "workspace")
 }
 
-fn registry_layer() -> (
+fn registered_app_tools() -> crate::registry::Registry {
+    let mut registry = crate::registry::Registry::new();
+    for (id, description) in APP_TOOLS {
+        if let Ok(entry) = crate::registry::EntryId::new(*id) {
+            let descriptor = crate::registry::Descriptor::tool(
+                entry,
+                crate::registry::Version::new(1, 0, 0),
+                *description,
+                crate::registry::ScopeRequirement::workspace_read(),
+            );
+            let _ = registry.register(descriptor);
+        }
+    }
+    registry
+}
+
+fn registry_layer(
+    registry: &crate::registry::Registry,
+) -> (
     crate::registry::BoundedRouter,
     crate::registry::ScopeContext,
 ) {
-    let router = crate::registry::BoundedRouter::new(crate::registry::Registry::new());
+    let router = crate::registry::BoundedRouter::new(registry.clone());
     (router, registry_scope())
 }
 
-fn registry_catalog(query: crate::registry::ListQuery) -> String {
-    let (router, scope) = registry_layer();
-    let layer = crate::registry::VoiceAccessLayer::new(&router);
-    layer
-        .catalog_page(&scope, &query, 1, crate::registry::voice::DEFAULT_CATALOG_PAGE_SIZE)
-        .spoken_summary
+/// Tool names the agent prompt already offers. Descriptions are those example calls.
+const APP_TOOLS: &[(&str, &str)] = &[
+    ("list", r#"{"tool":"list","path":""}"#),
+    ("read", r#"{"tool":"read","path":"notes.md"}"#),
+    ("find", r#"{"tool":"find","text":"query"}"#),
+    (
+        "read_observation",
+        r#"{"tool":"read_observation","number":1,"offset":1000}"#,
+    ),
+    ("terminal", r#"{"tool":"terminal","command":"cargo test --locked"}"#),
+    ("write", r#"{"tool":"write","path":"notes.md","content":"the note"}"#),
+    (
+        "patch",
+        r#"{"tool":"patch","path":"src/main.rs","old":"exact match","new":"replacement"}"#,
+    ),
+    ("desktop", r#"{"tool":"desktop","action":"click save"}"#),
+    (
+        "computer_use",
+        r#"{"tool":"computer_use","action":"focus_app","app":"Calculator","capture_after":true}"#,
+    ),
+    ("browser_snapshot", "browser_snapshot"),
+    ("browser_click", "browser_click"),
+    (
+        "browser_navigate",
+        r#"{"tool":"browser_navigate","url":"https://example.org/"}"#,
+    ),
+    (
+        "web_extract",
+        r#"{"tool":"web_extract","url":"https://example.org/","include_links":true}"#,
+    ),
+    ("delegate", r#"{"tool":"delegate","goal":"count files"}"#),
+    ("remember", r#"{"tool":"remember","text":"a preference"}"#),
+    ("mkdir", r#"{"tool":"mkdir","name":"Drafts"}"#),
+    (
+        "todo",
+        r#"{"tool":"todo","action":"create","title":"Read release notes","priority":"high"}"#,
+    ),
+    (
+        "clarify",
+        r#"{"tool":"clarify","question":"What would you like me to focus on?"}"#,
+    ),
+];
+
+fn register_saved_skills(registry: &mut crate::registry::Registry, root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_dir() || kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path().join("SKILL.md");
+        let Ok(markdown) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().replace(' ', "-");
+        let relative = format!("skills/{name}");
+        if let Ok(descriptor) = crate::registry::Descriptor::from_skill_markdown(
+            &markdown,
+            None::<&[(&str, &[u8])]>,
+            crate::registry::OriginSource::LocalWorkspace {
+                relative_path: relative,
+            },
+            crate::registry::ScopeRequirement::read_only(crate::registry::ScopeLevel::Workspace)
+                .with_capability(crate::registry::Capability::SkillRead),
+        ) {
+            let _ = registry.register(descriptor);
+        }
+    }
 }
 
-fn registry_describe(target: &str) -> String {
+fn registry_catalog(registry: &crate::registry::Registry, query: crate::registry::ListQuery) -> String {
+    let (router, scope) = registry_layer(registry);
+    let layer = crate::registry::VoiceAccessLayer::new(&router);
+    let mut names = Vec::new();
+    let mut page = 1;
+    loop {
+        let spoken = layer.catalog_page(
+            &scope,
+            &query,
+            page,
+            crate::registry::voice::MAX_CATALOG_PAGE_SIZE,
+        );
+        if spoken.items.is_empty() {
+            if names.is_empty() {
+                return spoken.spoken_summary;
+            }
+            break;
+        }
+        names.extend(spoken.items.iter().map(|item| item.spoken_name.clone()));
+        if !spoken.has_more || page > 16 {
+            break;
+        }
+        page += 1;
+    }
+    names.join(", ")
+}
+
+fn registry_describe(registry: &crate::registry::Registry, target: &str) -> String {
     if target.is_empty() {
         return "Name the tool or skill to describe.".into();
     }
-    let (router, scope) = registry_layer();
+    let (router, scope) = registry_layer(registry);
     let layer = crate::registry::VoiceAccessLayer::new(&router);
     match layer.describe(target, &scope) {
         Some(card) => {
@@ -332,11 +445,11 @@ fn registry_describe(target: &str) -> String {
     }
 }
 
-fn registry_discover(utterance: &str) -> String {
+fn registry_discover(registry: &crate::registry::Registry, utterance: &str) -> String {
     if utterance.is_empty() {
         return "Name the tool to find.".into();
     }
-    let (router, scope) = registry_layer();
+    let (router, scope) = registry_layer(registry);
     let layer = crate::registry::VoiceAccessLayer::new(&router);
     match layer.discover_utterance(utterance, &scope) {
         crate::registry::DiscoveryOutcome::ClearMatch { candidate, .. } => {
@@ -675,6 +788,7 @@ impl Harness {
             continuity_context: None,
             pending_office_edit: None,
             job_workflows: BTreeMap::new(),
+            tool_registry: registered_app_tools(),
         })
     }
     /// Desktop and audio diagnostics can consume a two-part spoken reply.
@@ -2793,6 +2907,8 @@ impl Harness {
     }
 
     fn registry_voice_command(&mut self, line: &str) -> Option<Reply> {
+        let skills = self.store.dir.join("skills");
+        register_saved_skills(&mut self.tool_registry, &skills);
         let asked = commands::polite(line);
         let query = match asked {
             "what can i do here" | "show the tool catalog" | "list the tool catalog" => {
@@ -2811,19 +2927,19 @@ impl Harness {
                 {
                     return Some(Reply::new(
                         Card::Voice,
-                        registry_describe(target.trim()),
+                        registry_describe(&self.tool_registry, target.trim()),
                     ));
                 }
                 if let Some(utterance) = asked.strip_prefix("find a tool ") {
                     return Some(Reply::new(
                         Card::Voice,
-                        registry_discover(utterance.trim()),
+                        registry_discover(&self.tool_registry, utterance.trim()),
                     ));
                 }
                 return None;
             }
         };
-        Some(Reply::new(Card::Voice, registry_catalog(query)))
+        Some(Reply::new(Card::Voice, registry_catalog(&self.tool_registry, query)))
     }
 
     fn continuity_command(&mut self, raw: &str) -> Option<Reply> {
@@ -3966,15 +4082,23 @@ mod tests {
         run(|h, _| {
             h.awake = true;
             let catalog = h.hear("what can i do here");
-            assert_eq!(
-                catalog.text,
-                "No matching tools or skills are available in this scope."
-            );
+            assert!(catalog.text.contains("read"), "{}", catalog.text);
+            assert!(catalog.text.contains("terminal"), "{}", catalog.text);
             let tools = h.hear("list tools");
-            assert_eq!(
-                tools.text,
-                "No matching tools or skills are available in this scope."
-            );
+            assert!(tools.text.contains("read"), "{}", tools.text);
+            assert!(tools.text.contains("write"), "{}", tools.text);
+            assert!(tools.text.contains("delegate"), "{}", tools.text);
+            let described = h.hear("describe tool read");
+            assert!(described.text.to_lowercase().contains("read"), "{}", described.text);
+            let skill_dir = h.store.dir.join("skills").join("daily-notes");
+            fs::create_dir_all(&skill_dir).unwrap();
+            fs::write(
+                skill_dir.join("SKILL.md"),
+                "---\nname: daily-notes\ndescription: Summarize the daily notes.\n---\nRead the notes.\n",
+            )
+            .unwrap();
+            let registered = h.hear("list registered skills");
+            assert!(registered.text.contains("daily notes"), "{}", registered.text);
             let missing = h.hear("describe tool calendar");
             assert_eq!(missing.text, "I couldn't find calendar in the tool catalog.");
             let skills = h.hear("list skills");

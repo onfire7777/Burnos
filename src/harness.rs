@@ -259,6 +259,7 @@ pub struct Harness {
     ocr: Option<crate::ocr::Ocr>,
     continuity: Option<crate::continuity::assistant::ContinuityAssistant<crate::continuity::backend::DurableContinuityBackend>>,
     continuity_context: Option<crate::continuity::assistant::VoiceContext>,
+    pending_office_edit: Option<crate::office::PreparedEdit>,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
@@ -423,6 +424,23 @@ fn office_cell_text(document: &crate::office::Document, cell: &str) -> String {
     }
 }
 
+
+fn office_edit_error(error: &crate::office::OfficeError) -> String {
+    let code = error
+        .limitation
+        .as_ref()
+        .map(|limitation| limitation.code.as_str())
+        .unwrap_or("");
+    let message = error.message.to_ascii_lowercase();
+    if code.contains("macro") || message.contains("macro") {
+        return "That document has macros, so it can be read but not edited.".into();
+    }
+    if code.contains("tracked") || message.contains("tracked change") {
+        return "That part has tracked changes, so the text can be read but not edited directly.".into();
+    }
+    office_error(error)
+}
+
 fn office_error(error: &crate::office::OfficeError) -> String {
     let message = error.message.to_ascii_lowercase();
     if message.contains("password") || message.contains("encrypted") {
@@ -535,6 +553,7 @@ impl Harness {
             ocr: None,
             continuity: None,
             continuity_context: None,
+            pending_office_edit: None,
         })
     }
     /// Desktop and audio diagnostics can consume a two-part spoken reply.
@@ -2602,6 +2621,120 @@ impl Harness {
             .map(|turn| turn.reply)
     }
 
+
+    fn office_edit_command(&mut self, line: &str) -> Option<Reply> {
+        let asked = commands::polite(line);
+        if matches!(asked, "apply the edit" | "confirm the edit") {
+            return Some(Reply::new(Card::Voice, self.apply_pending_office_edit()));
+        }
+        if matches!(asked, "cancel the edit" | "discard the edit") {
+            if self.pending_office_edit.take().is_some() {
+                return Some(Reply::new(Card::Voice, "The edit was not applied."));
+            }
+            return Some(Reply::new(Card::Voice, "There is no edit waiting."));
+        }
+        let rest = asked.strip_prefix("replace ")?;
+        let (change, file) = rest.rsplit_once(" in the document ")?;
+        let (old_text, new_text) = change.split_once(" with ")?;
+        let file = file.trim();
+        if !office_extension(file) || old_text.trim().is_empty() {
+            return None;
+        }
+        Some(Reply::new(
+            Card::Voice,
+            self.propose_spoken_office_edit(file, old_text.trim(), new_text.trim()),
+        ))
+    }
+
+    fn propose_spoken_office_edit(&mut self, file: &str, old_text: &str, new_text: &str) -> String {
+        self.pending_office_edit = None;
+        let path = Path::new(file);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return "The document couldn't be opened.".into();
+        }
+        let registry = crate::office::OfficeRegistry::with_builtins();
+        let document = match registry.read_file(
+            &self.workspace,
+            path,
+            &crate::office::ReadOptions::default(),
+        ) {
+            Ok(document) => document,
+            Err(error) => return office_edit_error(&error),
+        };
+        let needle = old_text.to_lowercase();
+        let mut hits = Vec::new();
+        for unit in document.text_units() {
+            if unit.text.to_lowercase().contains(&needle) {
+                hits.push(unit);
+            }
+        }
+        if hits.is_empty() {
+            return format!("I couldn't find {old_text} in that document.");
+        }
+        if hits.len() > 1 {
+            return "That text appears more than once. Name a smaller passage.".into();
+        }
+        let unit = &hits[0];
+        let Some(start) = unit.text.to_lowercase().find(&needle) else {
+            return format!("I couldn't find {old_text} in that document.");
+        };
+        let actual = unit.text[start..start + old_text.len()].to_string();
+        let batch = crate::office::EditBatch::single(crate::office::EditOperation::ReplaceSubstring {
+            anchor: unit.anchor.clone(),
+            old_text: actual,
+            new_text: new_text.to_string(),
+        });
+        match registry.propose_edit(&self.workspace, path, &batch) {
+            Ok(prepared) => {
+                let mut parts = Vec::new();
+                if prepared.changes.is_empty() {
+                    parts.push(prepared.spoken_summary.clone());
+                }
+                for change in &prepared.changes {
+                    parts.push(format!(
+                        "Before: {}. After: {}.",
+                        change.before.trim(),
+                        change.after.trim()
+                    ));
+                }
+                parts.push("Say apply the edit to write it, or cancel the edit.".into());
+                let reply = parts.join(" ");
+                self.pending_office_edit = Some(prepared);
+                reply
+            }
+            Err(error) => office_edit_error(&error),
+        }
+    }
+
+    fn apply_pending_office_edit(&mut self) -> String {
+        let Some(prepared) = self.pending_office_edit.take() else {
+            return "There is no edit waiting.".into();
+        };
+        let registry = crate::office::OfficeRegistry::with_builtins();
+        match registry.apply_edit(
+            &self.workspace,
+            &prepared,
+            &crate::office::ApplyOptions { output_path: None },
+        ) {
+            Ok(receipt) => format!(
+                "Applied the edit to {}.",
+                receipt
+                    .written_path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("the document")
+            ),
+            Err(error) if error.code == crate::office::ErrorCode::StaleDocument => {
+                "The document changed, and the original was not replaced.".into()
+            }
+            Err(error) => office_edit_error(&error),
+        }
+    }
+
     fn office_command(&mut self, line: &str) -> Option<Reply> {
         let asked = commands::polite(line);
         let request = office_request(asked)?;
@@ -3076,6 +3209,9 @@ impl Harness {
         if let Some(reply) = self.ocr_command(line) {
             return Ok(reply);
         }
+        if let Some(reply) = self.office_edit_command(line) {
+            return Ok(reply);
+        }
         if let Some(reply) = self.office_command(line) {
             return Ok(reply);
         }
@@ -3432,6 +3568,71 @@ mod tests {
                 again.text.to_lowercase().contains("count files"),
                 "{}",
                 again.text
+            );
+        });
+    }
+
+
+    #[test]
+    fn spoken_office_edit_is_read_back_before_apply_and_refuses_a_stale_file() {
+        run(|h, _| {
+            h.awake = true;
+            fs::write(
+                h.workspace.join("roadmap.md"),
+                "# Release Overview\n\nLocal office reading works.\n",
+            )
+            .unwrap();
+            let proposed = h.hear("replace local office reading with spoken office editing in the document roadmap.md");
+            assert!(proposed.text.contains("Before:"), "{}", proposed.text);
+            assert!(proposed.text.contains("After:"), "{}", proposed.text);
+            let before = fs::read_to_string(h.workspace.join("roadmap.md")).unwrap();
+            assert!(before.contains("Local office reading works."));
+            let applied = h.hear("apply the edit");
+            assert!(applied.text.contains("Applied the edit"), "{}", applied.text);
+            let after = fs::read_to_string(h.workspace.join("roadmap.md")).unwrap();
+            assert!(after.to_lowercase().contains("spoken office editing"), "{}", after);
+
+            let proposed = h.hear("replace spoken office editing with later text in the document roadmap.md");
+            assert!(proposed.text.contains("Before:"), "{}", proposed.text);
+            fs::write(h.workspace.join("roadmap.md"), "# Changed\n\nspoken office editing\n").unwrap();
+            let stale = h.hear("apply the edit");
+            assert_eq!(
+                stale.text,
+                "The document changed, and the original was not replaced."
+            );
+            let kept = fs::read_to_string(h.workspace.join("roadmap.md")).unwrap();
+            assert!(kept.contains("# Changed"), "{}", kept);
+        });
+    }
+
+
+    #[test]
+    fn spoken_office_edit_refuses_macros_and_tracked_changes() {
+        run(|h, _| {
+            h.awake = true;
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/office/docx");
+            fs::copy(root.join("macro_ole.docx"), h.workspace.join("macro_ole.docx")).unwrap();
+            fs::copy(
+                root.join("tracked_changes.docx"),
+                h.workspace.join("tracked_changes.docx"),
+            )
+            .unwrap();
+            let macros = h.hear(
+                "replace document containing macros with edited text in the document macro_ole.docx",
+            );
+            assert_eq!(
+                macros.text,
+                "That document has macros, so it can be read but not edited.",
+                "{}",
+                macros.text
+            );
+            let tracked = h.hear(
+                "replace approved with rejected in the document tracked_changes.docx",
+            );
+            assert!(
+                tracked.text.contains("tracked changes") || tracked.text.contains("macros"),
+                "{}",
+                tracked.text
             );
         });
     }

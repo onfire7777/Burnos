@@ -255,6 +255,8 @@ pub struct Harness {
     // Session-only clipboard history. Nothing here reads the system pasteboard.
     clipboard_history: crate::clipboard_history::History,
     clipboard_started: Instant,
+    // One local OCR service. No production recognizer is installed yet.
+    ocr: Option<crate::ocr::Ocr>,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
@@ -264,6 +266,34 @@ impl Drop for Harness {
         }
     }
 }
+
+struct NoLocalRecognizer;
+
+impl crate::ocr::Engine for NoLocalRecognizer {
+    fn recognize(
+        &mut self,
+        _image: &crate::ocr::GrayImage,
+        _language: &crate::ocr::Language,
+        _control: &crate::ocr::Control,
+    ) -> std::result::Result<Vec<crate::ocr::Region>, crate::ocr::Error> {
+        Err(crate::ocr::Error::EngineFailed)
+    }
+}
+
+fn ocr_error(error: crate::ocr::Error) -> &'static str {
+    match error {
+        crate::ocr::Error::UnsupportedFormat => {
+            "That kind of image can't be read. I can read PNG and BMP."
+        }
+        crate::ocr::Error::Busy => {
+            "I'm busy reading another image. Ask again in a moment."
+        }
+        crate::ocr::Error::Denied => "That item is private.",
+        crate::ocr::Error::EngineFailed => "Reading text from images isn't available yet.",
+        _ => "The image couldn't be opened.",
+    }
+}
+
 impl Harness {
     pub fn open(
         dir: &Path,
@@ -331,6 +361,7 @@ impl Harness {
             )
             .unwrap_or_default(),
             clipboard_started: Instant::now(),
+            ocr: None,
         })
     }
     /// Desktop and audio diagnostics can consume a two-part spoken reply.
@@ -2369,6 +2400,76 @@ impl Harness {
         }
     }
 
+
+    fn ocr_command(&mut self, line: &str) -> Option<Reply> {
+        let asked = commands::polite(line);
+        let named = if asked == "read the text in this image" {
+            None
+        } else if let Some(name) = asked.strip_prefix("read the text in ") {
+            Some(name.trim())
+        } else {
+            return None;
+        };
+        let bytes = match self.ocr_image_bytes(named) {
+            Ok(bytes) => bytes,
+            Err(message) => return Some(Reply::new(Card::Voice, message)),
+        };
+        if self.ocr.is_none() {
+            self.ocr = crate::ocr::Ocr::new(NoLocalRecognizer).ok();
+        }
+        let Some(ocr) = self.ocr.as_ref() else {
+            return Some(Reply::new(
+                Card::Voice,
+                "Reading text from images isn't available yet.",
+            ));
+        };
+        let job = match ocr.submit(
+            crate::ocr::Access::RequestedNonSensitive,
+            &bytes,
+            crate::ocr::Config::default(),
+        ) {
+            Ok(job) => job,
+            Err(error) => return Some(Reply::new(Card::Voice, ocr_error(error))),
+        };
+        match job.wait() {
+            Ok(result) if result.text.trim().is_empty() => {
+                Some(Reply::new(Card::Voice, "No text was found in the image."))
+            }
+            Ok(result) => Some(Reply::new(Card::Voice, result.text)),
+            Err(error) => Some(Reply::new(Card::Voice, ocr_error(error))),
+        }
+    }
+
+    fn ocr_image_bytes(&mut self, named: Option<&str>) -> std::result::Result<Vec<u8>, &'static str> {
+        if let Some(name) = named {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".pdf") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                return Err("That kind of image can't be read. I can read PNG and BMP.");
+            }
+            if !(lower.ends_with(".png") || lower.ends_with(".bmp")) {
+                return Err("That kind of image can't be read. I can read PNG and BMP.");
+            }
+            let rel = Path::new(name);
+            if rel.is_absolute()
+                || rel.components().any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err("The image couldn't be opened.");
+            }
+            let path = self.workspace.join(rel);
+            return std::fs::read(path).map_err(|_| "The image couldn't be opened.");
+        }
+        let now_ms = self.clipboard_started.elapsed().as_millis() as u64;
+        for entry in self.clipboard_history.entries(now_ms) {
+            if entry.policy() == crate::clipboard_history::Policy::Protected {
+                continue;
+            }
+            if let Some(image) = entry.image() {
+                return Ok(image.png.to_vec());
+            }
+        }
+        Err("The image couldn't be opened.")
+    }
+
     fn clipboard_history_command(&mut self, line: &str) -> Option<Reply> {
         let asked = commands::polite(line);
         if !matches!(
@@ -2714,6 +2815,9 @@ impl Harness {
         if let Some(reply) = self.clipboard_history_command(line) {
             return Ok(reply);
         }
+        if let Some(reply) = self.ocr_command(line) {
+            return Ok(reply);
+        }
         if let Some(answer) = self.instant_answer(line) {
             return Ok(answer);
         }
@@ -2996,6 +3100,33 @@ mod tests {
             ));
             let again = h.hear("what did I copy earlier?");
             assert!(!again.text.contains("secret"), "{}", again.text);
+        });
+    }
+
+
+    #[test]
+    fn spoken_image_text_request_reaches_ocr_without_claiming_a_read() {
+        run(|h, _| {
+            h.awake = true;
+            let missing = h.hear("read the text in this image");
+            assert_eq!(missing.text, "The image couldn't be opened.");
+            let jpeg = h.hear("read the text in photo.jpg");
+            assert_eq!(
+                jpeg.text,
+                "That kind of image can't be read. I can read PNG and BMP."
+            );
+            fs::write(h.workspace.join("bad.png"), b"not an image").unwrap();
+            let bad = h.hear("read the text in bad.png");
+            assert_eq!(bad.text, "That kind of image can't be read. I can read PNG and BMP.", "{}", bad.text);
+            let png = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 255, 255, 63, 0, 5, 254, 2, 254, 13, 239, 70, 184, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+            fs::write(h.workspace.join("one.png"), png).unwrap();
+            let valid = h.hear("read the text in one.png");
+            assert_eq!(
+                valid.text,
+                "Reading text from images isn't available yet.",
+                "{}",
+                valid.text
+            );
         });
     }
 

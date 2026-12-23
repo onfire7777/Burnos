@@ -160,6 +160,7 @@ impl Harness {
         running: bool,
         pair: Option<u64>,
     ) -> Result<Reply> {
+        self.sync_job_workflows();
         let board = Board::new(self.profile(), agents, running, pair);
         if board.order.is_empty() {
             self.task_board = None;

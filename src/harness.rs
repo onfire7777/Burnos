@@ -260,6 +260,8 @@ pub struct Harness {
     continuity: Option<crate::continuity::assistant::VoiceJobs<crate::continuity::backend::DurableContinuityBackend>>,
     continuity_context: Option<crate::continuity::assistant::VoiceContext>,
     pending_office_edit: Option<crate::office::PreparedEdit>,
+    // Verification state for jobs already on the ledger. Not a second job list.
+    job_workflows: BTreeMap<u64, crate::orchestration::WorkflowEngine>,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
@@ -672,6 +674,7 @@ impl Harness {
             continuity: None,
             continuity_context: None,
             pending_office_edit: None,
+            job_workflows: BTreeMap::new(),
         })
     }
     /// Desktop and audio diagnostics can consume a two-part spoken reply.
@@ -1053,6 +1056,7 @@ impl Harness {
             p.jobs.push(job.clone())
         }
         self.store.save()?;
+        self.remember_job_workflow(id);
         let cancel = Arc::new(AtomicBool::new(false));
         self.running.insert(id, cancel.clone());
         let req = Request {
@@ -3923,6 +3927,23 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn ledger_listing_uses_orchestration_behind_existing_jobs() {
+        run(|h, _| {
+            h.awake = true;
+            let empty = h.hear("list tasks");
+            assert_eq!(empty.text, "There are no tasks yet.");
+            assert!(h.job_workflows.is_empty());
+            h.data().jobs.push(Job::new(1, Role::Agent, "review the notes"));
+            let listed = h.hear("list tasks");
+            assert_ne!(listed.text, "There are no tasks yet.", "{}", listed.text);
+            assert!(h.job_workflows.contains_key(&1));
+            let report = h.job_workflows.get(&1).unwrap().status_report();
+            assert_eq!(report.total_steps, 1);
+            assert_eq!(h.data().jobs.len(), 1);
+        });
+    }
+
     fn spoken_pdf_sources_use_the_pdf_adapter() {
         run(|h, _| {
             h.awake = true;

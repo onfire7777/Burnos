@@ -124,6 +124,62 @@ fn command(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+
+impl Harness {
+    pub(super) fn remember_job_workflow(&mut self, id: u64) {
+        if self.job_workflows.contains_key(&id) {
+            return;
+        }
+        if let Some(engine) = ledger_workflow(id) {
+            self.job_workflows.insert(id, engine);
+        }
+    }
+
+    pub(super) fn sync_job_workflows(&mut self) {
+        let ids: Vec<u64> = self.data().jobs.iter().map(|job| job.id).collect();
+        for id in ids {
+            self.remember_job_workflow(id);
+            if let Some(engine) = self.job_workflows.get(&id) {
+                let _ = engine.status_report();
+            }
+        }
+    }
+}
+
+fn ledger_workflow(id: u64) -> Option<crate::orchestration::WorkflowEngine> {
+    use crate::orchestration::{
+        Action, AppContext, AppId, Delivery, ExecutionBounds, Expectation, OwnerId, Precondition,
+        ProcessId, RecoveryPolicy, Scope, Target, UtteranceId, WindowId, WorkflowEngine,
+        WorkflowId, WorkflowIntent, WorkflowPlan, WorkflowStep,
+    };
+    let number = std::num::NonZeroU64::new(id)?;
+    let one = std::num::NonZeroU64::new(1)?;
+    let app = AppContext {
+        app: AppId(one),
+        process: ProcessId(one),
+        window: WindowId(one),
+    };
+    let plan = WorkflowPlan {
+        intent: WorkflowIntent {
+            scope: Scope {
+                owner: OwnerId(one),
+                workflow: WorkflowId(number),
+                generation: 1,
+            },
+            utterance: UtteranceId(number),
+        },
+        bounds: ExecutionBounds::default(),
+        steps: vec![WorkflowStep {
+            action: Action::Observe(Target::App(app)),
+            delivery: Delivery::Background,
+            require: Precondition::InScope,
+            expect: Expectation::Changed,
+            recovery: RecoveryPolicy::Reobserve,
+        }],
+    };
+    WorkflowEngine::start(plan, 0).ok()
+}
+
 impl Harness {
     fn launch_agent(&mut self, goal: &str, local: bool) -> Result<Reply> {
         if local {

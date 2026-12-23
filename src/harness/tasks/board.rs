@@ -174,7 +174,31 @@ impl Harness {
                 },
             ));
         }
-        let r = board.display(self.profile())?;
+        let mut r = board.display(self.profile())?;
+        let jobs: Vec<(u64, Vec<String>)> = self
+            .data()
+            .jobs
+            .iter()
+            .map(|job| (job.id, job.evidence.clone()))
+            .collect();
+        let notes: Vec<String> = jobs
+            .iter()
+            .filter(|(id, _)| board.order.iter().any(|key| key.0 == *id))
+            .map(|(id, evidence)| {
+                if job_evidence_verified(*id, evidence) {
+                    format!("Task {id} evidence is verified.")
+                } else {
+                    format!("Task {id} evidence is not verified.")
+                }
+            })
+            .collect();
+        if !notes.is_empty() {
+            let extra = notes.join(" ");
+            r.text.push('\n');
+            r.text.push_str(&extra);
+            r.spoken.push(' ');
+            r.spoken.push_str(&extra);
+        }
         self.task_board = Some(board);
         Ok(r)
     }

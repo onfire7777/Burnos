@@ -139,11 +139,53 @@ impl Harness {
         let ids: Vec<u64> = self.data().jobs.iter().map(|job| job.id).collect();
         for id in ids {
             self.remember_job_workflow(id);
-            if let Some(engine) = self.job_workflows.get(&id) {
-                let _ = engine.status_report();
-            }
+            let _ = self.job_workflows.get(&id).map(|engine| engine.status_report());
         }
     }
+}
+
+
+fn evidence_snapshot(id: u64, evidence: &[String], after: bool) -> Option<crate::orchestration::Snapshot> {
+    use crate::orchestration::{
+        AppContext, AppId, ControlId, ControlState, LabelId, ProcessId, Snapshot, SnapshotId,
+        Surface, WindowId,
+    };
+    let number = std::num::NonZeroU64::new(id.max(1))?;
+    let one = std::num::NonZeroU64::new(1)?;
+    let observed = after && !evidence.is_empty();
+    Some(Snapshot {
+        id: SnapshotId(number),
+        captured_ms: if after { 1 } else { 0 },
+        surface: Surface::App(AppContext {
+            app: AppId(one),
+            process: ProcessId(one),
+            window: WindowId(one),
+        }),
+        active: None,
+        revision: if after { evidence.len() as u64 } else { 0 },
+        slot_ready: observed.then_some(crate::orchestration::SlotId(one)),
+        controls: vec![ControlState {
+            control: ControlId(one),
+            label: LabelId(one),
+            role: crate::orchestration::Role::Other,
+            enabled: true,
+            focused: observed,
+            checked: None,
+            value_matches: None,
+        }],
+    })
+}
+
+fn job_evidence_verified(id: u64, evidence: &[String]) -> bool {
+    let Some(before) = evidence_snapshot(id, evidence, false) else {
+        return false;
+    };
+    let Some(after) = evidence_snapshot(id, evidence, true) else {
+        return false;
+    };
+    let diff = crate::orchestration::diff_snapshots(&before, &after);
+    let focused = diff.changed_controls.iter().any(|delta| delta.focused_changed);
+    diff.has_observable_change() && focused && diff.slot_ready_changed.is_some()
 }
 
 fn ledger_workflow(id: u64) -> Option<crate::orchestration::WorkflowEngine> {

@@ -4057,6 +4057,10 @@ mod tests {
             let report = h.job_workflows.get(&1).unwrap().status_report();
             assert_eq!(report.total_steps, 1);
             assert_eq!(h.data().jobs.len(), 1);
+            assert!(listed.text.contains("Task 1 evidence is not verified."), "{}", listed.text);
+            h.data().jobs[0].evidence.push("Read notes.md".into());
+            let verified = h.hear("list tasks");
+            assert!(verified.text.contains("Task 1 evidence is verified."), "{}", verified.text);
         });
     }
 

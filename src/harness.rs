@@ -267,6 +267,175 @@ impl Drop for Harness {
     }
 }
 
+
+#[derive(Clone, Copy)]
+enum OfficeKind<'a> {
+    Read,
+    Slide(usize),
+    Cell(&'a str),
+    Find(&'a str),
+}
+
+struct OfficeRequest<'a> {
+    kind: OfficeKind<'a>,
+    file: &'a str,
+}
+
+fn office_extension(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".md", ".markdown", ".docx", ".xlsx", ".pptx", ".pdf"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn office_request(asked: &str) -> Option<OfficeRequest<'_>> {
+    for prefix in ["read the document ", "read the report "] {
+        if let Some(file) = asked.strip_prefix(prefix) {
+            let file = file.trim();
+            if office_extension(file) {
+                return Some(OfficeRequest {
+                    kind: OfficeKind::Read,
+                    file,
+                });
+            }
+        }
+    }
+    if let Some(rest) = asked.strip_prefix("what's on slide ") {
+        if let Some((number, file)) = rest.split_once(" in ") {
+            let number = match number.trim() {
+                "one" | "1" => 1,
+                "two" | "2" => 2,
+                "three" | "3" => 3,
+                "four" | "4" => 4,
+                "five" | "5" => 5,
+                other => other.parse().ok()?,
+            };
+            let file = file.trim();
+            if office_extension(file) {
+                return Some(OfficeRequest {
+                    kind: OfficeKind::Slide(number),
+                    file,
+                });
+            }
+        }
+    }
+    if let Some(rest) = asked.strip_prefix("what's in cell ") {
+        if let Some((cell, file)) = rest.split_once(" in ") {
+            let file = file.trim();
+            if office_extension(file) {
+                return Some(OfficeRequest {
+                    kind: OfficeKind::Cell(cell.trim()),
+                    file,
+                });
+            }
+        }
+    }
+    if let Some(rest) = asked.strip_prefix("find ") {
+        if let Some((query, file)) = rest.split_once(" in the document ") {
+            let file = file.trim();
+            if office_extension(file) && !query.trim().is_empty() {
+                return Some(OfficeRequest {
+                    kind: OfficeKind::Find(query.trim()),
+                    file,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn clip_spoken(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() <= 600 {
+        text.to_string()
+    } else {
+        text.chars().take(600).collect::<String>() + "…"
+    }
+}
+
+fn office_read_text(document: &crate::office::Document) -> String {
+    if let crate::office::DocumentContent::Pages { pages } = &document.content {
+        if !pages.is_empty() && pages.iter().all(|page| !page.has_extractable_text) {
+            return "This PDF may need OCR. Reading scanned pages isn't available yet.".into();
+        }
+    }
+    let text = document
+        .text_units()
+        .into_iter()
+        .map(|unit| unit.text)
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        "There's no readable text in that document.".into()
+    } else {
+        clip_spoken(&text)
+    }
+}
+
+fn office_slide_text(document: &crate::office::Document, number: usize) -> String {
+    let crate::office::DocumentContent::Presentation { slides } = &document.content else {
+        return "That document isn't a slide deck.".into();
+    };
+    let Some(slide) = slides.iter().find(|slide| slide.number() == number) else {
+        return format!("There is no slide {number}.");
+    };
+    let mut parts = Vec::new();
+    if let Some(title) = &slide.title {
+        if !title.trim().is_empty() {
+            parts.push(title.clone());
+        }
+    }
+    for shape in &slide.shapes {
+        for paragraph in &shape.paragraphs {
+            if !paragraph.trim().is_empty() {
+                parts.push(paragraph.clone());
+            }
+        }
+    }
+    if parts.is_empty() {
+        format!("Slide {number} has no text.")
+    } else {
+        format!("Slide {number}. {}", clip_spoken(&parts.join(". ")))
+    }
+}
+
+fn office_cell_text(document: &crate::office::Document, cell: &str) -> String {
+    let crate::office::DocumentContent::Workbook { sheets, .. } = &document.content else {
+        return "That document isn't a spreadsheet.".into();
+    };
+    let Some(sheet) = sheets.first() else {
+        return "That spreadsheet has no sheets.".into();
+    };
+    match sheet.cell_a1(&cell.to_ascii_uppercase()) {
+        Ok(Some(found)) => {
+            let text = found.value.display_text();
+            if text.trim().is_empty() {
+                format!("Cell {} is empty.", cell.to_ascii_uppercase())
+            } else {
+                format!("Cell {}. {}", cell.to_ascii_uppercase(), clip_spoken(&text))
+            }
+        }
+        Ok(None) => format!("Cell {} is empty.", cell.to_ascii_uppercase()),
+        Err(_) => "That cell reference isn't valid.".into(),
+    }
+}
+
+fn office_error(error: &crate::office::OfficeError) -> String {
+    let message = error.message.to_ascii_lowercase();
+    if message.contains("password") || message.contains("encrypted") {
+        return "That document is protected and can't be read.".into();
+    }
+    match error.code {
+        crate::office::ErrorCode::FileNotFound => "The document couldn't be opened.".into(),
+        crate::office::ErrorCode::OutsideWorkspace => "The document couldn't be opened.".into(),
+        crate::office::ErrorCode::UnsupportedFormat => {
+            "That kind of document can't be read.".into()
+        }
+        _ => "The document couldn't be read.".into(),
+    }
+}
+
 struct NoLocalRecognizer;
 
 impl crate::ocr::Engine for NoLocalRecognizer {
@@ -2401,6 +2570,64 @@ impl Harness {
     }
 
 
+
+    fn office_command(&mut self, line: &str) -> Option<Reply> {
+        let asked = commands::polite(line);
+        let request = office_request(asked)?;
+        Some(Reply::new(Card::Voice, self.office_reply(request)))
+    }
+
+    fn office_reply(&self, request: OfficeRequest<'_>) -> String {
+        let registry = crate::office::OfficeRegistry::with_builtins();
+        let options = crate::office::ReadOptions::default();
+        let path = Path::new(request.file);
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return "The document couldn't be opened.".into();
+        }
+        match request.kind {
+            OfficeKind::Read => match registry.read_file(&self.workspace, path, &options) {
+                Ok(document) => office_read_text(&document),
+                Err(error) => office_error(&error),
+            },
+            OfficeKind::Slide(number) => {
+                match registry.read_file(&self.workspace, path, &options) {
+                    Ok(document) => office_slide_text(&document, number),
+                    Err(error) => office_error(&error),
+                }
+            }
+            OfficeKind::Cell(cell) => match registry.read_file(&self.workspace, path, &options) {
+                Ok(document) => office_cell_text(&document, cell),
+                Err(error) => office_error(&error),
+            },
+            OfficeKind::Find(query) => {
+                let search = crate::office::SearchQuery::substring(query);
+                match registry.search_file(&self.workspace, path, &search) {
+                    Ok(report) if report.matches.is_empty() => {
+                        format!("No matches for {query}.")
+                    }
+                    Ok(report) => report
+                        .matches
+                        .iter()
+                        .take(4)
+                        .map(|item| {
+                            if item.location_label.is_empty() {
+                                item.snippet.clone()
+                            } else {
+                                format!("{}: {}", item.location_label, item.snippet)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(". "),
+                    Err(error) => office_error(&error),
+                }
+            }
+        }
+    }
+
     fn ocr_command(&mut self, line: &str) -> Option<Reply> {
         let asked = commands::polite(line);
         let named = if asked == "read the text in this image" {
@@ -2818,6 +3045,9 @@ impl Harness {
         if let Some(reply) = self.ocr_command(line) {
             return Ok(reply);
         }
+        if let Some(reply) = self.office_command(line) {
+            return Ok(reply);
+        }
         if let Some(answer) = self.instant_answer(line) {
             return Ok(answer);
         }
@@ -3127,6 +3357,29 @@ mod tests {
                 "{}",
                 valid.text
             );
+        });
+    }
+
+
+    #[test]
+    fn spoken_office_read_uses_the_local_document_registry() {
+        run(|h, _| {
+            h.awake = true;
+            fs::write(
+                h.workspace.join("roadmap.md"),
+                "# Release Overview\n\nLocal office reading works.\n",
+            )
+            .unwrap();
+            let read = h.hear("read the document roadmap.md");
+            assert!(
+                read.text.contains("Local office reading works"),
+                "{}",
+                read.text
+            );
+            let found = h.hear("find office reading in the document roadmap.md");
+            assert!(found.text.contains("Local office reading works"), "{}", found.text);
+            let missing = h.hear("read the document missing.md");
+            assert_eq!(missing.text, "The document couldn't be opened.");
         });
     }
 

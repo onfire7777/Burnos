@@ -3065,16 +3065,10 @@
     "ast_hash": "5794cbe6c6d7dd2e77e1bf1a25661c5d",
     "semantic_hash": ""
   },
-  ".planning/graphs/.last-build-snapshot.json": {
-    "mtime": 1798095241.650644,
-    "seen": 1798100540.6284091,
-    "ast_hash": "96f209b22cc7edaa0c1557707597d2e0",
-    "semantic_hash": ""
-  },
   ".planning/graphs/graph.json": {
-    "mtime": 1798095241.2017622,
-    "seen": 1798100540.6284108,
-    "ast_hash": "35675edde0951eeb1ed0131ec4d645e4",
+    "mtime": 1798100541.1454985,
+    "seen": 1798100577.08386,
+    "ast_hash": "5d5e20848e87bdb59cd51b14978909f1",
     "semantic_hash": ""
   },
   "tests/debug_mode_reproducers.rs": {
@@ -3090,9 +3084,9 @@
     "semantic_hash": ""
   },
   ".planning/graphs/GRAPH_REPORT.md": {
-    "mtime": 1798095241.2103608,
-    "seen": 1798100540.62885,
-    "ast_hash": "e7f67c5865417ee1464a7ef4e52d46e4",
+    "mtime": 1798100541.1542141,
+    "seen": 1798100577.0843022,
+    "ast_hash": "ce6900076b53bcdcd35a6feb26c51f6a",
     "semantic_hash": ""
   },
   ".planning/graphs/GRAPH_TREE.html": {
@@ -3102,9 +3096,9 @@
     "semantic_hash": ""
   },
   ".planning/graphs/graph.html": {
-    "mtime": 1798095241.207145,
-    "seen": 1798100540.628852,
-    "ast_hash": "505e49a7532f65923d9c30077b788692",
+    "mtime": 1798100541.151083,
+    "seen": 1798100577.0843039,
+    "ast_hash": "cae18eef20cc8085a182056a79a2ba37",
     "semantic_hash": ""
   }
 }

@@ -13,5 +13,5 @@ models/
 profiles/
 .DS_Store
 /graphify-out/cache/
-/graphify-out/.graphify_*
+/graphify-out/.*
 /.planning/graphs/.last-build-snapshot.json

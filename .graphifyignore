@@ -1,0 +1,2 @@
+# Exclude generated GSD graph copies so Graphify does not self-index them.
+.planning/graphs/

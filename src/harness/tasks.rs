@@ -557,11 +557,34 @@ impl Harness {
             let list = suffix(list, &["my ", "the ", "all "]).unwrap_or(list);
             let rest = suffix(list, &["running ", "active "]);
             let what = rest.unwrap_or(list);
-            if what == "tasks" || agents.contains(&what) {
+            // Parakeet occasionally trims the final /ks/ cluster on "show tasks"
+            // to "show tas" or "show tass". Keep this read-only list match narrow.
+            let is_tasks = matches!(what, "tasks" | "tas" | "tass");
+            if is_tasks || agents.contains(&what) {
                 return self
-                    .open_tasks(what != "tasks", rest.is_some(), None)
+                    .open_tasks(!is_tasks, rest.is_some(), None)
                     .map(Some);
             }
+        }
+        if matches!(
+            polite,
+            "start a new task"
+                | "start a task"
+                | "start task"
+                | "new task"
+                | "create a task"
+                | "create a new task"
+                | "start an agent"
+                | "start a new agent"
+                | "start a local agent"
+                | "start a subagent"
+                | "start a sub agent"
+                | "new agent"
+        ) {
+            return Ok(Some(Reply::new(
+                Card::Task,
+                "What would you like the task to do?",
+            )));
         }
         match polite {
             "what are you working on" | "task status" | "what are you doing" | "status" => {

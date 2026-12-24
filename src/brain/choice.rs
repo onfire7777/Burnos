@@ -8,6 +8,7 @@ use frink_inference::models::grammar::{Grammar, candidates::accepts_token};
 // detail, but there is no rule for a permission, role or tool result.
 const RULES: &str = r#"
 root ::= start body ws "}"
+initial ::= start (body | delegate) ws "}"
 later ::= start (body | observation | delegate) ws "}"
 start ::= ws "{" ws "\"tool\"" colon
 observation ::= "\"read_observation\"" sep "\"number\"" colon number sep "\"offset\"" colon number
@@ -55,11 +56,17 @@ pub(super) fn initial() -> Result<Grammar> {
 }
 impl Brain {
     /// If the free-form agent chooses a tool, constrain that JSON too.
-    /// Plain answers after a read stay unconstrained.
-    pub(super) fn next_choice(&self, id: usize) -> Result<Option<Grammar>> {
+    /// Plain answers after a read stay unconstrained. `read_observation` is
+    /// only permitted once at least one prior observation exists.
+    pub(super) fn next_choice(&self, id: usize, allow_observation: bool) -> Result<Option<Grammar>> {
         let bytes = self.tokens.decode_bytes(&[id as u32]);
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-            return Ok(Some(Grammar::from_str_with_root(RULES, "later")?));
+            let rule = if allow_observation {
+                "later"
+            } else {
+                "initial"
+            };
+            return Ok(Some(Grammar::from_str_with_root(RULES, rule)?));
         }
         Ok(None)
     }
@@ -125,7 +132,14 @@ mod tests {
                 later.allows_eog() && crate::brain::Tool::parse(call).is_ok(),
                 "{call}"
             );
-            if call.contains("\"read_observation\"") || call.contains("\"delegate\"") {
+            let mut initial_free = Grammar::from_str_with_root(RULES, "initial")?;
+            if call.contains("\"read_observation\"") {
+                assert!(initial_free.accept_str(call).is_err(), "{call}");
+                continue;
+            }
+            initial_free.accept_str(call)?;
+            assert!(initial_free.allows_eog(), "{call}");
+            if call.contains("\"delegate\"") {
                 continue;
             }
             let mut g = initial()?;

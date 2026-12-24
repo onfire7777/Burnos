@@ -74,7 +74,8 @@ impl Pages {
         let remaining = &self.source.text[at..];
         let cap = match self.source.card {
             Card::Approval => 215,
-            Card::Task | Card::Terminal => 185,
+            Card::Task => 280,
+            Card::Terminal => 185,
             _ => 300,
         };
         let n = crate::ui::page_bytes(self.source.card, remaining, cap);
@@ -280,6 +281,15 @@ impl Harness {
             .readback
             .as_ref()
             .is_some_and(|p| p.source.card == Card::Desktop)
+        {
+            self.readback = None;
+        }
+    }
+    pub(super) fn clear_task_readback(&mut self) {
+        if self
+            .readback
+            .as_ref()
+            .is_some_and(|p| p.source.card == Card::Task)
         {
             self.readback = None;
         }

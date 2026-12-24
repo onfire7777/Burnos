@@ -80,9 +80,12 @@ pub fn plain(text: &str) -> String {
         .replace("--locked", "dash dash locked")
         .replace("API", "A P I")
         .replace("GGUF", "G G U F")
-        .replace(" macOS", " Mac O S")
+        .replace("macOS", "Mac O S")
         .replace("GitHub", "Git Hub")
         .replace("ChatGPT", "Chat G P T")
+        .replace("duckduckgo.com", "Duck Duck Go dot com")
+        .replace("DuckDuckGo", "Duck Duck Go")
+        .replace("Cargo.toml", "Cargo dot T O M L")
         .replace("CPU", "C P U")
         .replace("TTS", "T T S")
         .replace('’', "'")
@@ -127,12 +130,29 @@ impl English {
             return Err("Read a shorter section at a time.".into());
         }
         let british = self.reader.dialect() == Dialect::British;
+        let tokens = self.reader.tokens(&plain(text));
         let mut ids = Vec::new();
-        for token in self.reader.tokens(&plain(text)) {
+        for (idx, token) in tokens.iter().enumerate() {
+            let next_word = tokens
+                .get(idx + 1)
+                .map(|t| t.text.as_str())
+                .unwrap_or_default();
             // Use the American "re-dye-rect" reading for this verb. The
             // reduced first syllables can merge in the older 0.19 pack.
             let phones = if !british && token.text.eq_ignore_ascii_case("redirect") {
                 "ɹiːdaɪɹˈɛkt"
+            } else if token.text.eq_ignore_ascii_case("read")
+                && next_word.eq_ignore_ascii_case("more")
+            {
+                // "Say read more." is always the present-tense imperative,
+                // never the past tense ("red more").
+                if VOICES[self.voice] == "am_michael" && ids.is_empty() {
+                    "ɹˌiːd"
+                } else if british {
+                    "ɹˈiːd"
+                } else {
+                    "ɹˈid"
+                }
             } else if VOICES[self.voice] == "am_michael"
                 && ids.is_empty()
                 && token.phonemes == "ɹˈid"
@@ -273,6 +293,25 @@ mod tests {
         assert_eq!(english.chunks("I hear you. You’re ready to go.")?.len(), 2);
         assert!(english.chunks("...").is_err());
         assert!(english.chunks("Volume is 72 percent.")?[0].len() > 10);
+        assert_eq!(
+            plain("macOS denied this copy of BurnOS for duckduckgo.com and Cargo.toml"),
+            "Mac O S denied this copy of Burn O S for Duck Duck Go dot com and Cargo dot T O M L"
+        );
+        let say_read_more = english.chunks("Say read more.")?;
+        let present_read = encode("ɹˈiːd", false);
+        let past_read = encode("ɹˈɛd", false);
+        assert!(
+            say_read_more[0]
+                .windows(present_read.len())
+                .any(|w| w == present_read),
+            "expected present-tense read in 'Say read more.'"
+        );
+        assert!(
+            !say_read_more[0]
+                .windows(past_read.len())
+                .any(|w| w == past_read),
+            "unexpected past-tense read in 'Say read more.'"
+        );
         Ok(())
     }
 }

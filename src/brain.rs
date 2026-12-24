@@ -92,7 +92,7 @@ impl<'a> Prompt<'a> {
         };
         let header = format!(
             "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n",
-            if self.instruction == FIRST_TOOL {
+            if matches!(self.instruction, FIRST_TOOL | AGENT_INITIAL) {
                 AGENT
             } else {
                 self.instruction
@@ -246,7 +246,7 @@ impl Brain {
         check()?;
         let slot = match prompt.instruction {
             TALK | BRIEF | DETAILED | RECOVERY => &self.talk,
-            AGENT | FIRST_TOOL => &self.agent,
+            AGENT | AGENT_INITIAL | FIRST_TOOL => &self.agent,
             RESULT_READER => &self.report,
             _ => return Err("Unknown local instruction".into()),
         };
@@ -292,7 +292,10 @@ impl Brain {
         while position < ids.len() {
             check()?;
             let batch = if prompt.background
-                && (matches!(prompt.instruction, AGENT | FIRST_TOOL | RESULT_READER)
+                && (matches!(
+                    prompt.instruction,
+                    AGENT | AGENT_INITIAL | FIRST_TOOL | RESULT_READER
+                )
                     || position >= save)
             {
                 BACKGROUND_BLOCK
@@ -429,8 +432,8 @@ impl Brain {
                     .ok_or("Missing model prediction")?
                     .0
             };
-            if prompt.instruction == AGENT && out.is_empty() {
-                grammar = self.next_choice(id)?;
+            if matches!(prompt.instruction, AGENT | AGENT_INITIAL) && out.is_empty() {
+                grammar = self.next_choice(id, prompt.instruction == AGENT)?;
             }
             let id = if let Some(g) = grammar.as_mut() {
                 self.constrained_token(g, id, &logits)?
@@ -522,6 +525,7 @@ const DETAILED: &str = voice_prompt!(
 // Same immutable schema and prefix cache, with a structured completion for
 // the first step of a task. The decoder still chooses tool and arguments.
 const FIRST_TOOL: &str = "BurnOS first agent tool";
+const AGENT_INITIAL: &str = "BurnOS initial agent";
 const CALL_START: &str = r#"{"tool":""#;
 const AGENT: &str = r#"You are BurnOS. To act, output exactly ONE JSON object. Examples:
 {"tool":"list","path":""}
@@ -1140,7 +1144,13 @@ fn work(
         let first_tool = tools && round == 0 && req.job.goal_driven;
         let mut answer = model.generate(
             &Prompt {
-                instruction: if first_tool { FIRST_TOOL } else { instruction },
+                instruction: if first_tool {
+                    FIRST_TOOL
+                } else if tools && round == 0 {
+                    AGENT_INITIAL
+                } else {
+                    instruction
+                },
                 background: agent,
                 question: &question,
                 history: &req.history,

@@ -51,6 +51,54 @@ fn row(j: &Job, jobs: &[Job]) -> TaskRow {
     }
 }
 
+fn spoken_goal(text: &str, max: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() <= max {
+        return trimmed
+            .trim_end_matches(['.', ',', '!', '?', '…'])
+            .to_owned();
+    }
+    let cut = trimmed.floor_char_boundary(max);
+    let prefix = &trimmed[..cut];
+    // Prefer ending at a complete sentence boundary rather than trailing off
+    // mid-clause (for example "Why did this task fail? Use the reason in its").
+    if let Some((idx, ch)) = prefix
+        .char_indices()
+        .rev()
+        .find(|&(i, ch)| {
+            matches!(ch, '.' | '!' | '?')
+                && i >= max / 4
+                && trimmed[i + ch.len_utf8()..]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace)
+        })
+    {
+        return trimmed[..idx + ch.len_utf8()].trim().to_owned();
+    }
+    let at_boundary = trimmed[cut..]
+        .chars()
+        .next()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?' | ';' | ':'));
+    let chosen = if at_boundary {
+        prefix
+    } else if let Some((space, _)) = prefix
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        && space >= max / 3
+    {
+        &prefix[..space]
+    } else {
+        prefix
+    };
+    chosen
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '…')
+        })
+        .to_owned()
+}
+
 impl Board {
     fn new(p: &Profile, only_agents: bool, running: bool, pair: Option<u64>) -> Self {
         let jobs = &p.jobs;
@@ -131,12 +179,13 @@ impl Board {
             .rows
             .iter()
             .map(|row| {
-                format!(
-                    "Task {}, {}. {}.",
-                    row.id,
-                    row.state,
-                    clip(&row.goal, 39).trim_end_matches(['.', ',', '!', '?'])
-                )
+                let goal = spoken_goal(&row.goal, 48);
+                let end = if goal.ends_with(['.', '!', '?']) {
+                    ""
+                } else {
+                    "."
+                };
+                format!("Task {}, {}. {goal}{end}", row.id, row.state)
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -175,29 +224,20 @@ impl Harness {
             ));
         }
         let mut r = board.display(self.profile())?;
-        let jobs: Vec<(u64, String, String, Vec<String>)> = self
-            .data()
-            .jobs
-            .iter()
-            .map(|job| (job.id, job.goal.clone(), job.result.clone(), job.evidence.clone()))
-            .collect();
-        let notes: Vec<String> = jobs
-            .iter()
-            .filter(|(id, _, _, _)| board.order.iter().any(|key| key.0 == *id))
-            .map(|(id, goal, result, evidence)| {
-                if job_evidence_verified(*id, goal, result, evidence) {
-                    format!("Task {id} evidence is verified.")
+        let notes: Vec<String> = board
+            .page(self.profile())?
+            .into_iter()
+            .map(|job| {
+                if job_evidence_verified(job.id, &job.goal, &job.result, &job.evidence) {
+                    format!("Task {} evidence is verified.", job.id)
                 } else {
-                    format!("Task {id} evidence is not verified.")
+                    format!("Task {} evidence is not verified.", job.id)
                 }
             })
             .collect();
         if !notes.is_empty() {
-            let extra = notes.join(" ");
             r.text.push('\n');
-            r.text.push_str(&extra);
-            r.spoken.push(' ');
-            r.spoken.push_str(&extra);
+            r.text.push_str(&notes.join(" "));
         }
         self.task_board = Some(board);
         Ok(r)

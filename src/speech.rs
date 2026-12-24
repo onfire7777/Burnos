@@ -276,6 +276,26 @@ pub fn recognize(
         return Err("Invalid audio samples".into());
     }
     let original = model.transcribe(samples)?.text;
+    if !dictating && script_mismatch(&original) {
+        // Parakeet TDT v3 can switch to Cyrillic on tightly-endpointed short
+        // English clips. Pad both ends with 250 ms of silence and decode once
+        // more before asking the speaker to repeat in English.
+        let pad = 4000;
+        let mut padded = Vec::with_capacity(samples.len() + pad * 2);
+        padded.resize(pad, 0.);
+        padded.extend_from_slice(samples);
+        padded.resize(padded.len() + pad, 0.);
+        if let Ok(alt) = model.transcribe(&padded)
+            && !alt.text.trim().is_empty()
+            && !script_mismatch(&alt.text)
+        {
+            return Ok(if wake.is_none() {
+                default_address(alt.text)
+            } else {
+                alt.text
+            });
+        }
+    }
     if !dictating && wake.is_none() {
         return Ok(default_address(original));
     }

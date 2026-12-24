@@ -47,6 +47,29 @@ impl Ledger {
     /// Preserve the model's numbering only when every proposed choice
     /// has a source in this attempt. A prompt example is not a source.
     pub fn grounded(&self, job: &super::Job, mut tool: Tool) -> Tool {
+        if let Tool::Todo(crate::store::plan::Todo::Create { title, .. }) = &tool {
+            // Prevent the small local model from echoing the literal AGENT
+            // prompt example when the user did not ask about release notes.
+            if tools::normal(title) == "read release notes" {
+                let mentions = |text: &str| {
+                    let lower = tools::normal(text);
+                    lower.contains("release") || lower.contains("notes")
+                };
+                let sourced = mentions(&job.goal)
+                    || job.answers.iter().any(|(_, a)| mentions(a))
+                    || self
+                        .entries
+                        .iter()
+                        .any(|(_, ok, text)| *ok && mentions(text));
+                if !sourced {
+                    return Tool::Clarify {
+                        question: "What would you like to add to the plan?".into(),
+                        choices: vec![],
+                    };
+                }
+            }
+            return tool;
+        }
         let Tool::Clarify { question, choices } = &mut tool else {
             return tool;
         };
@@ -593,5 +616,34 @@ mod tests {
                 .all(|(_, _, body)| !body.contains("decoy"))
         );
         std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn grounded_blocks_ungrounded_read_release_notes_prompt_example() {
+        let ledger = Ledger::default();
+        let ungrounded_job = crate::store::Job::new(1, crate::store::Role::Agent, "Start a new task.");
+        let leaked = Tool::Todo(crate::store::plan::Todo::Create {
+            title: "Read release notes".into(),
+            description: None,
+            priority: crate::store::plan::Priority::High,
+        });
+        assert!(matches!(
+            ledger.grounded(&ungrounded_job, leaked),
+            Tool::Clarify { .. }
+        ));
+        let real_job = crate::store::Job::new(
+            2,
+            crate::store::Role::Agent,
+            "Add read release notes to my plan",
+        );
+        let legit = Tool::Todo(crate::store::plan::Todo::Create {
+            title: "Read release notes".into(),
+            description: None,
+            priority: crate::store::plan::Priority::High,
+        });
+        assert!(matches!(
+            ledger.grounded(&real_job, legit),
+            Tool::Todo(crate::store::plan::Todo::Create { .. })
+        ));
     }
 }

@@ -157,6 +157,7 @@ enum Action {
     EraseSelected(crate::memory::Hit),
     ReviseMemory(crate::memory::Revision),
     Clear,
+    ClearTasks,
     Skill(String, String, String),
     SavedSkill(crate::memory::skills::Request),
     LearnTask {
@@ -1936,6 +1937,23 @@ impl Harness {
                     "Local chat and task history cleared. Mnemosyne memories are separate.",
                 ))
             }
+            Action::ClearTasks => {
+                self.hard_stop();
+                self.abandon_delivery();
+                let p = self.data();
+                p.jobs.retain(|j| j.role == Role::Talk);
+                for item in &mut p.projects.plan.items {
+                    item.job = None;
+                }
+                self.job_workflows.clear();
+                self.task_board = None;
+                self.clear_task_readback();
+                self.store.save()?;
+                Ok(Reply::new(
+                    Card::Task,
+                    "Task history cleared. Chat history and Mnemosyne memories stay.",
+                ))
+            }
             Action::SavedSkill(call) => self.approved_skill(call),
             Action::LearnTask { id, run, lesson } => self.save_task_lesson(id, run, lesson),
             Action::MemoryBrief(source, goal) => self.approved_brief(source, goal),
@@ -2217,6 +2235,8 @@ impl Harness {
                 }
             }));
         }
+        let line = commands::polite(line);
+        let mut volume_changed = false;
         match line {
             "open settings" | "open app settings" | "settings" | "show settings"
             | "show preferences" | "preferences" | "change settings" => {
@@ -2308,11 +2328,48 @@ impl Harness {
                 self.data().speed = self.profile().speed.saturating_sub(10).max(70)
             }
             "normal speed" | "use normal speed" => self.data().speed = 100,
-            "turn the volume up" | "volume up" | "louder" => {
-                self.data().volume = (self.profile().volume + 10).min(100)
+            "turn the volume up"
+            | "turn up the volume"
+            | "turn volume up"
+            | "turn up volume"
+            | "turn your volume up"
+            | "turn up your volume"
+            | "raise the volume"
+            | "raise volume"
+            | "raise your volume"
+            | "increase the volume"
+            | "increase volume"
+            | "increase your volume"
+            | "volume up"
+            | "louder"
+            | "speak louder"
+            | "talk louder"
+            | "speak up"
+            | "turn it up" => {
+                self.data().volume = (self.profile().volume + 10).min(100);
+                volume_changed = true;
             }
-            "turn the volume down" | "volume down" | "quieter" => {
-                self.data().volume = self.profile().volume.saturating_sub(10)
+            "turn the volume down"
+            | "turn down the volume"
+            | "turn volume down"
+            | "turn down volume"
+            | "turn your volume down"
+            | "turn down your volume"
+            | "lower the volume"
+            | "lower volume"
+            | "lower your volume"
+            | "decrease the volume"
+            | "decrease volume"
+            | "decrease your volume"
+            | "volume down"
+            | "quieter"
+            | "speak quieter"
+            | "talk quieter"
+            | "softer"
+            | "speak softer"
+            | "turn it down" => {
+                self.data().volume = self.profile().volume.saturating_sub(10);
+                volume_changed = true;
             }
             "make the orb smaller" | "smaller orb" => {
                 self.data().size = self.profile().size.saturating_sub(20).max(140)
@@ -2385,6 +2442,7 @@ impl Harness {
                     let v = number(s.trim_end_matches(" percent").trim_end_matches('%'))
                         .ok_or("Say a volume from zero to one hundred")?;
                     self.data().volume = v.min(100) as u8;
+                    volume_changed = true;
                 } else if let Some(s) = suffix(
                     line,
                     &[
@@ -2472,7 +2530,7 @@ impl Harness {
         }
         self.store.save()?;
         let p = self.profile();
-        if line.contains("volume") || matches!(line, "quieter" | "louder") {
+        if volume_changed || line.contains("volume") || matches!(line, "quieter" | "louder") {
             return Ok(Some(Reply::new(
                 Card::Volume,
                 format!("Volume {} percent.", p.volume),
@@ -2501,10 +2559,29 @@ impl Harness {
     }
     fn records(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
         let card = |c, s: String| Some(Reply::new(c, s));
-        if line == "clear history" {
+        let plain = commands::polite(line);
+        if matches!(plain, "clear history" | "clear all history") {
             return Ok(Some(self.review(
                 Action::Clear,
                 "Stop tasks and clear local chat, recent projects, plans, task and terminal history in all folders? Project files and Mnemosyne memories stay.".into(),
+            )));
+        }
+        if matches!(
+            plain,
+            "clear tasks"
+                | "clear all tasks"
+                | "clear my tasks"
+                | "clear the tasks"
+                | "clear task history"
+                | "clear old tasks"
+                | "delete all tasks"
+                | "delete tasks"
+                | "remove all tasks"
+                | "remove tasks"
+        ) {
+            return Ok(Some(self.review(
+                Action::ClearTasks,
+                "Stop active tasks and clear task history in this workspace? Chat history, project files, and Mnemosyne memories stay.".into(),
             )));
         }
         if line == "show history" || line.starts_with("search history for ") {

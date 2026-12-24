@@ -565,3 +565,102 @@ fn unknown_approval_checkpoint_cannot_authorize_the_write() -> Result<()> {
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn video_regressions_volume_clear_tasks_bare_start_and_bounded_task_speech() -> Result<()> {
+    test(|h| {
+        // 1. Natural volume commands ("Turn down the volume", etc.) adjust volume directly.
+        let initial = h.profile().volume;
+        for (phrase, delta) in [
+            ("Turn down the volume.", -10i16),
+            ("Could you lower the volume please?", -10),
+            ("Turn up the volume.", 10),
+            ("Raise the volume.", 10),
+            ("Speak quieter.", -10),
+            ("Speak louder.", 10),
+        ] {
+            let expected = (h.profile().volume as i16 + delta).clamp(0, 100) as u8;
+            let r = h.hear(phrase);
+            assert_eq!(r.card, Card::Volume, "{phrase}: {r:?}");
+            assert_eq!(h.profile().volume, expected, "{phrase}");
+        }
+        assert_eq!(h.profile().volume, initial);
+        assert!(h.profile().jobs.is_empty());
+
+        // 2. Bare "Start a new task" asks for a goal instead of launching a broken agent job.
+        for phrase in [
+            "Start a new task.",
+            "Create a new task.",
+            "Start an agent.",
+        ] {
+            let r = h.hear(phrase);
+            assert_eq!(r.card, Card::Task, "{phrase}: {r:?}");
+            assert!(r.text.contains("What would you like"), "{phrase}: {r:?}");
+            assert!(h.profile().jobs.is_empty(), "{phrase}");
+        }
+
+        // 3. Task list with >4 jobs never spams historical evidence into speech,
+        //    only annotates the visible page in text, and clips speech on word boundaries.
+        let mut chat = Job::new(1, Role::Talk, "Hello.");
+        chat.status = Status::Finished;
+        h.data().jobs.push(chat);
+        h.data().history.push(Dialogue {
+            request: "Hello.".into(),
+            answer: "Hi!".into(),
+            ..Default::default()
+        });
+        for id in 2..=10u64 {
+            let mut job = Job::new(
+                id,
+                Role::Agent,
+                "Why did this task fail? Use the reason in its output.",
+            );
+            job.status = Status::Finished;
+            job.result = "The error indicates a missing Cargo.toml file in the specified directory, which is a common issue with the BurnOS environment.".into();
+            h.data().jobs.push(job);
+        }
+        h.data().next_id = 11;
+
+        for phrase in ["Show tasks.", "Show Tas.", "Show Tass."] {
+            let r = h.hear(phrase);
+            assert!(matches!(r.view, View::Tasks(_)), "{phrase}: {r:?}");
+            assert!(
+                !r.spoken.contains("evidence is"),
+                "spoken task board must not dump evidence lines: {}",
+                r.spoken
+            );
+            assert!(
+                r.spoken.contains("Task 10, Finished. Why did this task fail?")
+                    && !r.spoken.contains("Use the reas"),
+                "spoken task goal must end cleanly on sentence/word boundary: {}",
+                r.spoken
+            );
+            assert!(
+                r.text.contains("Task 10 evidence is not verified.")
+                    && !r.text.contains("Task 2 evidence is not verified."),
+                "text should only annotate the visible page: {}",
+                r.text
+            );
+        }
+
+        // 4. Single-task summary of ~220 chars fits on one page without an orphan Page 2.
+        let single = h.hear("Show task 10.");
+        assert!(
+            !matches!(single.view, View::Page { more: true, .. }),
+            "short task summary should not split an orphan page 2: {single:?}"
+        );
+
+        // 5. "Clear all tasks" requires approval, clears task history, and keeps chat history.
+        let review = h.hear("Clear all tasks.");
+        assert_eq!(review.card, Card::Approval, "{review:?}");
+        assert!(!matches!(review.view, View::Tasks(_)));
+        let words = h.pending.as_ref().unwrap().words.clone();
+        let cleared = h.hear(&words);
+        assert_eq!(cleared.card, Card::Task, "{cleared:?}");
+        assert!(cleared.text.contains("Task history cleared"), "{cleared:?}");
+        assert_eq!(h.profile().history.len(), 1);
+        assert!(h.profile().jobs.iter().all(|j| j.role == Role::Talk));
+        assert_eq!(h.hear("Show tasks.").text, "There are no tasks yet.");
+        Ok(())
+    })
+}

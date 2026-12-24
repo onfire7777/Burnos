@@ -63,11 +63,82 @@ fn dispatch(request: Request, cancel: &AtomicBool) -> Result<Outcome> {
     return windows::run(request, cancel);
 }
 
-fn name(s: &str) -> String {
+pub(crate) fn name(s: &str) -> String {
     normal(s)
         .chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '.' | '‐' | '‑'))
         .collect()
+}
+
+/// Fold unambiguous English spelling equivalences for speech recognition
+/// (for example "Groc Bot" <-> "Grok Bot"). Used only for exact full-name
+/// phonetic matches when unique across installed apps.
+fn phonetic(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let mapped = match (b, next) {
+            (b'c', Some(b'k')) => {
+                i += 2;
+                b'k'
+            }
+            (b'p', Some(b'h')) => {
+                i += 2;
+                b'f'
+            }
+            (b'c', Some(b'e' | b'i' | b'y')) => {
+                i += 1;
+                b's'
+            }
+            (b'c', _) => {
+                i += 1;
+                b'k'
+            }
+            (b'q', _) => {
+                i += 1;
+                b'k'
+            }
+            _ => {
+                i += 1;
+                b
+            }
+        };
+        if out.as_bytes().last().copied() != Some(mapped) {
+            out.push(mapped as char);
+        }
+    }
+    out
+}
+
+fn edit_distance_at_most_one(a: &str, b: &str) -> bool {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.len().abs_diff(b.len()) > 1 {
+        return false;
+    }
+    let (mut i, mut j, mut edits) = (0, 0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else {
+            edits += 1;
+            if edits > 1 {
+                return false;
+            }
+            if a.len() > b.len() {
+                i += 1;
+            } else if b.len() > a.len() {
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    edits + (a.len() - i) + (b.len() - j) <= 1
 }
 
 fn alias(key: &str) -> Option<&'static str> {
@@ -150,6 +221,18 @@ pub(crate) fn resolve<T>(
         {
             exact = lookup(known)?;
         }
+        if exact.is_none() && !matches!(request, Request::Select(_)) && requested.len() >= 4 {
+            let wanted_sound = phonetic(&requested);
+            let mut sound_matches = list
+                .iter()
+                .enumerate()
+                .filter(|(_, (app, _))| phonetic(&name(&app.label)) == wanted_sound);
+            if let Some((first, _)) = sound_matches.next()
+                && sound_matches.next().is_none()
+            {
+                exact = Some(first);
+            }
+        }
     }
     if cancel.load(Ordering::Acquire) {
         return Err("Cancelled.".into());
@@ -159,11 +242,24 @@ pub(crate) fn resolve<T>(
         let activated = launch(target)?;
         return Ok(Outcome::Opened(app.label, activated));
     }
-    let choices = list
-        .into_iter()
+    let mut choices = list
+        .iter()
         .map(|(app, _)| app)
         .filter(|app| name(&app.label).contains(&requested))
+        .cloned()
         .collect::<Vec<_>>();
+    if choices.is_empty() && requested.len() >= 5 {
+        let wanted_sound = phonetic(&requested);
+        choices = list
+            .into_iter()
+            .map(|(app, _)| app)
+            .filter(|app| {
+                let candidate = name(&app.label);
+                phonetic(&candidate) == wanted_sound
+                    || edit_distance_at_most_one(&candidate, &requested)
+            })
+            .collect();
+    }
     if choices.is_empty() {
         return Err("I couldn't find that installed app. Try another name.".into());
     }

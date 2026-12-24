@@ -6,7 +6,79 @@ use crate::{
     web::{Engine, Site},
 };
 
+pub(super) fn strip_search_fillers(query: &str) -> &str {
+    let mut s = query.trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let next = ["uh", "um", "uhm", "er", "erm"]
+            .into_iter()
+            .find_map(|filler| {
+                let rest = lower.strip_prefix(filler)?;
+                let sep = rest.chars().next()?;
+                if sep.is_whitespace() || matches!(sep, ',' | '.' | '-' | '—') {
+                    let tail = s[filler.len()..]
+                        .trim_start_matches(|c: char| {
+                            c.is_whitespace() || matches!(c, ',' | '.' | '-' | '—')
+                        });
+                    (!tail.is_empty()).then_some(tail)
+                } else {
+                    None
+                }
+            });
+        match next {
+            Some(tail) => s = tail,
+            None => return s,
+        }
+    }
+}
+
+pub(super) fn explicit_engine(line: &str) -> Option<Engine> {
+    if let Some(tail) = suffix(line, &["open ", "go to ", "visit "])
+        && let Some((service, _)) = tail.split_once(" and ").or_else(|| tail.split_once(" then "))
+        && let Some(engine) = Engine::named(service.trim())
+    {
+        return Some(engine);
+    }
+    if let Some((_, service)) = line.rsplit_once(" on ")
+        && let Some(engine) = Engine::named(service.trim())
+    {
+        return Some(engine);
+    }
+    None
+}
+
 fn query(line: &str, default: Engine) -> Option<(Engine, &str)> {
+    if let Some(tail) = suffix(line, &["open ", "go to ", "visit "])
+        && let Some((service, q)) = [
+            " and search the web for ",
+            " and search online for ",
+            " and search the internet for ",
+            " and search for ",
+            " and look for ",
+            " and look up ",
+            " then search the web for ",
+            " then search online for ",
+            " then search the internet for ",
+            " then search for ",
+            " then look for ",
+            " then look up ",
+        ]
+        .into_iter()
+        .find_map(|sep| tail.split_once(sep))
+    {
+        return Some((Engine::named(service)?, q));
+    }
+    if let Some(tail) = suffix(
+        line,
+        &[
+            "search the web on ",
+            "search online on ",
+            "search the internet on ",
+        ],
+    ) && let Some((service, q)) = tail.split_once(" for ")
+    {
+        return Some((Engine::named(service)?, q));
+    }
     if let Some(q) = suffix(
         line,
         &[
@@ -31,14 +103,6 @@ fn query(line: &str, default: Engine) -> Option<(Engine, &str)> {
         if let Some((service, q)) = tail.split_once(" for ") {
             return Some((Engine::named(service)?, q));
         }
-    }
-    if let Some(tail) = suffix(line, &["open ", "go to ", "visit "])
-        && let Some((service, q)) = tail
-            .split_once(" and search for ")
-            .or_else(|| tail.split_once(" and look for "))
-            .or_else(|| tail.split_once(" then search for "))
-    {
-        return Some((Engine::named(service)?, q));
     }
     if let Some(tail) = suffix(line, &["look up ", "search for ", "find "])
         && let Some((q, service)) = tail.rsplit_once(" on ")
@@ -142,7 +206,8 @@ impl Harness {
                 "Open your spoken searches on {} directly in the browser from now on? This replaces your previous quick search setting.", engine.name()))));
         }
         let site = if let Some((engine, q)) = query(line, pref.engine) {
-            Site::search(engine, &recall::spoken_tail(raw, q), pref.quick)?
+            let tail = recall::spoken_tail(raw, q);
+            Site::search(engine, strip_search_fillers(&tail), pref.quick)?
         } else if let Some(name) = suffix(
             line,
             &[
@@ -234,6 +299,24 @@ mod tests {
         h.hear("turn off quick searches");
         assert_eq!(h.hear("Search the web for snow.").card, Card::Approval);
         h.hear("cancel");
+        let r = h.hear("Go to Google and search the web for uh the color black.");
+        assert_eq!(r.card, Card::Approval, "{}", r.text);
+        assert!(
+            r.text.contains("Search Google") && r.text.contains("“the color black”"),
+            "{}",
+            r.text
+        );
+        assert!(
+            approve(&mut h).contains("www.google.com/search?q=the%20color%20black"),
+            "explicit Google search should not fall back to DuckDuckGo or keep 'uh'"
+        );
+        let r = h.hear("Search the web on Bing for um, Rust tutorials.");
+        assert_eq!(r.card, Card::Approval, "{}", r.text);
+        assert!(
+            approve(&mut h).contains("www.bing.com/search?q=Rust%20tutorials"),
+            "explicit Bing search should strip leading filler"
+        );
+        assert_eq!(strip_search_fillers("uh"), "uh");
         for name in [
             "https://someone@example.com",
             "127.0.0.1",

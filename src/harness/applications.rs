@@ -211,7 +211,12 @@ impl Harness {
                 if let Ok(Outcome::Choices(items)) =
                     launcher(AppRequest::Find(String::new()), &AtomicBool::new(false))
                 {
-                    let _ = tx.send(items.into_iter().map(|item| normal(&item.label)).collect());
+                    let mut names = std::collections::BTreeSet::new();
+                    for item in items {
+                        names.insert(normal(&item.label));
+                        names.insert(crate::platform::applications::name(&item.label));
+                    }
+                    let _ = tx.send(names);
                 }
             })
             .is_ok()
@@ -250,7 +255,13 @@ impl Harness {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        let known = |name: &str| self.applications.names.contains(name);
+        let known = |name: &str| {
+            self.applications.names.contains(name)
+                || self
+                    .applications
+                    .names
+                    .contains(&crate::platform::applications::name(name))
+        };
         if matches!(
             plain,
             "show apps"
@@ -539,6 +550,7 @@ mod tests {
         let list = [
             "Discord",
             "Discord Beta",
+            "Grok Bot",
             "Notes",
             "Maps",
             "Spotify",
@@ -556,7 +568,7 @@ mod tests {
         })
         .collect();
         resolve(request, list, stop, |target| {
-            assert!(matches!(target, "Discord" | "Visual Studio Code"));
+            assert!(matches!(target, "Discord" | "Grok Bot" | "Visual Studio Code"));
             Ok(Some(Running::inspection_only(42)))
         })
     }
@@ -809,6 +821,9 @@ mod tests {
             hear(&mut h, "Open VS Code").spoken,
             "Opening Visual Studio Code."
         );
+        assert_eq!(hear(&mut h, "Open Groc Bot.").spoken, "Opening Grok Bot.");
+        assert_eq!(hear(&mut h, "Open GrokBot.").spoken, "Opening Grok Bot.");
+        assert!(matches!(hear(&mut h, "Open Spotfy").view, View::Apps(_)));
         assert_eq!(hear(&mut h, "Show apps").card, Card::Desktop);
         assert_eq!(hear(&mut h, "More apps").card, Card::Error);
         assert_eq!(hear(&mut h, "Open app six").card, Card::Error);

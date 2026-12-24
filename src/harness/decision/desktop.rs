@@ -97,11 +97,9 @@ impl Harness {
                 let site = if p.intent == I::SearchWeb {
                     // A guessed search is reviewed even when the speaker has
                     // enabled quick search for precisely specified queries.
-                    Site::search(
-                        self.profile().web.engine,
-                        target.trim_start_matches("for "),
-                        None,
-                    )?
+                    let engine = browser::explicit_engine(line).unwrap_or(self.profile().web.engine);
+                    let q = browser::strip_search_fillers(target.trim_start_matches("for "));
+                    Site::search(engine, q, None)?
                 } else {
                     let Some(site) = Site::home(&normal(target), true)? else {
                         return Ok(None);

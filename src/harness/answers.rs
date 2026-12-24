@@ -86,9 +86,47 @@ pub(super) fn accessibility_status() -> Reply {
             "macOS allows this copy of BurnOS to use Accessibility.",
         )
     } else {
-        Reply::error(crate::platform::ax::AxError::PermissionDenied {
-            message: String::new(),
-        })
+        Reply::error(format!(
+            "{} Say “open accessibility settings” to prompt macOS.",
+            crate::platform::ax::AxError::PermissionDenied {
+                message: String::new(),
+            }
+        ))
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(label) = client_location(
+            &exe,
+            std::env::var_os("HOME")
+                .as_deref()
+                .map(std::path::Path::new),
+        )
+    {
+        r.text.push('\n');
+        r.text.push_str(&label);
+    }
+    r
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn request_accessibility() -> Reply {
+    let mut r = if crate::platform::ax::trusted() {
+        Reply::new(
+            Card::Settings,
+            "macOS already allows this copy of BurnOS to use Accessibility.",
+        )
+    } else if crate::platform::ax::request_access() {
+        Reply::new(
+            Card::Settings,
+            "macOS allows this copy of BurnOS to use Accessibility.",
+        )
+    } else {
+        let opened = crate::platform::ax::open_accessibility_settings().is_ok();
+        let message = if opened {
+            "I asked macOS for Accessibility permission and opened Privacy & Security, Accessibility. Turn on BurnOS there, then say “check accessibility”."
+        } else {
+            "I asked macOS for Accessibility permission. Open System Settings, go to Privacy & Security, Accessibility, and turn on BurnOS."
+        };
+        Reply::new(Card::Settings, message)
     };
     if let Ok(exe) = std::env::current_exe()
         && let Some(label) = client_location(

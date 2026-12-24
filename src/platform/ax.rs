@@ -26,7 +26,7 @@ mod grid;
 mod live;
 mod selection;
 pub use backend::Native;
-pub use live::{LiveAxProvider, LiveElement, trusted};
+pub use live::{LiveAxProvider, LiveElement, open_accessibility_settings, request_access, trusted};
 fn protected(role: &str, subrole: &str) -> bool {
     [role, subrole].iter().any(|value| {
         let name = value.to_ascii_lowercase();

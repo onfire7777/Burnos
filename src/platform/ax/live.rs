@@ -27,6 +27,8 @@ unsafe extern "C" {
     fn AXValueGetType(value: Ref) -> u32;
     fn AXValueGetValue(value: Ref, kind: u32, result: *mut c_void) -> u8;
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: Ref) -> u8;
+    static kAXTrustedCheckOptionPrompt: Ref;
     fn AXUIElementCreateSystemWide() -> Ref;
     fn AXUIElementSetMessagingTimeout(node: Ref, timeout: f32) -> i32;
     fn AXUIElementCopyAttributeValue(node: Ref, key: Ref, value: *mut Ref) -> i32;
@@ -43,6 +45,16 @@ unsafe extern "C" {
     fn CFNumberIsFloatType(obj: Ref) -> u8;
     fn CFNumberGetValue(obj: Ref, kind: isize, out: *mut c_void) -> u8;
     fn CFArrayCreate(allocator: Ref, values: *const Ref, count: isize, callbacks: Ref) -> Ref;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFDictionaryCreate(
+        allocator: Ref,
+        keys: *const Ref,
+        values: *const Ref,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> Ref;
     static kCFNull: Ref;
     static kCFBooleanFalse: Ref;
     static kCFBooleanTrue: Ref;
@@ -225,6 +237,53 @@ impl Drop for Owned {
 pub fn trusted() -> bool {
     // SAFETY: no arguments and no permission prompt.
     unsafe { AXIsProcessTrusted() != 0 }
+}
+
+/// Prompt macOS once to register or request Accessibility permission for this
+/// running copy. Only invoke on an explicit user command.
+pub fn request_access() -> bool {
+    // SAFETY: framework constants and +1 CFDictionary released on drop.
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let Ok(opts) = Owned::new(CFDictionaryCreate(
+            null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            &raw const kCFTypeDictionaryKeyCallBacks,
+            &raw const kCFTypeDictionaryValueCallBacks,
+        )) else {
+            return trusted();
+        };
+        AXIsProcessTrustedWithOptions(opts.0) != 0
+    }
+}
+
+/// Open macOS System Settings directly to Privacy & Security → Accessibility.
+pub fn open_accessibility_settings() -> crate::Result<()> {
+    use objc2::{
+        class, msg_send,
+        rc::{Retained, autoreleasepool},
+        runtime::{AnyObject, Bool},
+    };
+    use objc2_foundation::NSURL;
+    const PANE: &str =
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+    autoreleasepool(|_| {
+        let url = NSURL::URLWithString(&NSString::from_str(PANE))
+            .ok_or("Invalid Accessibility settings URL.")?;
+        // SAFETY: Public AppKit URL open for Apple's System Settings pane.
+        let accepted: Bool = unsafe {
+            let workspace: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+            msg_send![&*workspace, openURL:&*url]
+        };
+        if accepted.as_bool() {
+            Ok(())
+        } else {
+            Err("Could not open System Settings Accessibility.".into())
+        }
+    })
 }
 
 /// A retained, type-checked AXUIElement. Deliberately thread-local.

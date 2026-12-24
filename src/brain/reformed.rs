@@ -94,6 +94,28 @@ pub(super) fn parse(raw: &str) -> Result<Tool> {
         }
         "delegate_task" => "delegate",
         "create_folder" => "mkdir",
+        "todo_list" => "todo",
+        "tool_search" => {
+            body.entry("action")
+                .or_insert_with(|| Value::String("search".into()));
+            "tool_catalog"
+        }
+        "tool_describe" => {
+            body.entry("action")
+                .or_insert_with(|| Value::String("describe".into()));
+            "tool_catalog"
+        }
+        "skills_list" => {
+            body.entry("action")
+                .or_insert_with(|| Value::String("skills".into()));
+            "tool_catalog"
+        }
+        "open_application" | "launch_app" => "open_app",
+        "read_document" => "office_read",
+        "search_documents" => "office_search",
+        "edit_document" => "office_edit",
+        "pdf_extract" => "pdf_sources",
+        "vision_ocr" => "ocr",
         other => other,
     };
     if body
@@ -143,6 +165,50 @@ mod tests {
             parse(r#"{"name":"terminal","arguments":{"command":"ls"}}"#)?,
             Tool::Terminal { .. }
         ));
+        assert_eq!(
+            parse(r#"{"name":"tool_search","arguments":{"query":"pdf"}}"#)?,
+            Tool::ToolCatalog {
+                action: "search".into(),
+                query: Some("pdf".into()),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"skills_list","arguments":{}}"#)?,
+            Tool::ToolCatalog {
+                action: "skills".into(),
+                query: None,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"read_document","arguments":{"path":"notes.md"}}"#)?,
+            Tool::OfficeRead {
+                path: "notes.md".into(),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"search_documents","arguments":{"query":"budget"}}"#)?,
+            Tool::OfficeSearch {
+                query: "budget".into(),
+                path: None,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"launch_app","arguments":{"app":"Calculator"}}"#)?,
+            Tool::OpenApp {
+                app: "Calculator".into(),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"web_search","arguments":{"query":"rust audio","engine":"google"}}"#)?,
+            Tool::WebSearch {
+                query: "rust audio".into(),
+                engine: Some("google".into()),
+            }
+        );
+        assert!(
+            parse(r#"{"name":"edit_document","arguments":"{\"path\":\"a.md\",\"old\":\"x\",\"new\":\"y\","}"#)
+                .is_err()
+        );
         assert!(!stop_after_failures(1, true));
         assert!(stop_after_failures(2, true));
         assert!(!stop_after_failures(2, false));

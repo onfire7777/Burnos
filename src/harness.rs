@@ -158,6 +158,10 @@ enum Action {
     ReviseMemory(crate::memory::Revision),
     Clear,
     ClearTasks,
+    OfficeEdit(Arc<crate::office::PreparedEdit>),
+    VoiceSetting(String, Option<String>),
+    ReadClipboard,
+    Continuity(String),
     Skill(String, String, String),
     SavedSkill(crate::memory::skills::Request),
     LearnTask {
@@ -367,9 +371,27 @@ const APP_TOOLS: &[(&str, &str)] = &[
         r#"{"tool":"browser_navigate","url":"https://example.org/"}"#,
     ),
     (
+        "web_search",
+        r#"{"tool":"web_search","query":"rust audio crates","engine":"google"}"#,
+    ),
+    (
         "web_extract",
         r#"{"tool":"web_extract","url":"https://example.org/","include_links":true}"#,
     ),
+    ("open_app", r#"{"tool":"open_app","app":"Calculator"}"#),
+    ("office_read", r#"{"tool":"office_read","path":"report.docx"}"#),
+    ("office_search", r#"{"tool":"office_search","query":"budget"}"#),
+    (
+        "office_edit",
+        r#"{"tool":"office_edit","path":"report.docx","old":"Q3","new":"Q4"}"#,
+    ),
+    ("pdf_sources", r#"{"tool":"pdf_sources","path":"handbook.pdf"}"#),
+    ("ocr", r#"{"tool":"ocr","path":"diagram.png"}"#),
+    ("tool_catalog", r#"{"tool":"tool_catalog","action":"tools"}"#),
+    ("settings", r#"{"tool":"settings","action":"volume_down"}"#),
+    ("tasks", r#"{"tool":"tasks","action":"clear"}"#),
+    ("clipboard", r#"{"tool":"clipboard"}"#),
+    ("continuity", r#"{"tool":"continuity","command":"show jobs"}"#),
     ("delegate", r#"{"tool":"delegate","goal":"count files"}"#),
     ("remember", r#"{"tool":"remember","text":"a preference"}"#),
     ("mkdir", r#"{"tool":"mkdir","name":"Drafts"}"#),
@@ -473,6 +495,19 @@ fn registry_discover(registry: &crate::registry::Registry, utterance: &str) -> S
         crate::registry::DiscoveryOutcome::Ambiguous { prompt, .. } => prompt.spoken_prompt,
         crate::registry::DiscoveryOutcome::Negated { spoken_message, .. }
         | crate::registry::DiscoveryOutcome::NoMatch { spoken_message, .. } => spoken_message,
+    }
+}
+
+pub(crate) fn tool_catalog_query(action: &str, query: Option<&str>) -> String {
+    let registry = registered_app_tools();
+    match action.trim().to_ascii_lowercase().as_str() {
+        "all" => registry_catalog(&registry, crate::registry::ListQuery::all()),
+        "skills" => registry_catalog(&registry, crate::registry::ListQuery::skills()),
+        "describe" => registry_describe(&registry, query.unwrap_or_default().trim()),
+        "search" | "find" | "discover" => {
+            registry_discover(&registry, query.unwrap_or_default().trim())
+        }
+        _ => registry_catalog(&registry, crate::registry::ListQuery::tools()),
     }
 }
 
@@ -1739,6 +1774,137 @@ impl Harness {
                 Ok((Action::Edit(edit), msg))
             }
             Tool::Todo(request) => self.propose_todo(request),
+            Tool::WebSearch { query, engine } => {
+                let target_engine = match engine.as_deref().map(normal) {
+                    Some(name) if !name.is_empty() => crate::web::Engine::named(&name)
+                        .ok_or("Choose a supported search engine such as Google or DuckDuckGo.")?,
+                    _ => self.profile().web.engine,
+                };
+                let cleaned = browser::strip_search_fillers(&query);
+                let site = crate::web::Site::search(target_engine, cleaned, None)?;
+                let summary = site
+                    .review()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Open {} in your browser?", site.url()));
+                Ok((Action::Visit(site), summary))
+            }
+            Tool::OpenApp { app } => {
+                let name = normal(&app);
+                applications::valid_name(&name)?;
+                let review = format!("Open {app}?");
+                Ok((Action::FocusApp(name, None), review))
+            }
+            Tool::OfficeEdit { path, old, new } => {
+                let rel = Path::new(&path);
+                if rel.is_absolute()
+                    || rel
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || !office_extension(&path)
+                    || old.trim().is_empty()
+                {
+                    return Err("Specify a workspace document and text to replace.".into());
+                }
+                let registry = crate::office::OfficeRegistry::with_builtins();
+                let doc = registry
+                    .read_file(&self.workspace, rel, &crate::office::ReadOptions::default())
+                    .map_err(|e| office_edit_error(&e))?;
+                let needle = old.to_lowercase();
+                let hits: Vec<_> = doc
+                    .text_units()
+                    .into_iter()
+                    .filter(|u| u.text.to_lowercase().contains(&needle))
+                    .collect();
+                if hits.is_empty() {
+                    return Err(format!("I couldn't find {old} in that document.").into());
+                }
+                if hits.len() > 1 {
+                    return Err("That text appears more than once. Name a smaller passage.".into());
+                }
+                let unit = &hits[0];
+                let actual = if unit.text.contains(&old) {
+                    old.clone()
+                } else {
+                    let lower = unit.text.to_lowercase();
+                    let start = lower
+                        .find(&needle)
+                        .ok_or("I couldn't find that text in the document.")?;
+                    let end = start.saturating_add(old.len());
+                    if unit.text.is_char_boundary(start) && unit.text.is_char_boundary(end) {
+                        unit.text[start..end].to_string()
+                    } else {
+                        old.clone()
+                    }
+                };
+                let batch = crate::office::EditBatch::single(
+                    crate::office::EditOperation::ReplaceSubstring {
+                        anchor: unit.anchor.clone(),
+                        old_text: actual,
+                        new_text: new,
+                    },
+                );
+                let prepared = registry
+                    .propose_edit(&self.workspace, rel, &batch)
+                    .map_err(|e| office_edit_error(&e))?;
+                let summary = if prepared.changes.is_empty() {
+                    prepared.spoken_summary.clone()
+                } else {
+                    prepared
+                        .changes
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "Update {path}: replace “{}” with “{}”?",
+                                clip(c.before.trim(), 64),
+                                clip(c.after.trim(), 64)
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                Ok((Action::OfficeEdit(Arc::new(prepared)), summary))
+            }
+            Tool::Settings { action, value } => {
+                let kind = action.trim().to_ascii_lowercase();
+                let summary = match (kind.as_str(), value.as_deref()) {
+                    ("volume_up", _) => "Turn BurnOS volume up?".into(),
+                    ("volume_down", _) => "Turn BurnOS volume down?".into(),
+                    ("set_volume", Some(v)) => format!("Set BurnOS volume to {v} percent?"),
+                    ("speed_up", _) => "Increase BurnOS speech speed?".into(),
+                    ("speed_down", _) => "Decrease BurnOS speech speed?".into(),
+                    ("set_speed", Some(v)) => format!("Set BurnOS speech speed to {v} percent?"),
+                    ("orb_smaller", _) => "Make the BurnOS orb smaller?".into(),
+                    ("orb_larger", _) => "Make the BurnOS orb larger?".into(),
+                    ("open", _) => "Open BurnOS voice settings?".into(),
+                    ("voices", _) => "Show available BurnOS voices?".into(),
+                    ("mute", _) => "Mute BurnOS?".into(),
+                    ("unmute", _) => "Unmute BurnOS?".into(),
+                    _ => return Err("Unsupported setting change.".into()),
+                };
+                Ok((Action::VoiceSetting(kind, value), summary))
+            }
+            Tool::Tasks { action } => match action.trim().to_ascii_lowercase().as_str() {
+                "clear" => Ok((
+                    Action::ClearTasks,
+                    "Stop active tasks and clear task history in this workspace? Chat history, project files, and Mnemosyne memories stay.".into(),
+                )),
+                "list" | "status" => Ok((
+                    Action::VoiceSetting(format!("tasks_{}", action.trim().to_ascii_lowercase()), None),
+                    "Show your BurnOS tasks?".into(),
+                )),
+                _ => Err("Unsupported task operation.".into()),
+            },
+            Tool::Clipboard {} => Ok((
+                Action::ReadClipboard,
+                "Read recent non-protected clipboard entries?".into(),
+            )),
+            Tool::Continuity { command } => {
+                if crate::continuity::assistant::parse_command(&command, None).is_none() {
+                    return Err("Unsupported durable job command.".into());
+                }
+                let summary = format!("Run durable job command “{}”?", clip(command.trim(), 96));
+                Ok((Action::Continuity(command), summary))
+            }
             Tool::Desktop { action } => self.propose_native_command(&action),
             Tool::Delegate { goal } if !child && !goal.trim().is_empty() && goal.len() <= 512 => {
                 let msg = format!("Start a subagent to {goal}?");
@@ -1954,6 +2120,86 @@ impl Harness {
                     "Task history cleared. Chat history and Mnemosyne memories stay.",
                 ))
             }
+            Action::OfficeEdit(prepared) => {
+                self.projects.check()?;
+                let registry = crate::office::OfficeRegistry::with_builtins();
+                match registry.apply_edit(
+                    &self.workspace,
+                    &prepared,
+                    &crate::office::ApplyOptions { output_path: None },
+                ) {
+                    Ok(receipt) => Ok(Reply::new(
+                        Card::Note,
+                        format!(
+                            "Applied the edit to {}.",
+                            receipt
+                                .written_path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("the document")
+                        ),
+                    )),
+                    Err(error) if error.code == crate::office::ErrorCode::StaleDocument => {
+                        Err("The document changed, and the original was not replaced.".into())
+                    }
+                    Err(error) => Err(office_edit_error(&error).into()),
+                }
+            }
+            Action::VoiceSetting(kind, value) => match kind.as_str() {
+                "volume_up" => self
+                    .settings("turn up the volume")?
+                    .ok_or("Could not update volume.".into()),
+                "volume_down" => self
+                    .settings("turn down the volume")?
+                    .ok_or("Could not update volume.".into()),
+                "set_volume" => {
+                    let v = value.as_deref().unwrap_or_default();
+                    self.settings(&format!("set volume to {v}"))?
+                        .ok_or("Could not update volume.".into())
+                }
+                "speed_up" => self
+                    .settings("speak faster")?
+                    .ok_or("Could not update speed.".into()),
+                "speed_down" => self
+                    .settings("speak slower")?
+                    .ok_or("Could not update speed.".into()),
+                "set_speed" => {
+                    let v = value.as_deref().unwrap_or_default();
+                    self.settings(&format!("set speed to {v}"))?
+                        .ok_or("Could not update speed.".into())
+                }
+                "orb_smaller" => self
+                    .settings("make the orb smaller")?
+                    .ok_or("Could not update orb size.".into()),
+                "orb_larger" => self
+                    .settings("make the orb larger")?
+                    .ok_or("Could not update orb size.".into()),
+                "open" => self
+                    .settings("open settings")?
+                    .ok_or("Could not open settings.".into()),
+                "voices" => self
+                    .settings("show voices")?
+                    .ok_or("Could not show voices.".into()),
+                "mute" => {
+                    self.dictating = false;
+                    self.muted = false;
+                    Ok(self.toggle())
+                }
+                "unmute" => {
+                    self.muted = true;
+                    self.awake = true;
+                    Ok(self.toggle())
+                }
+                "tasks_list" => self.open_tasks(false, false, None),
+                "tasks_status" => self.open_tasks(false, true, None),
+                _ => Err("Unsupported setting action.".into()),
+            },
+            Action::ReadClipboard => Ok(self
+                .clipboard_history_command("what did i copy earlier")
+                .unwrap_or_else(|| Reply::new(Card::Voice, "Your clipboard history is empty."))),
+            Action::Continuity(command) => self
+                .continuity_command(&command)
+                .ok_or("Job continuity isn't available right now.".into()),
             Action::SavedSkill(call) => self.approved_skill(call),
             Action::LearnTask { id, run, lesson } => self.save_task_lesson(id, run, lesson),
             Action::MemoryBrief(source, goal) => self.approved_brief(source, goal),
@@ -3792,6 +4038,22 @@ impl Harness {
         ) {
             return Ok(answers::accessibility_status());
         }
+        #[cfg(target_os = "macos")]
+        if matches!(
+            commands::polite(line),
+            "open accessibility settings"
+                | "open accessibility"
+                | "accessibility settings"
+                | "request accessibility"
+                | "request accessibility permission"
+                | "enable accessibility"
+                | "grant accessibility"
+                | "fix accessibility"
+                | "fix accessibility permission"
+                | "fix accessibility permissions"
+        ) {
+            return Ok(answers::request_accessibility());
+        }
         if let Some(r) = self.settings(line)? {
             return Ok(r);
         }
@@ -4148,7 +4410,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn ledger_listing_uses_orchestration_behind_existing_jobs() {
         run(|h, _| {
             h.awake = true;
@@ -4235,6 +4496,7 @@ mod tests {
         });
     }
 
+    #[test]
     fn spoken_pdf_sources_use_the_pdf_adapter() {
         run(|h, _| {
             h.awake = true;
@@ -4260,9 +4522,17 @@ mod tests {
             assert!(catalog.text.contains("read"), "{}", catalog.text);
             assert!(catalog.text.contains("terminal"), "{}", catalog.text);
             let tools = h.hear("list tools");
-            assert!(tools.text.contains("read"), "{}", tools.text);
-            assert!(tools.text.contains("write"), "{}", tools.text);
-            assert!(tools.text.contains("delegate"), "{}", tools.text);
+            let mut all_tools = tools.text.clone();
+            if matches!(tools.view, View::Page { more: true, .. }) {
+                all_tools.push_str(&h.hear("read more").text);
+            }
+            assert!(all_tools.contains("read"), "{all_tools}");
+            assert!(all_tools.contains("write"), "{all_tools}");
+            assert!(all_tools.contains("delegate"), "{all_tools}");
+            assert!(all_tools.contains("office read"), "{all_tools}");
+            assert!(all_tools.contains("web search"), "{all_tools}");
+            assert!(all_tools.contains("open app"), "{all_tools}");
+            assert!(all_tools.contains("pdf sources"), "{all_tools}");
             let described = h.hear("describe tool read");
             assert!(described.text.to_lowercase().contains("read"), "{}", described.text);
             let skill_dir = h.store.dir.join("skills").join("daily-notes");
@@ -5779,6 +6049,118 @@ mod tests {
             assert!(quiet.spoken.is_empty());
             assert!(h.has_pending());
             assert_eq!(h.pending.as_ref().unwrap().words, words);
+        });
+    }
+
+    #[test]
+    fn dynamic_hermes_tools_execute_read_only_and_gate_side_effects() {
+        run(|h, _| {
+            h.awake = true;
+            let stop = Arc::new(AtomicBool::new(false));
+            fs::write(
+                h.workspace.join("brief.md"),
+                "# Project Brief\nQuarter Q3 status is green.\n",
+            )
+            .unwrap();
+            fs::copy(
+                "tests/fixtures/office/pdf/handbook.pdf",
+                h.workspace.join("handbook.pdf"),
+            )
+            .unwrap();
+
+            // Read-only Hermes tools run directly inside the workspace sandbox.
+            let read_out = brain::Tool::OfficeRead {
+                path: "brief.md".into(),
+            }
+            .run(&h.workspace, &h.workspace, &stop)
+            .unwrap();
+            assert!(read_out.contains("Quarter Q3"), "{read_out}");
+
+            let search_out = brain::Tool::OfficeSearch {
+                query: "Quarter Q3".into(),
+                path: None,
+            }
+            .run(&h.workspace, &h.workspace, &stop)
+            .unwrap();
+            assert!(search_out.contains("brief.md"), "{search_out}");
+
+            let pdf_out = brain::Tool::PdfSources {
+                path: "handbook.pdf".into(),
+            }
+            .run(&h.workspace, &h.workspace, &stop)
+            .unwrap();
+            assert!(!pdf_out.is_empty(), "{pdf_out}");
+
+            let cat_out = brain::Tool::ToolCatalog {
+                action: "describe".into(),
+                query: Some("office_read".into()),
+            }
+            .run(&h.workspace, &h.workspace, &stop)
+            .unwrap();
+            assert!(cat_out.to_lowercase().contains("office"), "{cat_out}");
+
+            // Side-effecting Hermes tools propose reviewable actions and apply on approval.
+            let review = model_review(
+                h,
+                r#"{"tool":"office_edit","path":"brief.md","old":"Quarter Q3","new":"Quarter Q4"}"#,
+            )
+            .unwrap();
+            assert_eq!(review.card, Card::Approval);
+            let words = h.pending.as_ref().unwrap().words.clone();
+            let applied = h.hear(&words);
+            assert!(applied.text.contains("brief.md"), "{}", applied.text);
+            assert!(
+                fs::read_to_string(h.workspace.join("brief.md"))
+                    .unwrap()
+                    .contains("Quarter Q4")
+            );
+
+            let search_review = model_review(
+                h,
+                r#"{"tool":"web_search","query":"meadow flowers","engine":"google"}"#,
+            )
+            .unwrap();
+            assert_eq!(search_review.card, Card::Approval);
+            assert!(
+                search_review.text.contains("Google")
+                    && search_review.text.contains("meadow flowers"),
+                "{}",
+                search_review.text
+            );
+            h.hear("cancel");
+
+            let setting_review = model_review(
+                h,
+                r#"{"tool":"settings","action":"volume_down"}"#,
+            )
+            .unwrap();
+            assert_eq!(setting_review.card, Card::Approval);
+            let before = h.data().volume;
+            let words = h.pending.as_ref().unwrap().words.clone();
+            let _ = h.hear(&words);
+            assert!(h.data().volume < before);
+
+            h.data().jobs.push(Job::new(99, Role::Agent, "inspect meadow notes"));
+            let clear_review = model_review(h, r#"{"tool":"tasks","action":"clear"}"#).unwrap();
+            assert_eq!(clear_review.card, Card::Approval);
+            let words = h.pending.as_ref().unwrap().words.clone();
+            let cleared = h.hear(&words);
+            assert!(
+                cleared.text.to_ascii_lowercase().contains("cleared"),
+                "{}",
+                cleared.text
+            );
+            assert!(h.profile().jobs.is_empty());
+
+            let job_review = model_review(
+                h,
+                r#"{"tool":"continuity","command":"start a job to count files"}"#,
+            )
+            .unwrap();
+            assert_eq!(job_review.card, Card::Approval);
+            let words = h.pending.as_ref().unwrap().words.clone();
+            let started = h.hear(&words);
+            assert!(!started.text.is_empty(), "{}", started.text);
         });
     }
 }

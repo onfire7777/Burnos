@@ -8,7 +8,7 @@ use std::{ops::Range, path::Path};
 pub const MODEL: &str = "intent.gguf";
 pub const MODEL_SHA256: &str = "263215c3cadd6e16740741a7624ab4cbb6c8e777688bd5331ecfbf5681c2f8ed";
 pub const HEAD: &str = "intent.pack";
-pub const HEAD_SHA256: &str = "f3d84ed510abdc38ba6ab5f48c71aaac2e3fac5d6f5736630b2dd1ab787cac1e";
+pub const HEAD_SHA256: &str = "20a63761d5d8dac2ec4beb1dc4ce74cb3a1b5430650d1e4a4be3ee52adb97247";
 const D: usize = 384;
 const WIDTH: usize = D + 1;
 const MAX_PIECES: usize = 96;
@@ -51,7 +51,7 @@ intents! {
     Terminal, Watch, Output, Files, Count, Read, Find,
     Version, Test, Build, Check, Changes, Branch, Commits, GitStatus,
     Tasks, Result, Explain, Usage, Plan, Todo, Save, Recall, Notes,
-    Settings, Voice, Models, Skills, Help, Faster, Slower, Louder, Quieter,
+    Settings, Voice, Models, Skills, Help, Faster, Slower, Louder, Quieter, ClearTasks,
     RunConsole, RunProgram, ConsoleKey, ConsoleType, ConsoleSend, ConsoleAsk, ConsoleClose,
 }
 // The original classifier and interactive terminal classifier share one

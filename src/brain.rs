@@ -541,7 +541,19 @@ const AGENT: &str = r#"You are BurnOS. To act, output exactly ONE JSON object. E
 {"tool":"computer_use","action":"focus_app","app":"Calculator","capture_after":true}
 {"tool":"computer_use","action":"capture","mode":"som"}
 {"tool":"browser_navigate","url":"https://example.org/"}
+{"tool":"web_search","query":"rust audio crates","engine":"google"}
 {"tool":"web_extract","url":"https://example.org/","include_links":true}
+{"tool":"open_app","app":"Calculator"}
+{"tool":"office_read","path":"report.docx"}
+{"tool":"office_search","query":"budget"}
+{"tool":"office_edit","path":"report.docx","old":"Q3","new":"Q4"}
+{"tool":"pdf_sources","path":"handbook.pdf"}
+{"tool":"ocr","path":"diagram.png"}
+{"tool":"tool_catalog","action":"tools"}
+{"tool":"settings","action":"volume_down"}
+{"tool":"tasks","action":"clear"}
+{"tool":"clipboard"}
+{"tool":"continuity","command":"show jobs"}
 {"tool":"delegate","goal":"count files"}
 {"tool":"remember","text":"a preference"}
 {"tool":"mkdir","name":"Drafts"}
@@ -636,11 +648,67 @@ pub enum Tool {
     BrowserNavigate {
         url: String,
     },
+    #[serde(rename = "web_search")]
+    WebSearch {
+        query: String,
+        #[serde(default)]
+        engine: Option<String>,
+    },
     #[serde(rename = "web_extract")]
     WebExtract {
         url: String,
         #[serde(default)]
         include_links: bool,
+    },
+    #[serde(rename = "open_app")]
+    OpenApp {
+        app: String,
+    },
+    #[serde(rename = "office_read")]
+    OfficeRead {
+        path: String,
+    },
+    #[serde(rename = "office_search")]
+    OfficeSearch {
+        query: String,
+        #[serde(default)]
+        path: Option<String>,
+    },
+    #[serde(rename = "office_edit")]
+    OfficeEdit {
+        path: String,
+        old: String,
+        new: String,
+    },
+    #[serde(rename = "pdf_sources")]
+    PdfSources {
+        path: String,
+    },
+    #[serde(rename = "ocr")]
+    Ocr {
+        path: String,
+    },
+    #[serde(rename = "tool_catalog")]
+    ToolCatalog {
+        action: String,
+        #[serde(default)]
+        query: Option<String>,
+    },
+    #[serde(rename = "settings")]
+    Settings {
+        action: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    #[serde(rename = "tasks")]
+    Tasks {
+        action: String,
+    },
+    #[serde(rename = "clipboard")]
+    Clipboard {},
+    #[serde(rename = "continuity")]
+    Continuity {
+        command: String,
     },
     Delegate {
         goal: String,
@@ -660,13 +728,144 @@ impl Tool {
                 | Self::Read { .. }
                 | Self::Find { .. }
                 | Self::ReadObservation { .. }
+                | Self::OfficeRead { .. }
+                | Self::OfficeSearch { .. }
+                | Self::PdfSources { .. }
+                | Self::Ocr { .. }
+                | Self::ToolCatalog { .. }
         )
     }
-    fn run(&self, root: &Path, cwd: &Path, cancel: &Cancel) -> Result<String> {
+    pub(crate) fn run(&self, root: &Path, cwd: &Path, cancel: &Cancel) -> Result<String> {
         match self {
             Self::List { path } => tools::list(root, &cwd.join(path)),
             Self::Read { path } => tools::read(root, &cwd.join(path)),
             Self::Find { text } => tools::search(root, cwd, text, cancel),
+            Self::OfficeRead { path } => {
+                let base = cwd.strip_prefix(root).unwrap_or(cwd);
+                let rel = base.join(path);
+                let registry = crate::office::OfficeRegistry::with_builtins();
+                let doc = registry
+                    .read_file(root, &rel, &crate::office::ReadOptions::default())
+                    .map_err(|e| format!("Could not read document: {}", e.message))?;
+                let text = doc
+                    .text_units()
+                    .into_iter()
+                    .map(|u| u.text)
+                    .filter(|s| !s.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.is_empty() {
+                    Ok("The document has no readable text.".into())
+                } else {
+                    Ok(clip(&text, tools::OUTPUT))
+                }
+            }
+            Self::OfficeSearch { query, path } => {
+                let base = cwd.strip_prefix(root).unwrap_or(cwd);
+                let registry = crate::office::OfficeRegistry::with_builtins();
+                let search = crate::office::SearchQuery::substring(query);
+                if let Some(file) = path.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let report = registry
+                        .search_file(root, &base.join(file), &search)
+                        .map_err(|e| format!("Could not search document: {}", e.message))?;
+                    if report.matches.is_empty() {
+                        return Ok(format!("No matches for {query}."));
+                    }
+                    let lines = report
+                        .matches
+                        .into_iter()
+                        .take(8)
+                        .map(|m| {
+                            if m.location_label.is_empty() {
+                                m.snippet
+                            } else {
+                                format!("{}: {}", m.location_label, m.snippet)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return Ok(clip(&lines, tools::OUTPUT));
+                }
+                let report = registry
+                    .search_workspace(root, base, &search, cancel)
+                    .map_err(|e| format!("Could not search documents: {}", e.message))?;
+                if report.hits.is_empty() {
+                    return Ok(format!("No matches for {query}."));
+                }
+                let lines = report
+                    .hits
+                    .into_iter()
+                    .take(8)
+                    .map(|h| format!("{}: {}", h.path.display(), h.hit.snippet.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(clip(&lines, tools::OUTPUT))
+            }
+            Self::PdfSources { path } => {
+                let base = cwd.strip_prefix(root).unwrap_or(cwd);
+                let rel = base.join(path);
+                if rel.is_absolute()
+                    || rel
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err("The document couldn't be opened.".into());
+                }
+                let bytes = std::fs::read(root.join(&rel))
+                    .map_err(|_| "The document couldn't be opened.")?;
+                let source = crate::adapters::pdf::PdfSourceMeta {
+                    source_id: path.replace(' ', "_"),
+                    title: Some(path.clone()),
+                    retrieved_at_ms: 0,
+                    trust: crate::adapters::core::TrustLevel::LocalData,
+                };
+                let token = crate::adapters::core::CancelToken::standalone();
+                let result = crate::adapters::pdf::PdfExtractAdapter::extract_bytes(
+                    &bytes,
+                    source,
+                    &crate::adapters::pdf::PdfExtractOptions::default(),
+                    &token,
+                    None,
+                )
+                .map_err(|e| format!("Could not extract PDF sources: {e:?}"))?;
+                if result.data.citations.is_empty() {
+                    return Ok(if result.spoken.headline.trim().is_empty() {
+                        "No sources were found in that PDF.".into()
+                    } else {
+                        result.spoken.headline
+                    });
+                }
+                let lines = result
+                    .data
+                    .citations
+                    .iter()
+                    .take(8)
+                    .map(|c| format!("{} (page {}): {}", c.citation_id, c.page, c.excerpt.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(clip(&lines, tools::OUTPUT))
+            }
+            Self::Ocr { path } => {
+                let lower = path.to_ascii_lowercase();
+                if !(lower.ends_with(".png") || lower.ends_with(".bmp")) {
+                    return Err("That kind of image can't be read. I can read PNG and BMP.".into());
+                }
+                let base = cwd.strip_prefix(root).unwrap_or(cwd);
+                let rel = base.join(path);
+                if rel.is_absolute()
+                    || rel
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err("The image couldn't be opened.".into());
+                }
+                let _bytes = std::fs::read(root.join(&rel))
+                    .map_err(|_| "The image couldn't be opened.")?;
+                Err("Reading text from images isn't available yet.".into())
+            }
+            Self::ToolCatalog { action, query } => {
+                Ok(crate::harness::tool_catalog_query(action, query.as_deref()))
+            }
             _ => Err("This action needs user review".into()),
         }
     }

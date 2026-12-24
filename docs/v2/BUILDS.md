@@ -44,6 +44,6 @@ mv "$out/pair.tmp" "$out/pair.json"
 
 ## Report what is actually running
 
-Record the local commit and GitHub ref, CI status if available, staged pair, installed version and running process separately. A push or a package check does not change the installed app. An ad hoc rebuild can lose effective Accessibility authorization even when an older entry remains enabled. Check the running process and test a disposable target with permission.
+Record the local commit and GitHub ref, CI status if available, staged pair, installed version and running process separately. A push or a package check does not change the installed app. An ad hoc rebuild can lose effective Accessibility authorization even when an older entry remains enabled. On macOS, run `packaging/install-mac.sh dist/$BUILD_NUMBER/BurnOS.app` to replace `~/Applications/BurnOS.app` cleanly, ad-hoc sign and verify it, reset stale Accessibility TCC state via `tccutil`, and refresh LaunchServices; then open `~/Applications/BurnOS.app` and say **“open accessibility settings”** to re-enable BurnOS once. Check the running process and test a disposable target with permission.
 
 Keep the release check open until both native platforms demonstrate a spoken orb request, exact target preview, interruption before dispatch, fresh target evidence and new approval on resume, and a single verified effect. A cross-build can establish linkability. Interactive checks require the corresponding machine.

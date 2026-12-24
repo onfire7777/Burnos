@@ -275,6 +275,17 @@ impl Harness {
                 });
             }
             I::Help => Reply::new(Card::Welcome, INTRO),
+            I::ClearTasks => {
+                if self.profile().jobs.is_empty() {
+                    Reply::new(Card::Task, "There are no tasks to clear.")
+                } else {
+                    self.review(
+                        Action::ClearTasks,
+                        "Clear all task history? Your chat history and Mnemosyne memories stay."
+                            .into(),
+                    )
+                }
+            }
         };
         Ok(Some(result))
     }
@@ -298,7 +309,9 @@ impl Harness {
         {
             match p.intent {
                 I::Delegate | I::Pair if p.score >= 0.32 => return self.assign(p, raw),
-                I::Work if p.score >= 0.29 => return self.pursue(raw),
+                I::Work if p.score >= 0.25 => return self.pursue(raw),
+                I::Talk | I::Discuss => {}
+                _ if p.score >= 0.24 && p.conversation < 0.42 => return self.pursue(raw),
                 I::Test | I::Check | I::Find | I::Build | I::Read | I::Todo if p.score >= 0.26 => {
                     return self.pursue(raw);
                 }

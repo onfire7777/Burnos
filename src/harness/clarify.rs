@@ -290,8 +290,21 @@ impl Harness {
             return Ok(Some(q.reply(*owner)));
         }
         if matches!(
-            line,
-            "cancel" | "deny" | "no" | "never mind" | "nevermind" | "be quiet"
+            commands::polite(line),
+            "cancel"
+                | "deny"
+                | "no"
+                | "never mind"
+                | "nevermind"
+                | "be quiet"
+                | "hide that"
+                | "dismiss"
+                | "close that"
+                | "hide it"
+                | "close settings"
+                | "clear highlights"
+                | "hide numbers"
+                | "clear the screen labels"
         ) || line == "stop"
             || line.starts_with("stop ")
         {

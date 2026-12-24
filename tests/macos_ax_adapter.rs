@@ -30,6 +30,23 @@ fn window(a: &mut Adapter) -> WindowId {
 }
 
 #[test]
+fn h9_textedit_ax_textarea_without_enabled_attribute_is_still_editable() {
+    let m = Mock::new();
+    // Simulate real macOS NSTextView/AXTextArea that does NOT expose AXEnabled (returns None).
+    m.field(10, "Body", "");
+    m.string(10, A::Role, "AXTextArea");
+    m.0.borrow_mut().attrs.remove(&(10, A::Enabled));
+    m.focus(10);
+    m.range(10, 0, 0);
+
+    let mut d = Desktop::new(m.native(), false);
+    let proposal = d
+        .propose(Command::Type("test".into()))
+        .expect("AXTextArea with unsupported AXEnabled (None) must remain editable");
+    assert!(proposal.summary().contains("test"));
+}
+
+#[test]
 fn fix_p01_multi_window_identity_and_state() {
     let m = Mock::new();
     m.node(3, APP, "AXWindow", "Inspector");

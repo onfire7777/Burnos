@@ -99,6 +99,10 @@ impl Synth {
         self.speak_part(Delivery::Whole, text, index, speed, cancelled, output)
     }
 
+    pub(crate) fn note_opening(&mut self, job: u64, run: u64, text: &str) {
+        self.opening = Some((job, run, text.into()));
+    }
+
     pub fn speak_part(
         &mut self,
         delivery: Delivery,
@@ -113,7 +117,11 @@ impl Synth {
         }
         self.english.select(index)?;
         let earlier = self.opening.take();
-        let mut parts = self.english.chunks(text)?;
+        let mut parts = match self.english.chunks(text) {
+            Ok(parts) => parts,
+            Err(e) if e.to_string() == "No English words to speak." => return Ok(()),
+            Err(e) => return Err(e),
+        };
         if let Delivery::Finish(job, run) = delivery
             && let Some((id, attempt, opening)) = earlier
             && (job, run) == (id, attempt)
@@ -124,12 +132,20 @@ impl Synth {
             }
             // Keep the same prosody as a single, complete utterance. A G2P
             // tag can change with extra context, so check the actual phonemes.
-            let head = self.english.chunks(&opening)?;
-            if parts.starts_with(&head) {
+            let head = match self.english.chunks(&opening) {
+                Ok(h) => h,
+                Err(e) if e.to_string() == "No English words to speak." => vec![],
+                Err(e) => return Err(e),
+            };
+            if !head.is_empty() && parts.starts_with(&head) {
                 parts.drain(..head.len());
             } else {
                 // Already played words must never be pronounced a second time.
-                parts = self.english.chunks(rest.trim_start())?;
+                parts = match self.english.chunks(rest.trim_start()) {
+                    Ok(p) => p,
+                    Err(e) if e.to_string() == "No English words to speak." => return Ok(()),
+                    Err(e) => return Err(e),
+                };
             }
         }
         for part in parts {

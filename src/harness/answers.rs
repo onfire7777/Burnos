@@ -108,8 +108,45 @@ pub(super) fn accessibility_status() -> Reply {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn accessibility_check(plain: &str) -> bool {
+    matches!(
+        plain,
+        "check accessibility"
+            | "check accessibility status"
+            | "accessibility status"
+            | "check accessibility permission"
+            | "check accessibility permissions"
+            | "do you have accessibility access"
+            | "do you have accessibility permission"
+            | "is accessibility enabled"
+            | "can you control my mac"
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn accessibility_open(plain: &str) -> bool {
+    matches!(
+        plain,
+        "open accessibility settings"
+            | "open system accessibility settings"
+            | "show accessibility settings"
+            | "open accessibility"
+            | "accessibility settings"
+            | "request accessibility"
+            | "request accessibility permission"
+            | "enable accessibility"
+            | "turn on accessibility"
+            | "grant accessibility"
+            | "fix accessibility"
+            | "fix accessibility permission"
+            | "fix accessibility permissions"
+    )
+}
+
+#[cfg(target_os = "macos")]
 pub(super) fn request_accessibility() -> Reply {
     let mut r = if crate::platform::ax::trusted() {
+        let _ = crate::platform::ax::open_accessibility_settings();
         Reply::new(
             Card::Settings,
             "macOS already allows this copy of BurnOS to use Accessibility.",
@@ -122,7 +159,7 @@ pub(super) fn request_accessibility() -> Reply {
     } else {
         let opened = crate::platform::ax::open_accessibility_settings().is_ok();
         let message = if opened {
-            "I asked macOS for Accessibility permission and opened Privacy & Security, Accessibility. Turn on BurnOS there, then say “check accessibility”."
+            "I asked macOS for Accessibility permission and opened Privacy & Security, Accessibility. Turn on BurnOS there (if an older entry is already on, remove it with minus and add this copy), then say “check accessibility”."
         } else {
             "I asked macOS for Accessibility permission. Open System Settings, go to Privacy & Security, Accessibility, and turn on BurnOS."
         };
@@ -328,6 +365,10 @@ fn parse_direct(plain: &str) -> Option<Direct> {
 /// still run on the original transcript.
 pub(crate) fn without_prediction(line: &str) -> bool {
     let plain = commands::polite(line);
+    #[cfg(target_os = "macos")]
+    if accessibility_check(plain) || accessibility_open(plain) {
+        return true;
+    }
     commands::settings(line)
         || commands::require_name(line)
         || build_request(plain)

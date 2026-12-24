@@ -802,16 +802,13 @@ impl Tool {
                 Ok(clip(&lines, tools::OUTPUT))
             }
             Self::PdfSources { path } => {
-                let base = cwd.strip_prefix(root).unwrap_or(cwd);
-                let rel = base.join(path);
-                if rel.is_absolute()
-                    || rel
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return Err("The document couldn't be opened.".into());
+                if !path.to_ascii_lowercase().ends_with(".pdf") {
+                    return Err("That file isn't a PDF document.".into());
                 }
-                let bytes = std::fs::read(root.join(&rel))
+                let base = cwd.strip_prefix(root).unwrap_or(Path::new(""));
+                let resolved = tools::resolve(root, &base.join(path))
+                    .map_err(|_| "The document couldn't be opened.")?;
+                let bytes = tools::read_limited(&resolved, 32 * 1024 * 1024)
                     .map_err(|_| "The document couldn't be opened.")?;
                 let source = crate::adapters::pdf::PdfSourceMeta {
                     source_id: path.replace(' ', "_"),
@@ -827,7 +824,7 @@ impl Tool {
                     &token,
                     None,
                 )
-                .map_err(|e| format!("Could not extract PDF sources: {e:?}"))?;
+                .map_err(|_| "The PDF sources couldn't be read.")?;
                 if result.data.citations.is_empty() {
                     return Ok(if result.spoken.headline.trim().is_empty() {
                         "No sources were found in that PDF.".into()
@@ -850,16 +847,10 @@ impl Tool {
                 if !(lower.ends_with(".png") || lower.ends_with(".bmp")) {
                     return Err("That kind of image can't be read. I can read PNG and BMP.".into());
                 }
-                let base = cwd.strip_prefix(root).unwrap_or(cwd);
-                let rel = base.join(path);
-                if rel.is_absolute()
-                    || rel
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return Err("The image couldn't be opened.".into());
-                }
-                let _bytes = std::fs::read(root.join(&rel))
+                let base = cwd.strip_prefix(root).unwrap_or(Path::new(""));
+                let resolved = tools::resolve(root, &base.join(path))
+                    .map_err(|_| "The image couldn't be opened.")?;
+                let _bytes = tools::read_limited(&resolved, 16 * 1024 * 1024)
                     .map_err(|_| "The image couldn't be opened.")?;
                 Err("Reading text from images isn't available yet.".into())
             }

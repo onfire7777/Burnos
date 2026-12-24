@@ -542,7 +542,7 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
             state.settable.selected_text = self.settable(n, A::SelectedText)?;
         }
         state.editable = field
-            && state.enabled == Some(true)
+            && state.enabled != Some(false)
             && state.settable.focused
             && state.settable.selected_text;
         if voice {
@@ -867,7 +867,7 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
         if s.identity() != b.identity || s.hidden == Some(true) {
             return Err(E::stale());
         }
-        if s.enabled != Some(true) {
+        if s.enabled == Some(false) {
             return Err(E::ElementDisabled { id });
         }
         Ok(s)
@@ -1005,7 +1005,7 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
             if g.protected
                 || (field
                     && (!editor(&g.role)
-                        || self.batch(&active, &[A::Enabled])?.flag(A::Enabled)? != Some(true)
+                        || self.batch(&active, &[A::Enabled])?.flag(A::Enabled)? == Some(false)
                         || !self.settable(&active, A::SelectedText)?
                         || self.range(&active)?.is_none()))
             {
@@ -1139,7 +1139,7 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
         };
         let g = self.focused(w, node)?;
         if !editor(&g.role)
-            || self.batch(node, &[A::Enabled])?.flag(A::Enabled)? != Some(true)
+            || self.batch(node, &[A::Enabled])?.flag(A::Enabled)? == Some(false)
             || !self.settable(node, attr)?
         {
             return Err(readonly(id));
@@ -1246,9 +1246,10 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
             node,
             info,
         };
+        let enabled = self.batch(&field, &[A::Enabled])?.flag(A::Enabled)?;
         let range = if !secure
             && editor(&f.role)
-            && self.batch(&field, &[A::Enabled])?.flag(A::Enabled)? == Some(true)
+            && enabled != Some(false)
             && self.settable(&field, A::SelectedText)?
         {
             self.range(&field)?

@@ -80,9 +80,20 @@ impl Canceller {
 
     pub fn clean(&mut self, frame: &mut [f32], sequence: u64, reference: &Reference) -> bool {
         if self.sequence != sequence {
+            let prior_seq = self.sequence;
             self.sequence = sequence;
             if !sequence.is_multiple_of(2) {
-                self.active = reference.take(sequence).map(Stream::new);
+                if let Some(playback) = reference.take(sequence) {
+                    if sequence <= prior_seq.saturating_add(2)
+                        && let Some(stream) = self.active.as_mut()
+                    {
+                        stream.continue_with(playback);
+                    } else {
+                        self.active = Some(Stream::new(playback));
+                    }
+                } else {
+                    self.active = None;
+                }
             } else if let Some(stream) = self.active.as_mut() {
                 stream.playback.clear();
                 stream.tail = TAIL;
@@ -114,6 +125,7 @@ struct Stream {
     far: Block,
     playback: Vec<f32>,
     at: usize,
+    calibrated: usize,
     tail: usize,
     loudest: f32,
     microphone: Box<[f32]>,
@@ -129,11 +141,18 @@ impl Stream {
             far: Block::new(1, 1),
             playback,
             at: 0,
+            calibrated: 0,
             tail: 0,
             loudest: 0.,
             microphone: vec![0.; HISTORY].into_boxed_slice(),
             rendered: vec![0.; HISTORY + LAG].into_boxed_slice(),
         })
+    }
+
+    fn continue_with(&mut self, playback: Vec<f32>) {
+        self.playback = playback;
+        self.at = 0;
+        self.tail = 0;
     }
 
     fn step(&mut self, frame: &mut [f32]) {
@@ -145,12 +164,21 @@ impl Stream {
         let count = playback.len().min(FRAME);
         output[..count].copy_from_slice(&playback[..count]);
         output[count..].fill(0.);
+        let active_output = count > 0 && output[..count].iter().any(|&v| v.abs() > 1e-4);
         // On headphones or a very quiet return, nonlinear suppression can
         // erase the start of a nearby word. Keep the original samples then.
-        let quiet = self.at >= CALIBRATION && self.loudest < QUIET;
-        if self.at < CALIBRATION {
-            self.loudest = self.loudest.max(crate::speech::rms(frame));
+        // Only update loudest during calibration so user barge-in speech never
+        // disables the headphones bypass or corrupts surge detection.
+        let mic_rms = crate::speech::rms(frame);
+        if self.calibrated < CALIBRATION {
+            if active_output {
+                self.loudest = self.loudest.max(mic_rms);
+                self.calibrated += FRAME;
+            } else if self.calibrated > 0 {
+                self.loudest = self.loudest.max(mic_rms);
+            }
         }
+        let quiet = self.calibrated >= CALIBRATION && self.loudest < QUIET;
         // After the 120 ms playback guard, keep subtracting the reference
         // but let a quiet reply through without nonlinear suppression.
         let tail = self.tail != 0 && self.tail <= TAIL - 6 * FRAME;

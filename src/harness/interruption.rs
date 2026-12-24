@@ -44,7 +44,6 @@ pub(super) struct Question {
     cancel: Cancel,
     run: u64,
     source: Option<Source>,
-    opening: Option<String>,
 }
 
 impl Drop for Question {
@@ -208,7 +207,6 @@ impl Harness {
             events,
             cancel,
             run,
-            opening: None,
         });
         Ok(Reply::silent(card, "Answering locally · Unsaved"))
     }
@@ -230,9 +228,6 @@ impl Harness {
                 {
                     let mut r = Reply::new(Card::Caption, words);
                     r.delivery = speaker::Delivery::Opening(0, run);
-                    if let Some(q) = self.question.as_mut() {
-                        q.opening = Some(r.spoken.clone());
-                    }
                     return Some(r);
                 }
                 Ok(Event::Done {
@@ -247,13 +242,9 @@ impl Harness {
                         self.question.take();
                         return Some(self.keep(r));
                     }
-                    let opening = self.question.take().and_then(|q| q.opening.clone());
+                    self.question.take();
                     let mut r = Reply::new(Card::Caption, answer);
-                    if self.early_speech
-                        && opening
-                            .as_deref()
-                            .is_none_or(|prefix| r.spoken.starts_with(prefix))
-                    {
+                    if self.early_speech {
                         r.delivery = speaker::Delivery::Finish(0, run);
                     }
                     return Some(r);
@@ -342,7 +333,6 @@ mod tests {
                 run: 1,
                 events,
                 cancel: Arc::new(AtomicBool::new(false)),
-                opening: None,
             });
             tx.send(Event::Propose {
                 id: 0,
@@ -368,7 +358,6 @@ mod tests {
                 run: 2,
                 events,
                 cancel: Arc::new(AtomicBool::new(false)),
-                opening: None,
             });
             tx.send(Event::Opening(0, 2, "First clause.".into()))
                 .unwrap();
@@ -386,7 +375,9 @@ mod tests {
             .unwrap();
             let done = h.poll_question().unwrap();
             assert_eq!(done.spoken, "Unrelated replacement answer.");
-            assert_eq!(done.delivery, speaker::Delivery::Whole);
+            // Keep Delivery::Finish so playback::generation downgrades to Whole when
+            // unstopped and suppresses playback if the opening was stopped.
+            assert_eq!(done.delivery, speaker::Delivery::Finish(0, 2));
         });
     }
 }

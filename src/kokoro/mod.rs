@@ -154,10 +154,24 @@ fn trim_edges(samples: &mut Vec<f32>) {
         samples.iter().position(active),
         samples.iter().rposition(active),
     ) {
+        let orig_len = samples.len();
         let start = first.saturating_sub(RATE as usize * 60 / 1000);
-        let end = (last + 1 + RATE as usize / 10).min(samples.len());
+        let end = (last + 1 + RATE as usize / 10).min(orig_len);
         samples.copy_within(start..end, 0);
         samples.truncate(end - start);
+        // Smooth short 2 ms ramps at trimmed edges to eliminate click artifacts.
+        let fade = (RATE as usize * 2 / 1000).min(samples.len() / 2);
+        if start > 0 && fade > 0 {
+            for (i, s) in samples[..fade].iter_mut().enumerate() {
+                *s *= i as f32 / fade as f32;
+            }
+        }
+        if end < orig_len && fade > 0 {
+            let tail = samples.len() - fade;
+            for (i, s) in samples[tail..].iter_mut().enumerate() {
+                *s *= (fade - 1 - i) as f32 / fade as f32;
+            }
+        }
     }
     if peak > 0.99 {
         let scale = 0.99 / peak;

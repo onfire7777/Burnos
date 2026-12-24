@@ -42,10 +42,21 @@ fn destination(line: &str, raw: &str) -> Option<(Editor, String)> {
     let body = plain
         .strip_prefix("type ")
         .or_else(|| plain.strip_prefix("enter "))?;
-    let (text, app) = body
+    let (text, app_raw) = body
         .rsplit_once(" into ")
         .or_else(|| body.rsplit_once(" in "))?;
-    let app = app.strip_suffix(" please").unwrap_or(app);
+    let mut app = app_raw;
+    loop {
+        if let Some(trimmed) = app
+            .strip_suffix(" for me")
+            .or_else(|| app.strip_suffix(" please"))
+            .or_else(|| app.strip_suffix(" now"))
+        {
+            app = trimmed;
+        } else {
+            break;
+        }
+    }
     let editor = match app {
         "textedit" | "text edit" => Editor::TextEdit,
         "notepad" | "note pad" => Editor::Notepad,
@@ -57,23 +68,33 @@ fn destination(line: &str, raw: &str) -> Option<(Editor, String)> {
         .unwrap_or(text);
     // Match the exact span in the original request. Never lowercase a
     // payload or accidentally type the name prefix / destination.
-    let suffix_len = body[text.len()..].split_whitespace().count();
+    let suffix_words = body[text.len()..].split_whitespace().count();
     let mut before = raw.trim_end();
-    for _ in 0..suffix_len {
+    for _ in 0..suffix_words {
         before = before.rsplit_once(char::is_whitespace)?.0.trim_end();
     }
-    let mut literal = before;
-    for _ in 0..content.split_whitespace().count() {
-        literal = literal
-            .rsplit_once(char::is_whitespace)
-            .map_or("", |(s, _)| s.trim_end());
+    // Strip an ASR pause comma right before "in <App>" (e.g. "Type the word test, in TextEdit.").
+    let before = before.strip_suffix(',').map_or(before, str::trim_end);
+    // Find the shortest whitespace-aligned suffix of `before` whose normalized
+    // text matches `content`. This preserves internal punctuation like
+    // "hello,world" (1 raw token, 2 normalized words) without losing text.
+    let mut starts = vec![0usize];
+    for (idx, ch) in before.char_indices() {
+        if ch.is_whitespace() {
+            let next = idx + ch.len_utf8();
+            if next < before.len() && !before[next..].starts_with(char::is_whitespace) {
+                starts.push(next);
+            }
+        }
     }
-    let literal = before[literal.len()..].trim_start();
-    // Keep internal punctuation even at the end of the literal. Normalizing
-    // it as a complete utterance would strip exclamation and question marks.
-    if normal(&format!("{literal} in")).strip_suffix(" in") != Some(content) {
+    let found = starts.into_iter().rev().find_map(|s| {
+        let candidate = before[s..].trim();
+        (normal(&format!("{candidate} in")).strip_suffix(" in") == Some(content))
+            .then_some(candidate)
+    });
+    let Some(literal) = found else {
         return Some((editor, String::new()));
-    }
+    };
     let literal = literal
         .strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
@@ -155,6 +176,10 @@ mod tests {
             ("Could you enter Hi there in Note Pad?", "Hi there"),
             ("Type Hello! into TextEdit.", "Hello!"),
             ("Type where are you? in TextEdit.", "where are you?"),
+            ("Type the word test in TextEdit for me.", "test"),
+            ("Type the word test in TextEdit now.", "test"),
+            ("Type the word test, in TextEdit.", "test"),
+            ("Type hello,world in TextEdit.", "hello,world"),
         ] {
             let normalized = normal(spoken);
             let line = commands::address(&normalized, None).unwrap_or(&normalized);

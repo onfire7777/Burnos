@@ -89,14 +89,15 @@ pub(super) fn verify_launch(
         return Ok(Outcome::Unconfirmed(label, None));
     };
     let start = std::time::Instant::now();
-    for delay in [0, 24, 60, 150, 360] {
+    for delay in [0, 60, 200, 600, 1500] {
         if stop.load(Ordering::Acquire) {
             break;
         }
         if delay > 0 {
             wait(std::time::Duration::from_millis(delay));
         }
-        if stop.load(Ordering::Acquire) || start.elapsed() >= std::time::Duration::from_millis(750)
+        if stop.load(Ordering::Acquire)
+            || start.elapsed() >= std::time::Duration::from_millis(2600)
         {
             break;
         }

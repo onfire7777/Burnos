@@ -158,7 +158,7 @@ pub(super) fn measure() -> Result<()> {
                 || slice.iter().any(|j| j.status != Status::Finished)
                 || !slice
                     .last()
-                    .is_some_and(|j| j.result.contains("four") || j.result.contains('4'))
+                    .is_some_and(|j| j.result.to_ascii_lowercase().contains("paris"))
             {
                 return Err(format!("Unsuccessful trial. {slice:?}").into());
             }

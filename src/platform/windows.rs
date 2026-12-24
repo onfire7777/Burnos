@@ -108,6 +108,7 @@ pub struct Window {
     dib: Option<Dib>,
     guides: Vec<overlay::Guide>,
     anchor: POINT,
+    drawn_anchor: POINT,
     drag: Option<(POINT, POINT, bool)>,
     top: Option<bool>,
     orb: i32,
@@ -157,6 +158,7 @@ impl Window {
                 dib: None,
                 guides: vec![],
                 anchor: POINT { x, y },
+                drawn_anchor: POINT { x, y },
                 drag: None,
                 top: None,
                 orb: 210,
@@ -167,33 +169,30 @@ impl Window {
         // SAFETY: handle owned by this window.
         (unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32 / 96.).min(3.)
     }
-    fn position(&mut self, w: i32, h: i32) -> POINT {
+    fn clamp_to_monitor(point: POINT, w: i32, h: i32) -> POINT {
         let mut mi = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
+        let mut x = point.x;
+        let mut y = point.y;
         // SAFETY: the matching monitor is queried each frame to allow DPI changes.
         if unsafe {
-            GetMonitorInfoW(
-                MonitorFromPoint(self.anchor, MONITOR_DEFAULTTONEAREST),
-                &mut mi,
-            )
+            GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &mut mi)
         } != 0
         {
             let bounds = mi.rcWork;
             let min_x = bounds.left + w / 2;
-            self.anchor.x = self
-                .anchor
-                .x
-                .clamp(min_x, (bounds.right - w + w / 2).max(min_x));
-            self.anchor.y = self
-                .anchor
-                .y
-                .clamp((bounds.top + h).min(bounds.bottom), bounds.bottom);
+            x = x.clamp(min_x, (bounds.right - w + w / 2).max(min_x));
+            y = y.clamp((bounds.top + h).min(bounds.bottom), bounds.bottom);
         }
+        POINT { x, y }
+    }
+    fn position(&mut self, w: i32, h: i32) -> POINT {
+        self.drawn_anchor = Self::clamp_to_monitor(self.anchor, w, h);
         POINT {
-            x: self.anchor.x - w / 2,
-            y: self.anchor.y - h,
+            x: self.drawn_anchor.x - w / 2,
+            y: self.drawn_anchor.y - h,
         }
     }
     pub fn render(&mut self, frame: &Surface, top: bool, orb: u32) -> Result<()> {
@@ -280,22 +279,31 @@ impl Window {
                 match msg.message {
                     WM_LBUTTONDOWN => {
                         SetCapture(self.hwnd);
-                        self.drag =
-                            Some((cursor, self.anchor, cursor.y >= self.anchor.y - self.orb));
+                        let on_orb = (cursor.x - self.drawn_anchor.x).abs() <= self.orb / 2
+                            && cursor.y >= self.drawn_anchor.y - self.orb
+                            && cursor.y <= self.drawn_anchor.y;
+                        self.drag = Some((cursor, self.anchor, on_orb));
                         return None;
                     }
                     WM_LBUTTONDBLCLK => {
+                        let on_orb = (cursor.x - self.drawn_anchor.x).abs() <= self.orb / 2
+                            && cursor.y >= self.drawn_anchor.y - self.orb
+                            && cursor.y <= self.drawn_anchor.y;
                         self.drag = None;
                         ReleaseCapture();
-                        return Some(Gesture::Double);
+                        if on_orb {
+                            return Some(Gesture::Double);
+                        }
+                        return None;
                     }
                     WM_RBUTTONUP => return Some(Gesture::Menu),
                     WM_MOUSEMOVE => {
                         if let Some((start, origin, _)) = self.drag {
-                            self.anchor = POINT {
+                            let target = POINT {
                                 x: origin.x + cursor.x - start.x,
                                 y: origin.y + cursor.y - start.y,
                             };
+                            self.anchor = Self::clamp_to_monitor(target, self.orb, self.orb);
                             return None;
                         }
                     }

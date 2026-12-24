@@ -26,9 +26,30 @@ pub(crate) fn urgent_stop(line: &str) -> bool {
 pub(crate) fn address<'a>(line: &'a str, wake: Option<&str>) -> Option<&'a str> {
     match wake {
         None | Some("hey burnos" | "hey burn os") => {
-            ["hey burnos", "hey burn os", "burnos", "burn os", "hey bern os"]
-                .iter()
-                .find_map(|name| name_prefix(line, name))
+            let after_hey = name_prefix(line, "hey");
+            let candidates: &[&str] = if after_hey.is_some() {
+                &[
+                    "burnos",
+                    "burn os",
+                    "burn-os",
+                    "burn o.s.",
+                    "burn o.s",
+                    "burn o s",
+                    "bern os",
+                    "bern-os",
+                ]
+            } else {
+                &[
+                    "burnos",
+                    "burn os",
+                    "burn-os",
+                    "burn o.s.",
+                    "burn o.s",
+                    "burn o s",
+                ]
+            };
+            let rest = after_hey.unwrap_or(line);
+            candidates.iter().find_map(|name| name_prefix(rest, name))
         }
         Some(name) => name_prefix(line, name),
     }

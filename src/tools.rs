@@ -159,7 +159,7 @@ pub fn resolve(root: &Path, rel: &Path) -> Result<PathBuf> {
     }
     Ok(p)
 }
-fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let f = fs::File::open(path)?;
     if !f.metadata()?.is_file() {
         return Err("Expected a regular file".into());

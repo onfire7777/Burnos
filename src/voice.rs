@@ -298,13 +298,17 @@ impl Voice {
                 let wake = audio.options.wake.as_deref();
                 let normalized = result.as_ref().ok().map(|line| crate::tools::normal(line));
                 let count = !audio.options.muted && !audio.options.dictating && !audio.overlap;
+                let blank_final = result.as_ref().is_ok_and(|raw| raw.trim().is_empty());
                 let continuation = if audio.options.require_name
                     && count
+                    && !blank_final
                     && let Some(line) = normalized.as_deref()
                 {
                     name.follows(line, wake, audio.capture)
                 } else {
-                    name.clear();
+                    if !blank_final {
+                        name.clear();
+                    }
                     false
                 };
                 if let Ok(raw) = result.as_ref() {
@@ -313,8 +317,8 @@ impl Voice {
                     }
                     repair_utterance = repair_utterance.wrapping_add(1);
                     let addressed = !audio.options.require_name
-                        || continuation
-                        || audio.options.awake;
+                        && (wake.is_none() || audio.options.awake)
+                        || continuation;
                     let outcome = repair.evaluate(
                         final_repair::TurnKey::new(epoch, repair_utterance),
                         if reused {
@@ -339,7 +343,7 @@ impl Voice {
                         },
                         raw.clone(),
                     );
-                    if count && raw.trim().is_empty() {
+                    if count && blank_final {
                         meters.health.missed(health::Miss::Blank);
                         if outcome.hint().is_some()
                             && tx
@@ -351,35 +355,53 @@ impl Voice {
                         continue;
                     }
                 }
-                if let Some(line) = normalized.as_deref() {
-                    if !audio.options.dictating
-                        && !continuation
-                        && !crate::commands::accepts_turn(line, wake, audio.options.require_name)
-                    {
-                        if count {
-                            let direct = crate::commands::address(line, wake).unwrap_or(line);
-                            meters.health.missed(
-                                if crate::commands::addressed_elsewhere(direct, wake) {
-                                    health::Miss::Elsewhere
-                                } else {
-                                    health::Miss::Name
-                                },
-                            );
-                        }
-                        continue;
-                    }
-                }
-                let event = match result {
-                    Ok(line) if audio.overlap => {
+                if audio.overlap && !audio.options.dictating {
+                    if let Ok(line) = result {
                         let Some(action) = Interruption::parse_addressed(
                             &line,
-                            audio.isolated && !audio.options.dictating,
+                            audio.isolated,
                             audio.options.wake.as_deref(),
                         ) else {
                             continue;
                         };
-                        Event::Interrupted { epoch, action }
+                        if matches!(action, Interruption::LocalQuestion(_)) && !continuation {
+                            let repaired = crate::speech::repair_default_address(line, wake);
+                            let norm = crate::tools::normal(&repaired);
+                            if !crate::commands::accepts_turn(
+                                &norm,
+                                wake,
+                                audio.options.require_name,
+                            ) {
+                                continue;
+                            }
+                        }
+                        if tx
+                            .deliver(Event::Interrupted { epoch, action }, ticket)
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
+                    continue;
+                }
+                if let Some(line) = normalized.as_deref()
+                    && !audio.options.dictating
+                    && !continuation
+                    && !crate::commands::accepts_turn(line, wake, audio.options.require_name)
+                {
+                    if count {
+                        let direct = crate::commands::address(line, wake).unwrap_or(line);
+                        meters.health.missed(
+                            if crate::commands::addressed_elsewhere(direct, wake) {
+                                health::Miss::Elsewhere
+                            } else {
+                                health::Miss::Name
+                            },
+                        );
+                    }
+                    continue;
+                }
+                let event = match result {
                     Ok(line) if !line.trim().is_empty() => Event::Heard {
                         decision: router
                             .as_ref()
@@ -665,7 +687,9 @@ impl Voice {
         self.listening() || self.decoding()
     }
     pub fn occupied(&self) -> bool {
-        self.speech.busy() || self.input_pending()
+        self.speech.busy()
+            || self.levels.playing.load(Acquire) != 0
+            || self.input_pending()
     }
     pub fn speaking(&self) -> bool {
         self.levels.speaking.load(Acquire)

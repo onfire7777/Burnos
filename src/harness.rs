@@ -511,6 +511,36 @@ pub(crate) fn tool_catalog_query(action: &str, query: Option<&str>) -> String {
     }
 }
 
+fn find_case_insensitive_span<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+    if haystack.contains(needle) {
+        let start = haystack.find(needle)?;
+        return Some(&haystack[start..start + needle.len()]);
+    }
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let mut folded = String::with_capacity(haystack.len());
+    let mut map: Vec<(usize, usize)> = Vec::new();
+    for (orig_start, ch) in haystack.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lower_ch in ch.to_lowercase() {
+            for _ in 0..lower_ch.len_utf8() {
+                map.push((orig_start, orig_end));
+            }
+            folded.push(lower_ch);
+        }
+    }
+    let start = folded.find(&needle_lower)?;
+    let end = start + needle_lower.len();
+    if end == 0 || end > map.len() {
+        return None;
+    }
+    let orig_start = map[start].0;
+    let orig_end = map[end - 1].1;
+    haystack.get(orig_start..orig_end)
+}
+
 fn office_agent_request(asked: &str) -> Option<OfficeRequest<'_>> {
     for prefix in ["read document ", "show document ", "inspect document "] {
         if let Some(file) = asked.strip_prefix(prefix) {
@@ -537,16 +567,16 @@ fn office_agent_request(asked: &str) -> Option<OfficeRequest<'_>> {
         }
     }
     for prefix in ["search document ", "search office document "] {
-        if let Some(rest) = asked.strip_prefix(prefix) {
-            if let Some((file, query)) = rest.split_once(" for ") {
-                let file = file.trim();
-                let query = query.trim();
-                if office_extension(file) && !query.is_empty() {
-                    return Some(OfficeRequest {
-                        kind: OfficeKind::Find(query),
-                        file,
-                    });
-                }
+        if let Some(rest) = asked.strip_prefix(prefix)
+            && let Some((file, query)) = rest.split_once(" for ")
+        {
+            let file = file.trim();
+            let query = query.trim();
+            if office_extension(file) && !query.is_empty() {
+                return Some(OfficeRequest {
+                    kind: OfficeKind::Find(query),
+                    file,
+                });
             }
         }
     }
@@ -980,6 +1010,7 @@ impl Harness {
 
     pub fn toggle(&mut self) -> Reply {
         self.task_board = None;
+        self.preview_voice = None;
         self.providers.cancel_prompt();
         self.picker.cancel();
         self.interrupt_computer();
@@ -1009,6 +1040,14 @@ impl Harness {
         } else {
             Reply::new(Card::Caption, "Listening.")
         }
+    }
+
+    pub(crate) fn dismiss_ui(&mut self) {
+        self.task_board = None;
+        self.preview_voice = None;
+        self.applications.clear();
+        self.desktop.hide_grid();
+        self.desktop.dismiss_controls();
     }
 
     // A saved attempt may predate today's validation. Keep its history,
@@ -1789,14 +1828,20 @@ impl Harness {
                 Ok((Action::Visit(site), summary))
             }
             Tool::OpenApp { app } => {
-                let name = normal(&app);
+                if app.chars().any(char::is_control) {
+                    return Err("Name one installed app to open.".into());
+                }
+                let display = app.split_whitespace().collect::<Vec<_>>().join(" ");
+                let name = normal(&display);
                 applications::valid_name(&name)?;
-                let review = format!("Open {app}?");
+                let review = format!("Open {display}?");
                 Ok((Action::FocusApp(name, None), review))
             }
             Tool::OfficeEdit { path, old, new } => {
-                let rel = Path::new(&path);
-                if rel.is_absolute()
+                let cwd = self.cwd();
+                let rel_base = cwd.strip_prefix(&self.workspace).unwrap_or(Path::new(""));
+                let rel = rel_base.join(&path);
+                if Path::new(&path).is_absolute()
                     || rel
                         .components()
                         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -1807,7 +1852,7 @@ impl Harness {
                 }
                 let registry = crate::office::OfficeRegistry::with_builtins();
                 let doc = registry
-                    .read_file(&self.workspace, rel, &crate::office::ReadOptions::default())
+                    .read_file(&self.workspace, &rel, &crate::office::ReadOptions::default())
                     .map_err(|e| office_edit_error(&e))?;
                 let needle = old.to_lowercase();
                 let hits: Vec<_> = doc
@@ -1822,20 +1867,9 @@ impl Harness {
                     return Err("That text appears more than once. Name a smaller passage.".into());
                 }
                 let unit = &hits[0];
-                let actual = if unit.text.contains(&old) {
-                    old.clone()
-                } else {
-                    let lower = unit.text.to_lowercase();
-                    let start = lower
-                        .find(&needle)
-                        .ok_or("I couldn't find that text in the document.")?;
-                    let end = start.saturating_add(old.len());
-                    if unit.text.is_char_boundary(start) && unit.text.is_char_boundary(end) {
-                        unit.text[start..end].to_string()
-                    } else {
-                        old.clone()
-                    }
-                };
+                let actual = find_case_insensitive_span(&unit.text, &old)
+                    .ok_or("I couldn't find that text in the document.")?
+                    .to_string();
                 let batch = crate::office::EditBatch::single(
                     crate::office::EditOperation::ReplaceSubstring {
                         anchor: unit.anchor.clone(),
@@ -1844,7 +1878,7 @@ impl Harness {
                     },
                 );
                 let prepared = registry
-                    .propose_edit(&self.workspace, rel, &batch)
+                    .propose_edit(&self.workspace, &rel, &batch)
                     .map_err(|e| office_edit_error(&e))?;
                 let summary = if prepared.changes.is_empty() {
                     prepared.spoken_summary.clone()
@@ -1866,22 +1900,48 @@ impl Harness {
             }
             Tool::Settings { action, value } => {
                 let kind = action.trim().to_ascii_lowercase();
-                let summary = match (kind.as_str(), value.as_deref()) {
-                    ("volume_up", _) => "Turn BurnOS volume up?".into(),
-                    ("volume_down", _) => "Turn BurnOS volume down?".into(),
-                    ("set_volume", Some(v)) => format!("Set BurnOS volume to {v} percent?"),
-                    ("speed_up", _) => "Increase BurnOS speech speed?".into(),
-                    ("speed_down", _) => "Decrease BurnOS speech speed?".into(),
-                    ("set_speed", Some(v)) => format!("Set BurnOS speech speed to {v} percent?"),
-                    ("orb_smaller", _) => "Make the BurnOS orb smaller?".into(),
-                    ("orb_larger", _) => "Make the BurnOS orb larger?".into(),
-                    ("open", _) => "Open BurnOS voice settings?".into(),
-                    ("voices", _) => "Show available BurnOS voices?".into(),
-                    ("mute", _) => "Mute BurnOS?".into(),
-                    ("unmute", _) => "Unmute BurnOS?".into(),
+                let (validated_value, summary) = match (kind.as_str(), value.as_deref()) {
+                    ("volume_up", _) => (None, "Turn BurnOS volume up?".into()),
+                    ("volume_down", _) => (None, "Turn BurnOS volume down?".into()),
+                    ("set_volume", Some(v)) => {
+                        let clean = v
+                            .trim()
+                            .trim_end_matches(" percent")
+                            .trim_end_matches('%')
+                            .trim();
+                        let n = number(clean).filter(|&n| n <= 100).ok_or(
+                            "Choose a volume from zero to one hundred percent.",
+                        )?;
+                        (
+                            Some(n.to_string()),
+                            format!("Set BurnOS volume to {n} percent?"),
+                        )
+                    }
+                    ("speed_up", _) => (None, "Increase BurnOS speech speed?".into()),
+                    ("speed_down", _) => (None, "Decrease BurnOS speech speed?".into()),
+                    ("set_speed", Some(v)) => {
+                        let clean = v
+                            .trim()
+                            .trim_end_matches(" percent")
+                            .trim_end_matches('%')
+                            .trim();
+                        let n = number(clean).filter(|&n| (70..=150).contains(&n)).ok_or(
+                            "Choose a speech speed from seventy to one hundred fifty percent.",
+                        )?;
+                        (
+                            Some(n.to_string()),
+                            format!("Set BurnOS speech speed to {n} percent?"),
+                        )
+                    }
+                    ("orb_smaller", _) => (None, "Make the BurnOS orb smaller?".into()),
+                    ("orb_larger", _) => (None, "Make the BurnOS orb larger?".into()),
+                    ("open", _) => (None, "Open BurnOS voice settings?".into()),
+                    ("voices", _) => (None, "Show available BurnOS voices?".into()),
+                    ("mute", _) => (None, "Mute BurnOS?".into()),
+                    ("unmute", _) => (None, "Unmute BurnOS?".into()),
                     _ => return Err("Unsupported setting change.".into()),
                 };
-                Ok((Action::VoiceSetting(kind, value), summary))
+                Ok((Action::VoiceSetting(kind, validated_value), summary))
             }
             Tool::Tasks { action } => match action.trim().to_ascii_lowercase().as_str() {
                 "clear" => Ok((
@@ -2197,9 +2257,18 @@ impl Harness {
             Action::ReadClipboard => Ok(self
                 .clipboard_history_command("what did i copy earlier")
                 .unwrap_or_else(|| Reply::new(Card::Voice, "Your clipboard history is empty."))),
-            Action::Continuity(command) => self
-                .continuity_command(&command)
-                .ok_or("Job continuity isn't available right now.".into()),
+            Action::Continuity(command) => {
+                let reply = self
+                    .continuity_command(&command)
+                    .ok_or("Job continuity isn't available right now.")?;
+                if reply.card == Card::Error
+                    || reply.text == "Job continuity isn't available right now."
+                {
+                    Err(reply.text.into())
+                } else {
+                    Ok(reply)
+                }
+            }
             Action::SavedSkill(call) => self.approved_skill(call),
             Action::LearnTask { id, run, lesson } => self.save_task_lesson(id, run, lesson),
             Action::MemoryBrief(source, goal) => self.approved_brief(source, goal),
@@ -2557,7 +2626,11 @@ impl Harness {
                     spoken: "You can preview a voice by name. Try Bella, Nicole, Sarah, Sky, Adam, Michael, Emma, Isabella, George, or Lewis.".into()
                 }));
             }
-            "keep this voice" | "keep that voice" | "use that voice" | "save this voice" => {
+            "keep this voice"
+            | "keep that voice"
+            | "use this voice"
+            | "use that voice"
+            | "save this voice" => {
                 let choice = self
                     .preview_voice
                     .ok_or("Say preview and a voice name first.")?;
@@ -2825,6 +2898,9 @@ impl Harness {
                 | "remove all tasks"
                 | "remove tasks"
         ) {
+            if self.profile().jobs.iter().all(|j| j.role == Role::Talk) {
+                return Ok(Some(Reply::new(Card::Task, "There are no tasks to clear.")));
+            }
             return Ok(Some(self.review(
                 Action::ClearTasks,
                 "Stop active tasks and clear task history in this workspace? Chat history, project files, and Mnemosyne memories stay.".into(),
@@ -3258,39 +3334,39 @@ impl Harness {
     }
 
     fn registry_voice_command(&mut self, line: &str) -> Option<Reply> {
-        let skills = self.store.dir.join("skills");
-        register_saved_skills(&mut self.tool_registry, &skills);
         let asked = commands::polite(line);
-        let query = match asked {
+        let action = match asked {
             "what can i do here" | "show the tool catalog" | "list the tool catalog" => {
-                crate::registry::ListQuery::all()
+                Some((Some(crate::registry::ListQuery::all()), None, None))
             }
             "list tools" | "show tools" | "what tools are available" => {
-                crate::registry::ListQuery::tools()
+                Some((Some(crate::registry::ListQuery::tools()), None, None))
             }
             "what skills are available" | "list registered skills" => {
-                crate::registry::ListQuery::skills()
+                Some((Some(crate::registry::ListQuery::skills()), None, None))
             }
             _ => {
                 if let Some(target) = asked
                     .strip_prefix("describe tool ")
                     .or_else(|| asked.strip_prefix("describe skill "))
                 {
-                    return Some(Reply::new(
-                        Card::Voice,
-                        registry_describe(&self.tool_registry, target.trim()),
-                    ));
+                    Some((None, Some(target.trim()), None))
+                } else if let Some(utterance) = asked.strip_prefix("find a tool ") {
+                    Some((None, None, Some(utterance.trim())))
+                } else {
+                    None
                 }
-                if let Some(utterance) = asked.strip_prefix("find a tool ") {
-                    return Some(Reply::new(
-                        Card::Voice,
-                        registry_discover(&self.tool_registry, utterance.trim()),
-                    ));
-                }
-                return None;
             }
+        }?;
+        let skills = self.store.dir.join("skills");
+        register_saved_skills(&mut self.tool_registry, &skills);
+        let text = match action {
+            (Some(query), _, _) => registry_catalog(&self.tool_registry, query),
+            (_, Some(target), _) => registry_describe(&self.tool_registry, target),
+            (_, _, Some(utterance)) => registry_discover(&self.tool_registry, utterance),
+            _ => return None,
         };
-        Some(Reply::new(Card::Voice, registry_catalog(&self.tool_registry, query)))
+        Some(Reply::new(Card::Voice, text))
     }
 
     fn continuity_command(&mut self, raw: &str) -> Option<Reply> {
@@ -3323,11 +3399,14 @@ impl Harness {
                 "Job continuity isn't available right now.",
             ));
         }
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match jobs.try_finish() {
                 Ok(Some(turn)) => return Some(turn.reply),
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(2)),
-                Err(_) => {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(2))
+                }
+                _ => {
                     return Some(Reply::new(
                         Card::Voice,
                         "Job continuity isn't available right now.",
@@ -3395,10 +3474,10 @@ impl Harness {
             return "That text appears more than once. Name a smaller passage.".into();
         }
         let unit = &hits[0];
-        let Some(start) = unit.text.to_lowercase().find(&needle) else {
+        let Some(actual) = find_case_insensitive_span(&unit.text, old_text).map(str::to_string)
+        else {
             return format!("I couldn't find {old_text} in that document.");
         };
-        let actual = unit.text[start..start + old_text.len()].to_string();
         let batch = crate::office::EditBatch::single(crate::office::EditOperation::ReplaceSubstring {
             anchor: unit.anchor.clone(),
             old_text: actual,
@@ -3750,6 +3829,9 @@ impl Harness {
                 },
             ));
         }
+        if commands::urgent_stop(control) {
+            return Ok(self.stop_focus());
+        }
         if self.muted {
             return Ok(Reply::quiet());
         }
@@ -3766,8 +3848,33 @@ impl Harness {
                 "Please keep credentials out of speech.",
             ));
         }
-        if commands::urgent_stop(line) {
-            return Ok(self.stop_focus());
+        let polite_line = commands::polite(line);
+        if self.preview_voice.is_some()
+            && !matches!(
+                polite_line,
+                "keep this voice"
+                    | "keep that voice"
+                    | "use this voice"
+                    | "use that voice"
+                    | "save this voice"
+                    | "cancel preview"
+                    | "stop preview"
+                    | "go back to my voice"
+                    | "keep my voice"
+                    | "show voices"
+                    | "list voices"
+                    | "change voice"
+                    | "change your voice"
+                    | "what voices are available"
+                    | "cancel"
+                    | "never mind"
+                    | "nevermind"
+            )
+            && !line.starts_with("preview ")
+            && !line.starts_with("try voice ")
+            && !line.starts_with("sample voice ")
+        {
+            self.preview_voice = None;
         }
         if let Some(reply) = self.navigate(line)? {
             self.replaying = true;
@@ -3783,7 +3890,10 @@ impl Harness {
             if let Some(r) = self.rename_lesson(line)? {
                 return Ok(r);
             }
-            if matches!(line, "cancel" | "never mind" | "nevermind" | "deny" | "no") {
+            if matches!(
+                polite_line,
+                "cancel" | "never mind" | "nevermind" | "deny" | "no"
+            ) {
                 self.close_review(
                     Status::Cancelled,
                     "Cancelled before approval. Nothing was run.",
@@ -3794,7 +3904,7 @@ impl Harness {
                 return self.confirm(line, clear_start);
             }
             if !matches!(
-                line,
+                polite_line,
                 "stop"
                     | "stop that"
                     | "stop all tasks"
@@ -3895,14 +4005,14 @@ impl Harness {
         if matches!(line, "cancel everything" | "stop all tasks") {
             return Ok(self.hard_stop());
         }
-        if matches!(line, "cancel" | "never mind" | "nevermind") {
+        if matches!(polite_line, "cancel" | "never mind" | "nevermind") {
             self.stop_chat()?;
             self.projects.close();
             self.memory.interrupt();
             self.bump_speech();
             return Ok(Reply::silent(Card::Caption, "Dismissed."));
         }
-        if matches!(line, "stop talking" | "stop speaking" | "be quiet") {
+        if matches!(polite_line, "stop talking" | "stop speaking" | "be quiet") {
             return self.quiet();
         }
         if line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes") {
@@ -4016,42 +4126,25 @@ impl Harness {
             return Ok(Reply::new(Card::Welcome, decision::INTRO));
         }
         if matches!(
-            line,
+            commands::polite(line),
             "hide that"
                 | "dismiss"
+                | "close that"
+                | "hide it"
                 | "close settings"
                 | "clear highlights"
                 | "hide numbers"
                 | "clear the screen labels"
         ) {
+            self.dismiss_ui();
             return Ok(Reply::quiet());
         }
         #[cfg(target_os = "macos")]
-        if matches!(
-            commands::polite(line),
-            "check accessibility"
-                | "accessibility status"
-                | "check accessibility permission"
-                | "check accessibility permissions"
-                | "do you have accessibility access"
-                | "can you control my mac"
-        ) {
+        if answers::accessibility_check(commands::polite(line)) {
             return Ok(answers::accessibility_status());
         }
         #[cfg(target_os = "macos")]
-        if matches!(
-            commands::polite(line),
-            "open accessibility settings"
-                | "open accessibility"
-                | "accessibility settings"
-                | "request accessibility"
-                | "request accessibility permission"
-                | "enable accessibility"
-                | "grant accessibility"
-                | "fix accessibility"
-                | "fix accessibility permission"
-                | "fix accessibility permissions"
-        ) {
+        if answers::accessibility_open(commands::polite(line)) {
             return Ok(answers::request_accessibility());
         }
         if let Some(r) = self.settings(line)? {
@@ -6161,6 +6254,129 @@ mod tests {
             let words = h.pending.as_ref().unwrap().words.clone();
             let started = h.hear(&words);
             assert!(!started.text.is_empty(), "{}", started.text);
+
+            // Symlinks escaping workspace and non-PDF paths are rejected by PdfSources.
+            let outside = h.store.dir.join("outside.pdf");
+            fs::write(&outside, b"%PDF-1.4\noutside").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&outside, h.workspace.join("leak.pdf")).unwrap();
+            assert!(
+                brain::Tool::PdfSources {
+                    path: "leak.pdf".into()
+                }
+                .run(&h.workspace, &h.workspace, &stop)
+                .is_err()
+            );
+            assert!(
+                brain::Tool::PdfSources {
+                    path: "brief.md".into()
+                }
+                .run(&h.workspace, &h.workspace, &stop)
+                .is_err()
+            );
+
+            // Control characters in OpenApp and invalid Settings values are rejected pre-review.
+            assert!(
+                model_review(h, r#"{"tool":"open_app","app":"Calc\nConfirm"}"#).is_err()
+            );
+            assert!(
+                model_review(h, r#"{"tool":"settings","action":"set_volume","value":"loud"}"#)
+                    .is_err()
+            );
+            let vol_ok = model_review(
+                h,
+                r#"{"tool":"settings","action":"set_volume","value":"50%"}"#,
+            )
+            .unwrap();
+            assert!(
+                vol_ok.text.contains("Set BurnOS volume to 50 percent?")
+                    && !vol_ok.text.contains("50% percent"),
+                "{}",
+                vol_ok.text
+            );
+            h.hear("cancel");
+        });
+    }
+
+    #[test]
+    fn conversational_work_and_full_utterance_search_stay_in_chat() {
+        run(|h, _| {
+            h.awake = true;
+            let now = Instant::now();
+            let weak_work = crate::intent::Prediction {
+                intent: crate::intent::Intent::Work,
+                score: 0.431,
+                conversation: 0.509,
+                runner_up: crate::intent::Intent::Pair,
+                margin: 0.108,
+                target: None,
+                value: None,
+                console: None,
+                workers: Vec::new(),
+            };
+            let r = h.recognized(
+                "Describe a beach in two sentences.",
+                Some(&weak_work),
+                false,
+                now,
+            );
+            assert_eq!(r.card, Card::Caption, "expected chat, got {r:?}");
+            h.hard_stop();
+
+            let full_search = crate::intent::Prediction {
+                intent: crate::intent::Intent::SearchWeb,
+                score: 0.337,
+                conversation: 0.465,
+                runner_up: crate::intent::Intent::Discuss,
+                margin: 0.119,
+                target: Some("What is an example of a palindrome".into()),
+                value: None,
+                console: None,
+                workers: Vec::new(),
+            };
+            let r2 = h.recognized(
+                "What is an example of a palindrome?",
+                Some(&full_search),
+                false,
+                now,
+            );
+            assert_eq!(r2.card, Card::Caption, "expected chat, got {r2:?}");
+            h.hard_stop();
+
+            let real_work = crate::intent::Prediction {
+                intent: crate::intent::Intent::Work,
+                score: 0.727,
+                conversation: 0.065,
+                runner_up: crate::intent::Intent::Read,
+                margin: 0.359,
+                target: None,
+                value: None,
+                console: None,
+                workers: Vec::new(),
+            };
+            let r3 = h.recognized("Make a new file called notes.md.", Some(&real_work), false, now);
+            assert_eq!(r3.card, Card::Task, "expected agent task, got {r3:?}");
+            h.hard_stop();
+
+            let real_search = crate::intent::Prediction {
+                intent: crate::intent::Intent::SearchWeb,
+                score: 0.802,
+                conversation: 0.028,
+                runner_up: crate::intent::Intent::Find,
+                margin: 0.702,
+                target: Some("bread recipes".into()),
+                value: None,
+                console: None,
+                workers: Vec::new(),
+            };
+            let r4 = h.recognized(
+                "Search the web for bread recipes.",
+                Some(&real_search),
+                false,
+                now,
+            );
+            assert_eq!(r4.card, Card::Approval, "expected search review, got {r4:?}");
+            h.hear("cancel");
         });
     }
 }

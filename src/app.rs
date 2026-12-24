@@ -49,6 +49,7 @@ struct App {
     reply: Option<Reply>,
     overlay: Overlay,
     overlay_changed: bool,
+    ui_dirty: bool,
     until: Instant,
     hold_result: Instant,
     refresh_output: Instant,
@@ -75,7 +76,9 @@ impl App {
         }
         self.overlay = Overlay::from_reply(&r, mode, &mut self.h.desktop);
         self.overlay_changed = true;
+        self.ui_dirty = true;
         if !self.testing
+            && !self.h.muted
             && !r.spoken.is_empty()
             && (mode != store::Presentation::Written || r.spoken == speaker::PREVIEW)
         {
@@ -87,9 +90,14 @@ impl App {
             self.voice
                 .say(self.h.profile(), &r.spoken, preview, r.delivery)
         }
+        let brief = matches!(r.view, crate::harness::View::Standard)
+            && r.text.lines().count() <= 1
+            && r.text.chars().count() <= 90;
         let seconds = match r.card {
             Card::Task if matches!(r.view, crate::harness::View::Question { .. }) => 61,
             Card::Approval if self.h.has_pending() => 31,
+            Card::Settings if brief => (r.text.chars().count() / 12 + 4).clamp(5, 10),
+            Card::Error if brief => 12,
             Card::Welcome
             | Card::Settings
             | Card::Models
@@ -308,6 +316,8 @@ impl App {
                     self.voice.stop();
                     self.voice.discard();
                     let r = self.h.toggle();
+                    self.voice
+                        .configure(self.h.profile(), self.h.dictating, self.h.awake);
                     self.show(r);
                 }
             }
@@ -345,7 +355,12 @@ impl App {
             }
             Gesture::Dismiss => {
                 self.voice.stop();
+                self.menu_open = false;
                 self.reply = None;
+                self.overlay = Overlay::Hidden;
+                self.overlay_changed = true;
+                self.ui_dirty = true;
+                self.h.dismiss_ui();
                 if let Err(e) = self.h.dismiss_review() {
                     self.show(Reply::error(e))
                 }
@@ -433,18 +448,7 @@ impl App {
                     if self.testing {
                         eprintln!("Recognition {decode:.2?}")
                     }
-                    let quiet = matches!(
-                        crate::tools::normal(&line).as_str(),
-                        "stop talking"
-                            | "stop speaking"
-                            | "be quiet"
-                            | "dismiss"
-                            | "hide that"
-                            | "close settings"
-                            | "clear highlights"
-                            | "hide numbers"
-                            | "clear the screen labels"
-                    );
+                    let quiet = is_quiet_dismiss(&line, self.h.profile().wake.as_deref());
                     let clear_start = (!self.voice.input_pending()).then_some(started);
                     self.turn(quiet, |h| {
                         h.receive_transcript(
@@ -459,7 +463,13 @@ impl App {
                 Event::Interrupted { action, .. } => self.turn(true, |h| h.interrupt(action)),
                 Event::AudioDrop => self.turn(true, Harness::input_gap),
                 Event::RepeatHint { .. } => {
-                    if !self.h.has_pending() && !self.h.dictating {
+                    let allowed = !self.h.muted
+                        && !self.h.input_off
+                        && !self.h.has_pending()
+                        && !self.h.dictating
+                        && !self.h.profile().require_name
+                        && (self.h.profile().wake.is_none() || self.h.awake);
+                    if allowed {
                         self.turn(false, |_| {
                             Reply::new(Card::Voice, "I missed that. Please repeat.")
                         })
@@ -609,6 +619,7 @@ pub fn run(options: Launch) -> Result<()> {
         reply: None,
         overlay: Overlay::Hidden,
         overlay_changed: false,
+        ui_dirty: false,
         until: boot,
         hold_result: boot,
         refresh_output: boot,
@@ -639,18 +650,32 @@ pub fn run(options: Launch) -> Result<()> {
         if !app.h.store.requires_reopen() {
             app.provider_prompt(&window);
         }
+        if app.ui_dirty {
+            app.ui_dirty = false;
+            next = Instant::now();
+        }
         let now = Instant::now();
         if app.testing && app.h.has_readback() {
             heard = true
         }
         if now >= next {
             let state = app.state();
-            if (app.reply.is_none() && !matches!(app.overlay, Overlay::Hidden))
-                || app.overlay.stale(|pid| window.in_front(pid))
-            {
+            let stale_overlay = app.overlay.stale(|pid| window.in_front(pid));
+            if (app.reply.is_none() && !matches!(app.overlay, Overlay::Hidden)) || stale_overlay {
                 app.h.desktop.hide_grid();
                 app.overlay = Overlay::Hidden;
                 app.overlay_changed = true;
+                if stale_overlay
+                    && app.reply.as_ref().is_some_and(|r| {
+                        matches!(
+                            r.view,
+                            crate::harness::View::Grid(_) | crate::harness::View::Controls(_)
+                        )
+                    })
+                {
+                    app.h.desktop.dismiss_controls();
+                    app.reply = None;
+                }
             }
             if app.overlay_changed {
                 app.overlay_changed = false;
@@ -714,4 +739,52 @@ pub fn run(options: Launch) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn is_quiet_dismiss(line: &str, wake: Option<&str>) -> bool {
+    let norm = crate::tools::normal(line);
+    let control = crate::commands::address(&norm, wake).unwrap_or(&norm);
+    matches!(
+        crate::commands::polite(control),
+        "stop talking"
+            | "stop speaking"
+            | "be quiet"
+            | "dismiss"
+            | "hide that"
+            | "close that"
+            | "hide it"
+            | "close settings"
+            | "clear highlights"
+            | "hide numbers"
+            | "clear the screen labels"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h6_quiet_dismiss_handles_wake_and_polite_prefixes() {
+        for phrase in [
+            "Hide that",
+            "Hey BurnOS, hide that.",
+            "BurnOS, close settings",
+            "Burn-OS, dismiss!",
+            "Please close settings.",
+            "Can you hide that?",
+            "Hey BurnOS, stop talking.",
+            "BurnOS, clear highlights",
+            "Close that please",
+            "Hide it",
+        ] {
+            assert!(
+                is_quiet_dismiss(phrase, None),
+                "expected quiet dismiss match for {phrase:?}"
+            );
+        }
+        assert!(is_quiet_dismiss("Computer, close settings", Some("computer")));
+        assert!(!is_quiet_dismiss("Open settings", None));
+        assert!(!is_quiet_dismiss("BurnOS, what time is it?", None));
+    }
 }

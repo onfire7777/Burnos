@@ -78,7 +78,7 @@ pub fn play(
         return Err("Audio output unavailable".into());
     }
     let clock = Instant::now();
-    while clock.elapsed() < length + Duration::from_millis(42) && progress(clock.elapsed()) {
+    while clock.elapsed() < length + Duration::from_millis(120) && progress(clock.elapsed()) {
         sleep(Duration::from_millis(10));
     }
     // SAFETY: null sound stops this process's previous async playback.

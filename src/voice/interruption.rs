@@ -22,14 +22,19 @@ impl Interruption {
         isolated: bool,
         wake: Option<&str>,
     ) -> Option<Self> {
-        let text = normal(spoken);
+        let repaired = crate::speech::repair_default_address(spoken.to_owned(), wake);
+        let text = normal(&repaired);
         let text = commands::address(&text, wake).unwrap_or(&text);
         match text {
-            "stop everything" | "emergency stop" | "force stop" => Some(Self::Emergency),
+            "stop everything" | "emergency stop" | "force stop" | "cancel everything"
+            | "stop all tasks" => Some(Self::Emergency),
+            "cancel" => Some(Self::Stop),
             _ if commands::urgent_stop(text) => Some(Self::Stop),
             "stop talking" | "stop speaking" | "be quiet" | "hold on" | "wait" => Some(Self::Quiet),
             "mute" => Some(Self::Mute),
-            _ if isolated && question(text) => Some(Self::LocalQuestion(spoken.trim().to_string())),
+            _ if isolated && question(text) => {
+                Some(Self::LocalQuestion(repaired.trim().to_string()))
+            }
             _ => None,
         }
     }
@@ -120,6 +125,8 @@ mod tests {
             "Stop, stop.",
             "Please stop!",
             "Hey Burn OS, cancel that.",
+            "Cancel",
+            "Hey BurnOS, cancel.",
         ] {
             assert_eq!(
                 Interruption::parse(s, false),

@@ -73,7 +73,7 @@ pub(crate) fn name(s: &str) -> String {
 /// Fold unambiguous English spelling equivalences for speech recognition
 /// (for example "Groc Bot" <-> "Grok Bot"). Used only for exact full-name
 /// phonetic matches when unique across installed apps.
-fn phonetic(s: &str) -> String {
+pub(crate) fn phonetic(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -141,6 +141,10 @@ fn edit_distance_at_most_one(a: &str, b: &str) -> bool {
     edits + (a.len() - i) + (b.len() - j) <= 1
 }
 
+pub(crate) fn canonical_alias(key: &str) -> Option<&'static str> {
+    alias(key)
+}
+
 fn alias(key: &str) -> Option<&'static str> {
     Some(match key {
         "chrome" => "googlechrome",
@@ -152,7 +156,10 @@ fn alias(key: &str) -> Option<&'static str> {
         "teams" => "microsoftteams",
         "zoom" => "zoomus",
         "outlook" => "microsoftoutlook",
-        "settingsapp" => "systemsettings",
+        "settingsapp" | "systempreferences" => "systemsettings",
+        "applemusic" => "music",
+        "texteditor" => "textedit",
+        "calc" => "calculator",
         "firefoxbrowser" => "firefox",
         "telegramdesktop" => "telegram",
         "slackdesktop" => "slack",

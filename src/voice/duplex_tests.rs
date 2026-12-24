@@ -38,6 +38,51 @@ fn idle_microphone_is_a_bit_exact_passthrough() {
     assert!(!filter.returned_speech());
 }
 
+#[test]
+fn h1_multi_clause_transition_preserves_prior_clip_echo_history() {
+    let reference = Reference::default();
+    let mut filter = super::echo::Canceller::default();
+    // Clip 1: recognizable non-zero wave (16000 samples = 1s)
+    let clip1: Vec<f32> = (0..16000)
+        .map(|i| (i as f32 * 0.08).sin() * 0.4 + (i as f32 * 0.19).cos() * 0.25)
+        .collect();
+    let play1 = reference.start(clip1.clone());
+    let seq1 = reference.sequence();
+    let delay = 200 * 16; // 200 ms acoustic delay
+    for frame_idx in 0..50 {
+        let start = frame_idx * 320;
+        let mut mic = [0.0f32; 320];
+        for j in 0..320 {
+            let idx = start + j;
+            if idx >= delay && idx - delay < clip1.len() {
+                mic[j] = clip1[idx - delay] * 0.35;
+            }
+        }
+        assert!(filter.clean(&mut mic, seq1, &reference));
+    }
+    // Clip 1 ends and Clip 2 starts immediately (typical multi-clause Kokoro handoff)
+    drop(play1);
+    let clip2 = vec![0.0f32; 16000]; // quiet start of Clip 2 while Clip 1's echo tail arrives
+    let _play2 = reference.start(clip2);
+    let seq2 = reference.sequence();
+    // Feed 6 frames (120 ms) carrying Clip 1's delayed tail (200 ms delay -> still arriving!)
+    for frame_idx in 0..6 {
+        let start = 16000 + frame_idx * 320;
+        let mut mic = [0.0f32; 320];
+        for j in 0..320 {
+            let idx = start + j;
+            if idx >= delay && idx - delay < clip1.len() {
+                mic[j] = clip1[idx - delay] * 0.35;
+            }
+        }
+        assert!(filter.clean(&mut mic, seq2, &reference));
+    }
+    assert!(
+        filter.returned_speech(),
+        "Clip 1's delayed echo tail must still correlate after Clip 2 starts"
+    );
+}
+
 struct Scenario<'a> {
     speaker: &'a [f32],
     user: &'a [f32],

@@ -18,6 +18,8 @@ pub(super) struct Calculation {
     answer: i64,
     next: Instant,
     expiry: Instant,
+    hard_expiry: Instant,
+    last_poll: Instant,
 }
 
 fn request(line: &str) -> Option<&str> {
@@ -27,18 +29,20 @@ fn request(line: &str) -> Option<&str> {
         .strip_prefix("use calculator to ")
         .or_else(|| plain.strip_prefix("use the calculator to "))
     {
-        return ["enter ", "calculate ", "work out ", "type "]
+        return ["enter ", "calculate ", "compute ", "work out ", "type ", "do "]
             .into_iter()
             .find_map(|verb| body.strip_prefix(verb));
     }
-    ["enter ", "calculate ", "work out ", "type "]
+    ["enter ", "calculate ", "compute ", "work out ", "type "]
         .into_iter()
         .find_map(|p| plain.strip_prefix(p))
         .and_then(|s| {
             s.strip_suffix(" in calculator")
                 .or_else(|| s.strip_suffix(" into calculator"))
+                .or_else(|| s.strip_suffix(" on calculator"))
                 .or_else(|| s.strip_suffix(" in the calculator"))
                 .or_else(|| s.strip_suffix(" into the calculator"))
+                .or_else(|| s.strip_suffix(" on the calculator"))
         })
 }
 
@@ -125,6 +129,8 @@ impl Harness {
             answer,
             next: now,
             expiry: now,
+            hard_expiry: now,
+            last_poll: now,
         };
         Ok(Some(self.review(
             Action::Calculate(Box::new(calc)),
@@ -151,6 +157,8 @@ impl Harness {
         // Let pending voice events arrive before dispatching anything.
         calc.next = now + Duration::from_millis(90);
         calc.expiry = now + Duration::from_secs(5);
+        calc.hard_expiry = now + Duration::from_secs(15);
+        calc.last_poll = now;
         self.calculation = Some(calc);
         Ok(Reply::silent(Card::Desktop, "Checking Calculator…"))
     }
@@ -165,10 +173,19 @@ impl Harness {
         if self.muted || self.input_off || self.dictating || !self.awake || self.has_pending() {
             return Err(calculator::CHANGED.into());
         }
-        if now >= c.expiry {
+        if now >= c.expiry || now >= c.hard_expiry {
             return Err(calculator::UNVERIFIED.into());
         }
-        if occupied || now < c.next {
+        let elapsed = now.saturating_duration_since(c.last_poll);
+        c.last_poll = now;
+        if occupied {
+            // Pause the active timeout for actual elapsed wall time while voice
+            // I/O is busy, strictly bounded by `hard_expiry`.
+            c.expiry = (c.expiry + elapsed).min(c.hard_expiry);
+            self.calculation = Some(c);
+            return Ok(None);
+        }
+        if now < c.next {
             self.calculation = Some(c);
             return Ok(None);
         }

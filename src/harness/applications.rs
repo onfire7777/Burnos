@@ -147,7 +147,31 @@ pub(super) fn open_request(line: &str) -> Option<&str> {
         .strip_prefix("application ")
         .or_else(|| name.strip_prefix("app "))
         .unwrap_or(name);
+    if name == "settings app" {
+        return Some("system settings");
+    }
     Some(name.strip_suffix(" app").unwrap_or(name))
+}
+
+fn is_app_list_request(plain: &str) -> bool {
+    matches!(
+        plain,
+        "show apps"
+            | "show my apps"
+            | "show all apps"
+            | "show me my apps"
+            | "show installed apps"
+            | "show running apps"
+            | "list apps"
+            | "list my apps"
+            | "list installed apps"
+            | "list applications"
+            | "show applications"
+            | "what apps can you open"
+            | "what apps do i have"
+            | "what apps are installed"
+            | "what apps are running"
+    )
 }
 
 /// App identity is a narrow OS query. It never opens the window tree
@@ -213,8 +237,14 @@ impl Harness {
                 {
                     let mut names = std::collections::BTreeSet::new();
                     for item in items {
-                        names.insert(normal(&item.label));
-                        names.insert(crate::platform::applications::name(&item.label));
+                        let norm = normal(&item.label);
+                        let compact = crate::platform::applications::name(&item.label);
+                        let sound = crate::platform::applications::phonetic(&compact);
+                        names.insert(norm);
+                        names.insert(compact);
+                        if !sound.is_empty() {
+                            names.insert(format!("ph:{sound}"));
+                        }
                     }
                     let _ = tx.send(names);
                 }
@@ -246,7 +276,17 @@ impl Harness {
     pub(super) fn app_scope(&mut self, line: &str) -> Result<Option<Reply>> {
         let plain = commands::polite(line);
         if let Some(rx) = self.applications.scan.as_ref() {
-            match rx.try_recv() {
+            let received = if self.applications.asking.is_some() && self.applications.names.is_empty()
+            {
+                rx.recv_timeout(Duration::from_millis(200))
+                    .map_err(|e| match e {
+                        mpsc::RecvTimeoutError::Timeout => mpsc::TryRecvError::Empty,
+                        mpsc::RecvTimeoutError::Disconnected => mpsc::TryRecvError::Disconnected,
+                    })
+            } else {
+                rx.try_recv()
+            };
+            match received {
                 Ok(items) => {
                     self.applications.names = items;
                     self.applications.scan = None;
@@ -256,22 +296,15 @@ impl Harness {
             }
         }
         let known = |name: &str| {
+            let compact = crate::platform::applications::name(name);
+            let aliased = crate::platform::applications::canonical_alias(&compact);
+            let sound = crate::platform::applications::phonetic(&compact);
             self.applications.names.contains(name)
-                || self
-                    .applications
-                    .names
-                    .contains(&crate::platform::applications::name(name))
+                || self.applications.names.contains(&compact)
+                || aliased.is_some_and(|a| self.applications.names.contains(a))
+                || (!sound.is_empty() && self.applications.names.contains(&format!("ph:{sound}")))
         };
-        if matches!(
-            plain,
-            "show apps"
-                | "show my apps"
-                | "show installed apps"
-                | "list apps"
-                | "list applications"
-                | "show applications"
-                | "what apps can you open"
-        ) {
+        if is_app_list_request(plain) {
             return Ok(Some(self.ask_app_name()));
         }
         if let Some((start, turn)) = self.applications.asking.take()
@@ -283,7 +316,7 @@ impl Harness {
             return self.launch(AppRequest::Open(plain.to_owned())).map(Some);
         }
         if let Some(app) = open_request(plain)
-            && known(app)
+            && (known(app) || app == "system settings")
             && !matches!(
                 app,
                 "terminal" | "settings" | "a terminal" | "another terminal" | "new terminal"
@@ -356,16 +389,7 @@ impl Harness {
     pub(super) fn application_command(&mut self, line: &str) -> Result<Option<Reply>> {
         let plain = commands::polite(line);
         let (plain, inspect) = controls::split(plain);
-        let request = if matches!(
-            plain,
-            "show apps"
-                | "show my apps"
-                | "show installed apps"
-                | "list apps"
-                | "list applications"
-                | "show applications"
-                | "what apps can you open"
-        ) {
+        let request = if is_app_list_request(plain) {
             return Ok(Some(self.ask_app_name()));
         } else if matches!(plain, "more apps" | "next apps" | "previous apps") {
             return self
@@ -498,6 +522,7 @@ impl Harness {
                 )))
             }
             Outcome::Opened(label, activated) => {
+                let had_activated = activated.is_some();
                 let pid = activated.as_ref().map(|front| front.pid);
                 let verified = activated
                     .as_ref()
@@ -520,6 +545,9 @@ impl Harness {
                     self.verify_computer("The requested app was observed in front.".into());
                     format!("{label} is in front.")
                 } else {
+                    if !had_activated {
+                        self.verify_computer(format!("Opened {label}."));
+                    }
                     format!("Opening {label}.")
                 };
                 Ok(Some(Reply::new(Card::Desktop, result)))
@@ -839,6 +867,35 @@ mod tests {
         assert_eq!(hear(&mut h, "Open a terminal").card, Card::Terminal);
         assert_eq!(hear(&mut h, "Open settings").card, Card::Settings);
         assert!(h.profile().history.is_empty() && h.profile().jobs.is_empty());
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn h7_post_show_apps_followup_accepts_aliases_and_phonetics() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false).with_launcher(fake),
+        )?;
+        let ask = hear(&mut h, "Show apps");
+        assert_eq!(ask.card, Card::Desktop);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let r = hear(&mut h, "VS Code");
+        assert_eq!(
+            r.spoken, "Opening Visual Studio Code.",
+            "Post-'Show apps' follow-up alias 'VS Code' should open app: {r:?}"
+        );
+        let ask2 = hear(&mut h, "Show apps");
+        assert_eq!(ask2.card, Card::Desktop);
+        let r2 = hear(&mut h, "Groc Bot");
+        assert_eq!(
+            r2.spoken, "Opening Grok Bot.",
+            "Post-'Show apps' follow-up phonetic 'Groc Bot' should open app: {r2:?}"
+        );
         drop(h);
         fs::remove_dir_all(dir)?;
         Ok(())

@@ -159,7 +159,8 @@ pub(crate) fn overlap(model: &Model, samples: &[f32]) -> Result<String> {
 
 fn stop_candidate(raw: &str) -> bool {
     let line = crate::tools::normal(raw);
-    if crate::commands::urgent_stop(&line) {
+    let line = crate::commands::address(&line, None).unwrap_or(&line);
+    if crate::commands::urgent_stop(line) {
         return false;
     }
     let mut words = line
@@ -187,6 +188,14 @@ fn stop_candidate(raw: &str) -> bool {
             _ => false,
         }
 }
+pub(crate) fn repair_default_address(original: String, wake: Option<&str>) -> String {
+    if matches!(wake, None | Some("hey burnos" | "hey burn os")) {
+        default_address(original)
+    } else {
+        original
+    }
+}
+
 /// Parakeet may render the spelled-out OS ending as one syllable. Match
 /// only measured, complete tokens in the address position. A common phrase
 /// such as "burn us", a review response and a dictated payload stay literal.
@@ -289,15 +298,11 @@ pub fn recognize(
             && !alt.text.trim().is_empty()
             && !script_mismatch(&alt.text)
         {
-            return Ok(if wake.is_none() {
-                default_address(alt.text)
-            } else {
-                alt.text
-            });
+            return Ok(repair_default_address(alt.text, wake));
         }
     }
-    if !dictating && wake.is_none() {
-        return Ok(default_address(original));
+    if !dictating {
+        return Ok(repair_default_address(original, wake));
     }
     if dictating
         && let Some(name) = wake

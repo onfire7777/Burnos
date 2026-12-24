@@ -31,21 +31,56 @@ pub enum Progress {
     Verified,
 }
 
-// Ignore directional formatting used by the macOS and Windows displays.
-// Reject decimal separators, exponents, unknown symbols and extra text.
+// Ignore directional formatting and valid US thousands grouping (e.g. 1,000)
+// used by the macOS and Windows displays. Reject decimal commas (4,2),
+// decimal points, exponents, unknown symbols and extra text.
 fn canonical(text: &str) -> Option<String> {
     if text.len() > 128 {
         return None;
     }
-    let mut out = String::new();
+    let mut raw = String::new();
     for c in text.chars() {
         match c {
-            '0'..='9' | '+' | '-' | '*' | '/' | '=' => out.push(c),
-            '−' => out.push('-'),
-            '×' => out.push('*'),
-            '÷' => out.push('/'),
+            '0'..='9' | '+' | '-' | '*' | '/' | '=' | ',' => raw.push(c),
+            '−' => raw.push('-'),
+            '×' => raw.push('*'),
+            '÷' => raw.push('/'),
             ' ' | '\u{00a0}' | '\u{202f}' | '\u{200e}' | '\u{200f}' | '\u{2066}'..='\u{2069}' => (),
             _ => return None,
+        }
+    }
+    // Validate every comma strictly as a US thousands separator: 1..=3 digits
+    // before the first comma of a number, and exactly 3 digits after each comma.
+    let mut out = String::with_capacity(raw.len());
+    let mut start = 0;
+    let bytes = raw.as_bytes();
+    while start < bytes.len() {
+        if bytes[start].is_ascii_digit() || bytes[start] == b',' {
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b',') {
+                end += 1;
+            }
+            let num = &raw[start..end];
+            if num.contains(',') {
+                let mut groups = num.split(',');
+                let first = groups.next()?;
+                if first.is_empty() || first.len() > 3 || first.starts_with('0') {
+                    return None;
+                }
+                out.push_str(first);
+                for g in groups {
+                    if g.len() != 3 {
+                        return None;
+                    }
+                    out.push_str(g);
+                }
+            } else {
+                out.push_str(num);
+            }
+            start = end;
+        } else {
+            out.push(bytes[start] as char);
+            start += 1;
         }
     }
     Some(out)
@@ -207,5 +242,32 @@ mod tests {
         for wrong in ["41", "4.2", "42 or 0", "42.0", "4,2", "42\n", "4\u{0000}2"] {
             assert!(s.mac(wrong).is_err());
         }
+    }
+
+    #[test]
+    fn h10_mac_calculator_accepts_us_thousands_separators_but_rejects_decimal_commas() {
+        let step = Step {
+            pid: 42,
+            id: 1,
+            bind: false,
+            keys: "1000+250=".into(),
+            key: Some('+'),
+            entered: "1000".into(),
+            result: None,
+        };
+        assert_eq!(step.mac("1,000").unwrap(), Progress::Sent);
+        let done = Step {
+            pid: 42,
+            id: 1,
+            bind: false,
+            keys: "1000+250=".into(),
+            key: None,
+            entered: "1000+250=".into(),
+            result: Some(1250),
+        };
+        assert_eq!(done.mac("1,250").unwrap(), Progress::Verified);
+        assert!(done.mac("12,50").is_err());
+        assert!(done.mac("1,25").is_err());
+        assert!(done.mac("0,125").is_err());
     }
 }

@@ -66,7 +66,7 @@ impl<P: AxProvider, C: AxClock> Native<P, C> {
             let wanted = if fields {
                 s.editable && matches!(s.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox")
             } else {
-                s.enabled == Some(true)
+                s.enabled != Some(false)
                     && matches!(
                         s.role.as_str(),
                         "AXButton"

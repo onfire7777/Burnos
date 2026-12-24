@@ -75,8 +75,10 @@ fn encode(phonemes: &str, british: bool) -> Vec<u8> {
 /// Strip pronunciation markup from untrusted output. A source cannot use
 /// Misaki overrides to secretly change a review prompt's spoken wording.
 pub fn plain(text: &str) -> String {
-    text.replace(['[', ']', '{', '}'], " ")
-        .replace("BurnOS", "Burn O S")
+    let cleaned = text
+        .replace(['[', ']', '{', '}', '`'], " ")
+        .replace("**", " ")
+        .replace("__", " ")
         .replace("--locked", "dash dash locked")
         .replace("API", "A P I")
         .replace("GGUF", "G G U F")
@@ -88,8 +90,28 @@ pub fn plain(text: &str) -> String {
         .replace("Cargo.toml", "Cargo dot T O M L")
         .replace("CPU", "C P U")
         .replace("TTS", "T T S")
-        .replace('’', "'")
+        .replace("PDF", "P D F")
+        .replace("OCR", "O C R")
+        .replace("MCP", "M C P")
+        .replace("JSON", "J S O N")
+        .replace("URL", "U R L")
+        .replace("CLI", "C L I")
+        .replace("WAV", "W A V")
+        .replace('’', "'");
+    cleaned
         .split_whitespace()
+        .map(|token| {
+            let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '\'');
+            let stem = trimmed
+                .strip_suffix("'s")
+                .or_else(|| trimmed.strip_suffix("'S"))
+                .unwrap_or(trimmed);
+            if stem.eq_ignore_ascii_case("burnos") {
+                token.replacen(stem, "Burn O S", 1)
+            } else {
+                token.to_owned()
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }

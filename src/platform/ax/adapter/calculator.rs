@@ -84,7 +84,7 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
                     {
                         if buttons.contains_key(&k)
                             || !self.actions(&node)?.iter().any(|a| a == "AXPress")
-                            || self.batch(&node, &[A::Enabled])?.flag(A::Enabled)? != Some(true)
+                            || self.batch(&node, &[A::Enabled])?.flag(A::Enabled)? == Some(false)
                         {
                             return Err(CHANGED.into());
                         }
@@ -172,9 +172,14 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
             return Err(UNVERIFIED.into());
         }
         let value = match self.read(&p.display, A::Value)? {
-            Some(V::String(v)) => v,
+            Some(V::String(v)) if !v.is_empty() => v,
             Some(V::Int(n)) => n.to_string(),
-            None => self
+            Some(V::Float(f))
+                if f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 =>
+            {
+                format!("{}", f as i64)
+            }
+            Some(V::String(_)) | None => self
                 .batch(&p.display, &[A::Title])?
                 .text(A::Title)
                 .ok_or(UNVERIFIED)?,
@@ -203,7 +208,7 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
             }
             let state = self.batch(node, &[A::Identifier, A::Enabled])?;
             if state.text(A::Identifier).as_deref().and_then(button) != Some(key)
-                || state.flag(A::Enabled)? != Some(true)
+                || state.flag(A::Enabled)? == Some(false)
                 || !self.actions(node)?.iter().any(|a| a == "AXPress")
             {
                 return Err(CHANGED.into());

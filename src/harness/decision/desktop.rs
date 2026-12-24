@@ -32,7 +32,7 @@ impl Harness {
             I::Launch => {
                 if line.contains(" and ")
                     || line.contains(" in my browser")
-                    || line.split_whitespace().any(|w| {
+                    || (line.split_whitespace().any(|w| {
                         matches!(
                             w,
                             "folder"
@@ -40,7 +40,6 @@ impl Harness {
                                 | "terminal"
                                 | "website"
                                 | "file"
-                                | "settings"
                                 | "control"
                                 | "link"
                                 | "field"
@@ -50,7 +49,9 @@ impl Harness {
                                 | "task"
                                 | "square"
                         )
-                    })
+                    }) || (line.split_whitespace().any(|w| w == "settings")
+                        && !line.contains("system settings")
+                        && !line.contains("settings app")))
                     || line.starts_with("open app ")
                     || line.starts_with("switch to ")
                 {
@@ -95,6 +96,9 @@ impl Harness {
                     return Ok(None);
                 };
                 let site = if p.intent == I::SearchWeb {
+                    if normal(target) == line {
+                        return Ok(None);
+                    }
                     // A guessed search is reviewed even when the speaker has
                     // enabled quick search for precisely specified queries.
                     let engine = browser::explicit_engine(line).unwrap_or(self.profile().web.engine);

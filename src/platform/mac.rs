@@ -65,6 +65,7 @@ pub struct Window {
     mode: Retained<NSString>,
     space: Owned,
     center: NSPoint,
+    drawn_center: NSPoint,
     area: NSRect,
     displayed: bool,
     drag: Option<(NSPoint, NSPoint, bool)>,
@@ -118,7 +119,7 @@ impl Window {
             let _: () = msg_send![&*view,setWantsLayer:true];
             let _: () = msg_send![&*panel,setContentView:&*view];
             let mode = NSString::from_str("kCFRunLoopDefaultMode");
-            Ok(Self {
+            let mut win = Self {
                 app,
                 panel,
                 orb_layer,
@@ -130,12 +131,17 @@ impl Window {
                 area,
                 space: Owned::new(CGColorSpaceCreateWithName(kCGColorSpaceSRGB))?,
                 center,
+                drawn_center: center,
                 displayed: false,
                 drag: None,
                 last_size: NSSize::new(0., 0.),
                 top: false,
                 orb: 210.,
-            })
+            };
+            if location.is_some() {
+                win.refresh_area(center);
+            }
+            Ok(win)
         })
     }
     pub fn scale(&self) -> f32 {
@@ -143,20 +149,41 @@ impl Window {
         let n: f64 = unsafe { msg_send![&*self.panel, backingScaleFactor] };
         n as f32
     }
+    fn refresh_area(&mut self, point: NSPoint) {
+        // SAFETY: NSScreen.screens is read on the main AppKit thread.
+        unsafe {
+            let screens: Option<Retained<Obj>> = msg_send![class!(NSScreen), screens];
+            if let Some(screens) = screens {
+                let count: usize = msg_send![&*screens, count];
+                for i in 0..count {
+                    let screen: *mut Obj = msg_send![&*screens, objectAtIndex:i];
+                    if screen.is_null() {
+                        continue;
+                    }
+                    let frame: NSRect = msg_send![screen, frame];
+                    if point.x >= frame.origin.x
+                        && point.x <= frame.origin.x + frame.size.width
+                        && point.y >= frame.origin.y
+                        && point.y <= frame.origin.y + frame.size.height
+                    {
+                        self.area = msg_send![screen, visibleFrame];
+                        return;
+                    }
+                }
+            }
+            if let Some(screen) = msg_send![class!(NSScreen), mainScreen] {
+                let screen: Retained<Obj> = screen;
+                self.area = msg_send![&*screen, visibleFrame];
+            }
+        }
+    }
     fn place(&mut self) {
         let size = self.last_size;
-        let min_x = self.area.origin.x + size.width / 2.;
-        let min_y = self.area.origin.y;
-        self.center.x = self.center.x.clamp(
-            min_x,
-            (self.area.origin.x + self.area.size.width - size.width / 2.).max(min_x),
-        );
-        self.center.y = self.center.y.clamp(
-            min_y,
-            (self.area.origin.y + self.area.size.height - size.height).max(min_y),
-        );
+        // Clamp only the rendered frame so transient panels never permanently
+        // displace the user's resting orb position away from screen edges.
+        self.drawn_center = clamp_center(self.center, size, self.area);
         let rect = NSRect::new(
-            NSPoint::new(self.center.x - size.width / 2., self.center.y),
+            NSPoint::new(self.drawn_center.x - size.width / 2., self.drawn_center.y),
             size,
         );
         // SAFETY: the panel is owned on this thread and the size is finite.
@@ -267,8 +294,8 @@ impl Window {
                 match kind {
                     1 => {
                         let count: isize = msg_send![e, clickCount];
-                        let on_orb = mouse.y <= self.center.y + self.orb;
-                        if count == 2 {
+                        let on_orb = point_on_orb(mouse, self.drawn_center, self.orb);
+                        if count == 2 && on_orb {
                             self.drag = None;
                             return Some(Gesture::Double);
                         }
@@ -277,9 +304,15 @@ impl Window {
                     }
                     6 => {
                         if let Some((from, anchor, _)) = self.drag {
-                            self.center = NSPoint::new(
+                            let target = NSPoint::new(
                                 anchor.x + mouse.x - from.x,
                                 anchor.y + mouse.y - from.y,
+                            );
+                            self.refresh_area(mouse);
+                            self.center = clamp_center(
+                                target,
+                                NSSize::new(self.orb, self.orb),
+                                self.area,
                             );
                             self.place()
                         }
@@ -399,5 +432,50 @@ impl Window {
                 .map(|s| crate::cloud::Secret::parse(s.to_string().into_bytes()))
                 .transpose()
         })
+    }
+}
+
+fn clamp_center(center: NSPoint, size: NSSize, area: NSRect) -> NSPoint {
+    let min_x = area.origin.x + size.width / 2.;
+    let min_y = area.origin.y;
+    NSPoint::new(
+        center
+            .x
+            .clamp(min_x, (area.origin.x + area.size.width - size.width / 2.).max(min_x)),
+        center
+            .y
+            .clamp(min_y, (area.origin.y + area.size.height - size.height).max(min_y)),
+    )
+}
+
+fn point_on_orb(mouse: NSPoint, drawn_center: NSPoint, orb: f64) -> bool {
+    let half = orb / 2.;
+    (mouse.x - drawn_center.x).abs() <= half
+        && mouse.y >= drawn_center.y
+        && mouse.y <= drawn_center.y + orb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h8_clamp_center_preserves_resting_position_and_point_on_orb_checks_both_axes() {
+        let area = NSRect::new(NSPoint::new(0., 0.), NSSize::new(1440., 900.));
+        let resting = NSPoint::new(1320., 690.);
+        let expanded = clamp_center(resting, NSSize::new(400., 500.), area);
+        assert_eq!(expanded.x, 1240.);
+        assert_eq!(expanded.y, 400.);
+        // Collapsing back to the 210x210 orb restores the exact resting edge position.
+        let collapsed = clamp_center(resting, NSSize::new(210., 210.), area);
+        assert_eq!(collapsed.x, 1320.);
+        assert_eq!(collapsed.y, 690.);
+
+        // Click inside the orb circle/square hits orb; clicks in transparent side flanks do not.
+        let drawn = NSPoint::new(720., 100.);
+        assert!(point_on_orb(NSPoint::new(720., 205.), drawn, 210.));
+        assert!(!point_on_orb(NSPoint::new(560., 205.), drawn, 210.));
+        assert!(!point_on_orb(NSPoint::new(880., 205.), drawn, 210.));
+        assert!(!point_on_orb(NSPoint::new(720., 360.), drawn, 210.));
     }
 }

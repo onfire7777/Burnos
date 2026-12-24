@@ -12,7 +12,7 @@ const QUESTIONS: &[&str] = &[
     "What is the capital of France?",
     "Why is the sky blue?",
     "Explain what a compiler does in two sentences.",
-    "What is five times six?",
+    "Explain in one sentence why ice floats on water.",
     "Tell me a two sentence story about a dog.",
     "What are two ways I can focus while studying?",
     "Which is bigger, the sun or the moon, and why?",

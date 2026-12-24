@@ -96,8 +96,17 @@ impl Output {
             // Keep fixed first-run prompts playable while heavier assets load.
             let dir = root.join("kokoro");
             let path = dir.clone();
-            let mut warming = preload.then(|| thread::spawn(move || Synth::new(&path, initial)));
-            let mut engine = None;
+            let mut warming = preload.then(|| {
+                thread::spawn(move || -> Result<Synth> {
+                    let mut synth = Synth::new(&path, initial)?;
+                    // Warm Accelerate/Rayon kernels and neural G2P before the first turn.
+                    let _ = synth.render("Hi.", initial, 100);
+                    Ok(synth)
+                })
+            });
+            let mut engine: Option<Synth> = None;
+            let mut load_error: Option<String> = None;
+            let mut opening_cue: Option<(u64, u64, String)> = None;
             while incoming.recv().is_ok() {
                 loop {
                     let Some(Speak {
@@ -131,16 +140,40 @@ impl Output {
                     };
                     let mut generate = || -> Result<()> {
                         if let Some(audio) = speaker::cue(&root, index, speed, &text) {
+                            if let Delivery::Opening(job, run) = delivery {
+                                opening_cue = Some((job, run, text.clone()));
+                                if let Some(synth) = engine.as_mut() {
+                                    synth.note_opening(job, run, &text);
+                                }
+                            } else {
+                                opening_cue = None;
+                            }
                             return deliver(audio);
                         }
                         if engine.is_none() {
-                            engine = Some(if let Some(task) = warming.take() {
-                                task.join().map_err(|_| "Voice model loader stopped")??
+                            if let Some(err) = load_error.as_deref() {
+                                return Err(err.into());
+                            }
+                            let loaded = if let Some(task) = warming.take() {
+                                task.join()
+                                    .map_err(|_| "Voice model loader stopped".into())
+                                    .and_then(|r| r)
                             } else {
-                                Synth::new(&dir, index)?
-                            });
+                                Synth::new(&dir, index)
+                            };
+                            match loaded {
+                                Ok(s) => engine = Some(s),
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    load_error = Some(msg.clone());
+                                    return Err(msg.into());
+                                }
+                            }
                         }
                         let synth = engine.as_mut().ok_or("Local speech is unavailable")?;
+                        if let Some((job, run, cue_text)) = opening_cue.take() {
+                            synth.note_opening(job, run, &cue_text);
+                        }
                         synth.speak_part(delivery, &text, index, speed, cancelled, deliver)
                     };
                     if let Err(e) = generate()

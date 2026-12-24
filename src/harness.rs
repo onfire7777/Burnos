@@ -2,6 +2,7 @@
 mod answers;
 pub(crate) use answers::without_prediction;
 mod applications;
+mod approval;
 mod browser;
 mod calculator;
 mod clarify;
@@ -1939,6 +1940,21 @@ impl Harness {
                     ("voices", _) => (None, "Show available BurnOS voices?".into()),
                     ("mute", _) => (None, "Mute BurnOS?".into()),
                     ("unmute", _) => (None, "Unmute BurnOS?".into()),
+                    ("approval_status", _) => (None, "Show BurnOS approval settings?".into()),
+                    ("set_approval", Some(v)) => {
+                        let mode = crate::store::ApprovalMode::parse(v).ok_or(
+                            "Choose confirm, smart, or auto for approval settings.",
+                        )?;
+                        let canonical = match mode {
+                            crate::store::ApprovalMode::Confirm => "confirm",
+                            crate::store::ApprovalMode::Smart => "smart",
+                            crate::store::ApprovalMode::Auto => "auto",
+                        };
+                        (
+                            Some(canonical.into()),
+                            format!("Change BurnOS approval settings to {}?", mode.spoken_name()),
+                        )
+                    }
                     _ => return Err("Unsupported setting change.".into()),
                 };
                 Ok((Action::VoiceSetting(kind, validated_value), summary))
@@ -1989,6 +2005,12 @@ impl Harness {
         self.review_for(action, summary, None)
     }
     fn review_for(&mut self, action: Action, summary: String, owner: Option<(u64, u64)>) -> Reply {
+        if !approval::requires_approval(self.profile().approval_mode, &action, owner.is_some()) {
+            self.pending = None;
+            return self
+                .execute_action(action, owner)
+                .unwrap_or_else(Reply::error);
+        }
         let summary = if matches!(
             action,
             Action::Execute(..) | Action::Edit(_) | Action::Directory(_)
@@ -2022,21 +2044,24 @@ impl Harness {
             return Err("Confirmation expired or did not match. Nothing was run.".into());
         }
         let p = self.pending.take().ok_or("Review unavailable.")?;
-        if let Some(owner) = p.owner {
+        self.execute_action(p.action, p.owner)
+    }
+    fn execute_action(&mut self, action: Action, owner: Option<(u64, u64)>) -> Result<Reply> {
+        if let Some(owner) = owner {
             self.begin_action(owner)?
         }
-        if let Action::Remember(text) = &p.action {
-            let result = self.save_approved(text.clone(), p.owner);
+        if let Action::Remember(text) = &action {
+            let result = self.save_approved(text.clone(), owner);
             if let Err(e) = &result
-                && let Some(owner) = p.owner
+                && let Some(owner) = owner
             {
                 self.settle(owner, false, e.to_string())?;
             }
             return result;
         }
         let initial = self.profile().next_id;
-        let outcome = self.perform(p.action, p.owner);
-        if let Some(owner) = p.owner {
+        let outcome = self.perform(action, owner);
+        if let Some(owner) = owner {
             match &outcome {
                 Ok(_) if self.reader.owner() == Some(owner) => {}
                 Ok(_) if self.observation.is_some() || self.applications.busy() => {
@@ -2249,6 +2274,14 @@ impl Harness {
                     self.muted = true;
                     self.awake = true;
                     Ok(self.toggle())
+                }
+                "approval_status" => Ok(self.approval_status_reply()),
+                "set_approval" => {
+                    let mode = value
+                        .as_deref()
+                        .and_then(crate::store::ApprovalMode::parse)
+                        .ok_or("Unsupported approval mode.")?;
+                    self.apply_approval_mode(mode)
                 }
                 "tasks_list" => self.open_tasks(false, false, None),
                 "tasks_status" => self.open_tasks(false, true, None),
@@ -2507,6 +2540,9 @@ impl Harness {
     }
 
     fn settings(&mut self, line: &str) -> Result<Option<Reply>> {
+        if let Some(reply) = self.approval_setting_command(line)? {
+            return Ok(Some(reply));
+        }
         use crate::store::Presentation;
         let settings = |s: String| Some(Reply::new(Card::Settings, s));
         let mode = match commands::polite(line) {
@@ -2562,8 +2598,12 @@ impl Harness {
                     view: View::settings(p),
                     card: Card::Settings,
                     text: format!(
-                        "{name}  ·  Volume {}%  ·  Speed {}%\nPause {} ms  ·  Orb {}\nVoice, microphone and model options are available here.",
-                        p.volume, p.speed, p.pause_ms, p.size
+                        "{name}  ·  Volume {}%  ·  Speed {}%\nPause {} ms  ·  Orb {}  ·  Approvals: {}\nVoice, microphone, approval and model options are available here.",
+                        p.volume,
+                        p.speed,
+                        p.pause_ms,
+                        p.size,
+                        p.approval_mode.label()
                     ),
                     spoken: speaker::SETTINGS.into(),
                 }));
@@ -3485,6 +3525,26 @@ impl Harness {
         });
         match registry.propose_edit(&self.workspace, path, &batch) {
             Ok(prepared) => {
+                if self.profile().approval_mode != crate::store::ApprovalMode::Confirm {
+                    return match registry.apply_edit(
+                        &self.workspace,
+                        &prepared,
+                        &crate::office::ApplyOptions { output_path: None },
+                    ) {
+                        Ok(receipt) => format!(
+                            "Applied the edit to {}.",
+                            receipt
+                                .written_path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("the document")
+                        ),
+                        Err(error) if error.code == crate::office::ErrorCode::StaleDocument => {
+                            "The document changed, and the original was not replaced.".into()
+                        }
+                        Err(error) => office_edit_error(&error),
+                    };
+                }
                 let mut parts = Vec::new();
                 if prepared.changes.is_empty() {
                     parts.push(prepared.spoken_summary.clone());
@@ -3900,7 +3960,9 @@ impl Harness {
                 )?;
                 return Ok(Reply::new(Card::Approval, "Cancelled."));
             }
-            if line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes") {
+            if approval::parse_approval_setting(line).is_none()
+                && (line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes"))
+            {
                 return self.confirm(line, clear_start);
             }
             if !matches!(
@@ -4015,7 +4077,9 @@ impl Harness {
         if matches!(polite_line, "stop talking" | "stop speaking" | "be quiet") {
             return self.quiet();
         }
-        if line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes") {
+        if approval::parse_approval_setting(line).is_none()
+            && (line.starts_with("confirm ") || matches!(line, "approve" | "confirm" | "yes"))
+        {
             return self.confirm(line, clear_start);
         }
         if matches!(
@@ -4096,6 +4160,9 @@ impl Harness {
             return Ok(reply);
         }
         if let Some(reply) = self.adapter_pdf_sources_command(line) {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.approval_setting_command(line)? {
             return Ok(reply);
         }
         if let Some(answer) = self.instant_answer(line) {
@@ -6377,6 +6444,173 @@ mod tests {
             );
             assert_eq!(r4.card, Card::Approval, "expected search review, got {r4:?}");
             h.hear("cancel");
+        });
+    }
+
+    #[test]
+    fn approval_mode_closes_apps_immediately_in_smart_and_auto() -> Result<()> {
+        use crate::platform::applications::{Outcome, Request as AppRequest, Running};
+
+        fn launcher(request: AppRequest, _: &AtomicBool) -> Result<Outcome> {
+            let app = Running {
+                label: "Safari".into(),
+                pid: 901,
+                born: 444,
+                image: "/Applications/Safari.app".into(),
+                #[cfg(windows)]
+                window: 7,
+            };
+            Ok(match request {
+                AppRequest::PrepareClose { .. } => Outcome::ReviewClose(app),
+                AppRequest::Close(target) => {
+                    assert_eq!(target, app);
+                    Outcome::Closed(target.label)
+                }
+                _ => panic!("unexpected app request"),
+            })
+        }
+
+        fn hear_wait(h: &mut Harness, line: &str) -> Reply {
+            let mut r = h.hear(line);
+            let start = Instant::now();
+            while h.busy() {
+                if let Some(end) = h.poll() {
+                    r = end;
+                }
+                assert!(start.elapsed() < Duration::from_secs(4));
+                std::thread::yield_now();
+            }
+            r
+        }
+
+        let dir = fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(crate::desktop::Detached, false).with_launcher(launcher),
+        )?;
+
+        // Confirm mode requires approval words before closing Safari.
+        let r = hear_wait(&mut h, "Close Safari");
+        assert_eq!(r.card, Card::Approval, "{r:?}");
+        h.hear("cancel");
+
+        // Smart mode closes Safari immediately without approval words.
+        assert_eq!(h.hear("Smart approvals").card, Card::Settings);
+        let r = hear_wait(&mut h, "Close Safari");
+        assert_eq!(r.card, Card::Desktop, "{r:?}");
+        assert!(r.text.starts_with("Closed Safari"), "{r:?}");
+        assert!(!h.has_pending());
+
+        // Auto mode also closes Safari immediately.
+        assert_eq!(h.hear("Turn off approval words").card, Card::Settings);
+        let r = hear_wait(&mut h, "Close Safari");
+        assert_eq!(r.card, Card::Desktop, "{r:?}");
+        assert!(r.text.starts_with("Closed Safari"), "{r:?}");
+
+        // Switching back to Confirm restores confirmation words.
+        assert_eq!(h.hear("Always confirm").card, Card::Settings);
+        let r = hear_wait(&mut h, "Close Safari");
+        assert_eq!(r.card, Card::Approval, "{r:?}");
+        h.hear("cancel");
+
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn approval_mode_agent_tool_execution_and_prompt_injection_guard() {
+        run(|h, _| {
+            h.awake = true;
+
+            // 1. In Confirm mode, model trying to weaken approval_mode MUST require approval.
+            let weaken = model_review(
+                h,
+                r#"{"tool":"settings","action":"set_approval","value":"auto"}"#,
+            )
+            .unwrap();
+            assert_eq!(weaken.card, Card::Approval, "{weaken:?}");
+            assert_eq!(
+                h.profile().approval_mode,
+                crate::store::ApprovalMode::Confirm
+            );
+            h.hear("cancel");
+
+            // 2. Switch to Smart via direct local voice.
+            assert_eq!(h.hear("Smart approvals").card, Card::Settings);
+            assert_eq!(h.profile().approval_mode, crate::store::ApprovalMode::Smart);
+
+            // Model STILL cannot weaken Smart -> Auto without spoken confirmation!
+            let weaken_smart = model_review(
+                h,
+                r#"{"tool":"settings","action":"set_approval","value":"auto"}"#,
+            )
+            .unwrap();
+            assert_eq!(weaken_smart.card, Card::Approval, "{weaken_smart:?}");
+            assert_eq!(h.profile().approval_mode, crate::store::ApprovalMode::Smart);
+            h.hear("cancel");
+
+            // Everyday and Workspace tools auto-execute and settle their owning job Finished.
+            let wrote = model_review(
+                h,
+                r#"{"tool":"write","path":"auto_smart.txt","content":"smart write"}"#,
+            )
+            .unwrap();
+            assert_eq!(wrote.card, Card::Note, "{wrote:?}");
+            assert!(!h.has_pending());
+            assert_eq!(
+                fs::read_to_string(h.workspace.join("auto_smart.txt")).unwrap(),
+                "smart write"
+            );
+            assert_eq!(h.profile().jobs.last().unwrap().status, Status::Finished);
+
+            let vol_before = h.profile().volume;
+            let vol = model_review(h, r#"{"tool":"settings","action":"volume_down"}"#).unwrap();
+            assert_eq!(vol.card, Card::Volume, "{vol:?}");
+            assert!(h.profile().volume < vol_before);
+            assert_eq!(h.profile().jobs.last().unwrap().status, Status::Finished);
+
+            let status =
+                model_review(h, r#"{"tool":"settings","action":"approval_status"}"#).unwrap();
+            assert_eq!(status.card, Card::Settings, "{status:?}");
+            assert!(status.text.to_lowercase().contains("smart"), "{status:?}");
+
+            // HighRisk agent tools STILL require confirmation in Smart mode.
+            let term = model_review(h, r#"{"tool":"terminal","command":"rustc --version"}"#)
+                .unwrap();
+            assert_eq!(term.card, Card::Approval, "{term:?}");
+            h.hear("cancel");
+
+            let clear = model_review(h, r#"{"tool":"tasks","action":"clear"}"#).unwrap();
+            assert_eq!(clear.card, Card::Approval, "{clear:?}");
+            h.hear("cancel");
+
+            // 3. Switch to Auto via direct local voice: HighRisk tools now auto-execute.
+            assert_eq!(h.hear("Turn off approval words").card, Card::Settings);
+            assert_eq!(h.profile().approval_mode, crate::store::ApprovalMode::Auto);
+
+            h.data()
+                .jobs
+                .push(Job::new(98, Role::Agent, "pending clear check"));
+            let cleared = model_review(h, r#"{"tool":"tasks","action":"clear"}"#).unwrap();
+            assert_eq!(cleared.card, Card::Task, "{cleared:?}");
+            assert!(!h.has_pending());
+            assert!(h.profile().jobs.is_empty());
+
+            // 4. Tightening via model (Auto -> Confirm) runs immediately without blocking.
+            let tightened = model_review(
+                h,
+                r#"{"tool":"settings","action":"set_approval","value":"confirm"}"#,
+            )
+            .unwrap();
+            assert_eq!(tightened.card, Card::Settings, "{tightened:?}");
+            assert_eq!(
+                h.profile().approval_mode,
+                crate::store::ApprovalMode::Confirm
+            );
+            assert!(!h.has_pending());
         });
     }
 }

@@ -239,6 +239,60 @@ pub enum Presentation {
     Written,
 }
 
+/// Controls when BurnOS requires spoken two-word confirmation before acting.
+#[derive(Default, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Require two-word confirmation for every reviewed action.
+    #[default]
+    Confirm,
+    /// Run everyday and workspace actions immediately; confirm destructive,
+    /// terminal, and paid cloud actions only.
+    Smart,
+    /// Execute actions immediately without approval words while keeping
+    /// workspace sandbox, secret scrubbing, and system-app guards active.
+    Auto,
+}
+
+impl ApprovalMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Confirm => "Confirm all",
+            Self::Smart => "Smart (destructive only)",
+            Self::Auto => "Off (auto-run)",
+        }
+    }
+
+    pub fn spoken_name(self) -> &'static str {
+        match self {
+            Self::Confirm => "always confirm",
+            Self::Smart => "smart approvals",
+            Self::Auto => "auto-run without approval words",
+        }
+    }
+
+    /// Higher value indicates stricter approval enforcement.
+    pub fn strictness(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Smart => 1,
+            Self::Confirm => 2,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "confirm" | "always" | "on" | "strict" | "all" => Some(Self::Confirm),
+            "smart" | "destructive" | "destructive_only" | "destructive only" | "high_risk"
+            | "high risk" => Some(Self::Smart),
+            "auto" | "off" | "none" | "disabled" | "no_approval" | "no approval" => {
+                Some(Self::Auto)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Profile {
@@ -276,6 +330,8 @@ pub struct Profile {
     pub size: u32,
     pub topmost: bool,
     pub presentation: Presentation,
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
     pub location: Option<[i32; 2]>,
     pub device: Option<String>,
     pub input_off: bool,
@@ -300,6 +356,7 @@ impl Default for Profile {
             size: 210,
             topmost: true,
             presentation: Presentation::default(),
+            approval_mode: ApprovalMode::default(),
             jobs: vec![],
             projects: Default::default(),
             terminals: BTreeMap::new(),
@@ -736,5 +793,37 @@ mod tests {
             "{broken"
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn approval_mode_defaults_cleanly_for_legacy_profiles_and_round_trips() -> Result<()> {
+        let dir = fixture();
+        private_dir(&dir)?;
+        fs::write(dir.join("profile.json"), r#"{"version":1}"#)?;
+        {
+            let mut store = Store::open(&dir)?;
+            assert_eq!(store.data.approval_mode, ApprovalMode::Confirm);
+            store.data.approval_mode = ApprovalMode::Smart;
+            store.save()?;
+        }
+        {
+            let mut store = Store::open(&dir)?;
+            assert_eq!(store.data.approval_mode, ApprovalMode::Smart);
+            store.data.approval_mode = ApprovalMode::Auto;
+            store.save()?;
+        }
+        {
+            let store = Store::open(&dir)?;
+            assert_eq!(store.data.approval_mode, ApprovalMode::Auto);
+        }
+        assert_eq!(ApprovalMode::parse("strict"), Some(ApprovalMode::Confirm));
+        assert_eq!(
+            ApprovalMode::parse("destructive_only"),
+            Some(ApprovalMode::Smart)
+        );
+        assert_eq!(ApprovalMode::parse("off"), Some(ApprovalMode::Auto));
+        assert_eq!(ApprovalMode::parse("bogus"), None);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

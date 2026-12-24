@@ -140,6 +140,7 @@ impl View {
                 ("Speed", format!("{}%", p.speed)),
                 ("Pause", format!("{} ms", p.pause_ms)),
                 ("Orb size", format!("{} px", p.size)),
+                ("Approvals", p.approval_mode.label().into()),
                 (
                     "Listen",
                     if p.require_name {

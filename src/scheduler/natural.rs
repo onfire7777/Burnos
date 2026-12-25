@@ -190,10 +190,11 @@ pub fn parse_natural_schedule_with_offset(
     }
 
     // 5. "every ..." patterns (intervals, parts of day, weekdays, named days, monthly).
-    if words.first() == Some(&"every") && words.len() >= 2 {
-        if let Some(spec) = parse_every_phrase(&words[1..])? {
-            return Ok(spec);
-        }
+    if words.first() == Some(&"every")
+        && words.len() >= 2
+        && let Some(spec) = parse_every_phrase(&words[1..])?
+    {
+        return Ok(spec);
     }
 
     // 6. "everyday ..." (single-word variant of "every day ...").
@@ -366,30 +367,29 @@ fn parse_inspect_command(lower: &str, raw: &str, contextual: bool) -> Option<Voi
     ] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let parts: Vec<&str> = rest.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Some(n) = parse_small_number(parts[0]) {
-                    if matches!(parts[1], "times" | "runs" | "occurrences" | "fires") {
-                        let count = (n as usize).clamp(1, 20);
-                        let after = parts[2..].join(" ");
-                        let target = if after.is_empty() {
-                            if contextual {
-                                JobRef::LastReferenced
-                            } else {
-                                return None;
-                            }
-                        } else {
-                            let tail = after
-                                .strip_prefix("for ")
-                                .or_else(|| after.strip_prefix("of "))
-                                .unwrap_or(&after);
-                            parse_job_ref(tail, true, contextual, raw)?
-                        };
-                        return Some(VoiceCommand::Inspect {
-                            target,
-                            next_count: count,
-                        });
+            if parts.len() >= 2
+                && let Some(n) = parse_small_number(parts[0])
+                && matches!(parts[1], "times" | "runs" | "occurrences" | "fires")
+            {
+                let count = (n as usize).clamp(1, 20);
+                let after = parts[2..].join(" ");
+                let target = if after.is_empty() {
+                    if contextual {
+                        JobRef::LastReferenced
+                    } else {
+                        return None;
                     }
-                }
+                } else {
+                    let tail = after
+                        .strip_prefix("for ")
+                        .or_else(|| after.strip_prefix("of "))
+                        .unwrap_or(&after);
+                    parse_job_ref(tail, true, contextual, raw)?
+                };
+                return Some(VoiceCommand::Inspect {
+                    target,
+                    next_count: count,
+                });
             }
         }
     }
@@ -420,13 +420,13 @@ fn parse_inspect_command(lower: &str, raw: &str, contextual: bool) -> Option<Voi
     ] {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let require_keyword = prefix == "show " || prefix == "status of " || prefix == "describe ";
-            if let Some(target) = parse_job_ref(rest, !require_keyword, contextual, raw) {
-                if !matches!(target, JobRef::All) {
-                    return Some(VoiceCommand::Inspect {
-                        target,
-                        next_count: 3,
-                    });
-                }
+            if let Some(target) = parse_job_ref(rest, !require_keyword, contextual, raw)
+                && !matches!(target, JobRef::All)
+            {
+                return Some(VoiceCommand::Inspect {
+                    target,
+                    next_count: 3,
+                });
             }
         }
     }
@@ -502,19 +502,19 @@ fn parse_lifecycle_command(lower: &str, raw: &str, contextual: bool) -> Option<V
 
     // Resume
     for prefix in ["resume ", "unpause ", "enable ", "reactivate "] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            if let Some(target) = parse_job_ref(rest, false, contextual, raw) {
-                return Some(VoiceCommand::Resume { target });
-            }
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && let Some(target) = parse_job_ref(rest, false, contextual, raw)
+        {
+            return Some(VoiceCommand::Resume { target });
         }
     }
 
     // Delete / Cancel / Remove
     for prefix in ["delete ", "remove ", "cancel ", "clear "] {
-        if let Some(rest) = lower.strip_prefix(prefix) {
-            if let Some(target) = parse_job_ref(rest, false, contextual, raw) {
-                return Some(VoiceCommand::Delete { target });
-            }
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && let Some(target) = parse_job_ref(rest, false, contextual, raw)
+        {
+            return Some(VoiceCommand::Delete { target });
         }
     }
 
@@ -637,15 +637,15 @@ fn parse_id_or_name(rest: &str) -> Option<JobRef> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(id) = trimmed.parse::<u64>() {
-        if id > 0 {
-            return Some(JobRef::Id(id));
-        }
+    if let Ok(id) = trimmed.parse::<u64>()
+        && id > 0
+    {
+        return Some(JobRef::Id(id));
     }
-    if let Some(n) = parse_small_number(trimmed) {
-        if n > 0 {
-            return Some(JobRef::Id(n));
-        }
+    if let Some(n) = parse_small_number(trimmed)
+        && n > 0
+    {
+        return Some(JobRef::Id(n));
     }
     Some(JobRef::Name(trimmed.to_owned()))
 }
@@ -908,8 +908,7 @@ fn tokenize_with_spans(s: &str) -> Vec<SpanToken> {
         let raw = &s[start..idx];
         let lower = raw
             .trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\''))
-            .replace('\u{2019}', "")
-            .replace('\'', "")
+            .replace(['\u{2019}', '\''], "")
             .to_ascii_lowercase();
         out.push(SpanToken {
             lower,
@@ -931,12 +930,25 @@ fn strip_wake_and_politeness(mut s: &str) -> &str {
             "hey burn os ",
             "burnos, ",
             "burnos ",
+            "hey, ",
+            "hey ",
+            "um, ",
+            "um ",
+            "uh, ",
+            "uh ",
+            "okay, ",
+            "okay ",
+            "ok, ",
+            "ok ",
+            "please, ",
             "please ",
             "could you ",
             "can you ",
             "would you ",
             "will you ",
             "go ahead and ",
+            "i want you to ",
+            "just ",
         ] {
             if lower.starts_with(prefix) {
                 s = s[prefix.len()..].trim_start();
@@ -956,7 +968,7 @@ fn strip_wake_and_politeness(mut s: &str) -> &str {
 }
 
 fn normalize_voice_lower(s: &str) -> String {
-    let replaced = s.replace('\u{2019}', "'").replace('\u{2018}', "'");
+    let replaced = s.replace(['\u{2019}', '\u{2018}'], "'");
     let mut out = String::with_capacity(replaced.len());
     let mut prev_space = true;
     for ch in replaced.chars() {
@@ -979,8 +991,7 @@ fn normalize_voice_lower(s: &str) -> String {
 
 fn normalize_schedule_phrase(s: &str) -> String {
     let replaced = s
-        .replace('\u{2019}', "'")
-        .replace('\u{2018}', "'")
+        .replace(['\u{2019}', '\u{2018}'], "'")
         .replace("a.m.", "am")
         .replace("A.M.", "am")
         .replace("p.m.", "pm")
@@ -1193,10 +1204,11 @@ fn parse_every_phrase(words: &[&str]) -> Result<Option<ScheduleSpec>, ParseError
     }
 
     // "every hour at :15" / "every hour at 15" -> cron; bare "every hour" -> IntervalSecs(3600).
-    if words[0] == "hour" && words.len() > 1 {
-        if let Some(min) = parse_minute_past_hour(&words[1..])? {
-            return Ok(Some(ScheduleSpec::Cron(format!("{min} * * * *"))));
-        }
+    if words[0] == "hour"
+        && words.len() > 1
+        && let Some(min) = parse_minute_past_hour(&words[1..])?
+    {
+        return Ok(Some(ScheduleSpec::Cron(format!("{min} * * * *"))));
     }
 
     // "every Monday [and Wednesday] [at 10am]" / "every Mon-Fri at 9am"
@@ -1216,13 +1228,16 @@ fn parse_every_phrase(words: &[&str]) -> Result<Option<ScheduleSpec>, ParseError
 
 fn parse_named_days_or_monthly(words: &[&str]) -> Result<Option<ScheduleSpec>, ParseError> {
     // "on the 15th of every month at 10am" / "on the 1st of each month at 9am"
-    if words.len() >= 5 && words[0] == "on" && words[1] == "the" {
-        if let Some(dom) = parse_ordinal_day(words[2]) {
-            if words[3] == "of" && matches!(words[4], "every" | "each") && words.get(5) == Some(&"month") {
-                let (hour, min) = parse_optional_at_time(&words[6..], MeridiemHint::None, (9, 0))?;
-                return Ok(Some(ScheduleSpec::Cron(format!("{min} {hour} {dom} * *"))));
-            }
-        }
+    if words.len() >= 5
+        && words[0] == "on"
+        && words[1] == "the"
+        && let Some(dom) = parse_ordinal_day(words[2])
+        && words[3] == "of"
+        && matches!(words[4], "every" | "each")
+        && words.get(5) == Some(&"month")
+    {
+        let (hour, min) = parse_optional_at_time(&words[6..], MeridiemHint::None, (9, 0))?;
+        return Ok(Some(ScheduleSpec::Cron(format!("{min} {hour} {dom} * *"))));
     }
 
     let tail = words.strip_prefix(&["on"]).unwrap_or(words);
@@ -1256,21 +1271,22 @@ fn parse_every_days_clause(words: &[&str]) -> Result<Option<ScheduleSpec>, Parse
             continue;
         }
         // Range with hyphen like "mon-fri"
-        if let Some((a, b)) = tok.split_once('-') {
-            if let (Some(d1), Some(d2)) = (parse_weekday_word(a), parse_weekday_word(b)) {
-                push_dow_range(&mut dows, d1, d2);
-                idx += 1;
-                continue;
-            }
+        if let Some((a, b)) = tok.split_once('-')
+            && let (Some(d1), Some(d2)) = (parse_weekday_word(a), parse_weekday_word(b))
+        {
+            push_dow_range(&mut dows, d1, d2);
+            idx += 1;
+            continue;
         }
         if let Some(d1) = parse_weekday_word(tok) {
             // Range with word: "monday through friday" / "monday to friday"
-            if idx + 2 < words.len() && matches!(words[idx + 1], "through" | "thru" | "to") {
-                if let Some(d2) = parse_weekday_word(words[idx + 2]) {
-                    push_dow_range(&mut dows, d1, d2);
-                    idx += 3;
-                    continue;
-                }
+            if idx + 2 < words.len()
+                && matches!(words[idx + 1], "through" | "thru" | "to")
+                && let Some(d2) = parse_weekday_word(words[idx + 2])
+            {
+                push_dow_range(&mut dows, d1, d2);
+                idx += 3;
+                continue;
             }
             if !dows.contains(&d1) {
                 dows.push(d1);
@@ -1327,10 +1343,10 @@ fn extract_day_part<'a>(
     default_hint: MeridiemHint,
     default_time: (u8, u8),
 ) -> (&'a [&'a str], MeridiemHint, (u8, u8)) {
-    if let Some(&first) = words.first() {
-        if let Some((hint, hm)) = day_part_info(first) {
-            return (&words[1..], hint, hm);
-        }
+    if let Some(&first) = words.first()
+        && let Some((hint, hm)) = day_part_info(first)
+    {
+        return (&words[1..], hint, hm);
     }
     (words, default_hint, default_time)
 }
@@ -1371,13 +1387,14 @@ fn parse_minute_past_hour(words: &[&str]) -> Result<Option<u8>, ParseError> {
             return Err(ParseError::InvalidTime(rest.join(" ")));
         }
     }
-    if rest.len() == 2 && matches!(rest[1], "past" | "minutes" | "min" | "mins") {
-        if let Some(m) = parse_small_number(rest[0]) {
-            if m <= 59 {
-                return Ok(Some(m as u8));
-            }
-            return Err(ParseError::InvalidTime(rest.join(" ")));
+    if rest.len() == 2
+        && matches!(rest[1], "past" | "minutes" | "min" | "mins")
+        && let Some(m) = parse_small_number(rest[0])
+    {
+        if m <= 59 {
+            return Ok(Some(m as u8));
         }
+        return Err(ParseError::InvalidTime(rest.join(" ")));
     }
     Ok(None)
 }
@@ -1743,21 +1760,21 @@ fn parse_small_number(word: &str) -> Option<u64> {
 }
 
 fn format_interval_spoken(secs: u64) -> String {
-    if secs % 86_400 == 0 {
+    if secs.is_multiple_of(86_400) {
         let d = secs / 86_400;
         if d == 1 {
             "every day".into()
         } else {
             format!("every {d} days")
         }
-    } else if secs % 3600 == 0 {
+    } else if secs.is_multiple_of(3600) {
         let h = secs / 3600;
         if h == 1 {
             "every hour".into()
         } else {
             format!("every {h} hours")
         }
-    } else if secs % 60 == 0 {
+    } else if secs.is_multiple_of(60) {
         let m = secs / 60;
         if m == 1 {
             "every minute".into()

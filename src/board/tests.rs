@@ -302,7 +302,7 @@ fn tied_vote_and_chair_tie_breaker_plus_risky_motion_rejection() {
     let mut room = BoardRoom::open(&tmp.dir).expect("open");
 
     // Seat 4 directors so a 2-2 tie is natural.
-    room.handle_voice_offline("remove the operator")
+    room.handle_voice_offline("remove the operator from the board")
         .expect("remove operator");
     room.handle_voice_offline("convene the board on open sourcing telemetry")
         .expect("convene");
@@ -485,9 +485,16 @@ fn persistent_json_store_survives_pause_restart_decisions_and_redacts_secrets() 
         assert_eq!(session.turns.len(), 3); // strategist + engineer + redacted chair note
         assert!(session.queue.pending_len() >= 3);
 
-        // Commands that require active speech politely remind Chair while paused.
+        // Bare "next speaker" is NOT hijacked while paused (leaving it free for Teams).
+        assert!(
+            reopened
+                .handle_voice_offline("next speaker")
+                .expect("paused next speaker")
+                .is_none()
+        );
+        // Explicit board controls still remind Chair while paused.
         let blocked = reopened
-            .handle_voice_offline("next speaker")
+            .handle_voice_offline("next director")
             .expect("blocked while paused")
             .expect("parsed");
         assert!(blocked.primary_spoken().contains("paused"));
@@ -793,4 +800,215 @@ fn run_round_and_convene_subset_of_seats_work_cleanly() {
         room.active_session().expect("new session").topic,
         "audio playback latency"
     );
+}
+
+#[test]
+fn cross_router_hijack_guards_block_teams_tasks_and_chat_when_idle_or_active() {
+    let roster = DirectorSeat::default_roster();
+
+    // When no session is active, generic aliases, bare next speaker, and bare remove must NOT hijack.
+    for blocked_idle in [
+        "ask the engineering team to fix tests",
+        "ask the product team to review",
+        "ask the ops team to deploy",
+        "check with the engineering team",
+        "what does tech think about Rust",
+        "what does risk say about this",
+        "next speaker",
+        "remove product",
+        "drop risk",
+        "dismiss vision",
+    ] {
+        assert_eq!(
+            parse_voice_command_with_context(blocked_idle, &roster, false),
+            None,
+            "idle board must not hijack '{blocked_idle}'"
+        );
+    }
+
+    // Explicit "resume the board" MUST still parse when session_active is false (e.g. paused).
+    assert_eq!(
+        parse_voice_command_with_context("resume the board", &roster, false),
+        Some(BoardCommand::Resume)
+    );
+    assert_eq!(
+        parse_voice_command_with_context("remove the operator from the board", &roster, false),
+        Some(BoardCommand::RemoveDirector {
+            target: "the operator".into()
+        })
+    );
+
+    // Even when a board session IS active, non-roster targets and team/agent/task targets must NOT hijack.
+    for blocked_active in [
+        "ask an agent to count files",
+        "ask a local agent to list files",
+        "ask task 1 to explain",
+        "ask the research team to compare crates",
+        "ask the engineering team to fix tests",
+        "let the next team speak",
+        "what do you think about Rust?",
+        "what does the error say?",
+    ] {
+        assert_eq!(
+            parse_voice_command_with_context(blocked_active, &roster, true),
+            None,
+            "active board must not hijack '{blocked_active}'"
+        );
+    }
+
+    // Known roster seats still parse cleanly when active.
+    assert!(parse_voice_command_with_context("ask the skeptic", &roster, true).is_some());
+    assert!(parse_voice_command_with_context("next speaker", &roster, true).is_some());
+}
+
+#[test]
+fn board_fillers_call_vote_variants_and_concise_grok_bot_scripts() {
+    assert_eq!(
+        parse_voice_command("hey can you convene the board on pricing strategy"),
+        Some(BoardCommand::Convene {
+            topic: "pricing strategy".into(),
+            seats: vec![],
+        })
+    );
+    assert_eq!(
+        parse_voice_command("um, uh, okay, I want you to just call a vote"),
+        Some(BoardCommand::CallVote { motion: None })
+    );
+    assert_eq!(
+        parse_voice_command("let's have the board vote"),
+        Some(BoardCommand::CallVote { motion: None })
+    );
+    assert_eq!(
+        parse_voice_command("let the board vote on shipping Friday"),
+        Some(BoardCommand::CallVote {
+            motion: Some("shipping Friday".into()),
+        })
+    );
+    assert_eq!(
+        parse_voice_command("ask the board to vote on pricing"),
+        Some(BoardCommand::CallVote {
+            motion: Some("pricing".into()),
+        })
+    );
+
+    let tmp = TempProfile::new("concise-spoken");
+    let mut room = BoardRoom::open(&tmp.dir).expect("open");
+    assert_eq!(BOARD_STYLE, "Grok Bot");
+    assert_eq!(room.config().style, "Grok Bot");
+
+    let convene = room
+        .handle_voice_offline("convene the board on whether to ship 2.0")
+        .expect("convene")
+        .expect("parsed");
+    let convene_script = convene.spoken_script();
+    assert!(
+        convene_script.len() <= 300,
+        "convene spoken_script exceeded 300B ({}B): {convene_script}",
+        convene_script.len()
+    );
+    assert!(convene_script.contains("Grok Bot"));
+
+    let vote = room
+        .handle_voice_offline("call a vote")
+        .expect("vote")
+        .expect("parsed");
+    let vote_script = vote.spoken_script();
+    assert!(
+        vote_script.len() <= 300,
+        "vote spoken_script exceeded 300B ({}B): {vote_script}",
+        vote_script.len()
+    );
+    assert!(vote_script.contains("Motion passes"));
+    assert_eq!(vote.utterances.len(), 7);
+
+    let adjourn = room
+        .handle_voice_offline("adjourn the board")
+        .expect("adjourn")
+        .expect("parsed");
+    let adjourn_script = adjourn.spoken_script();
+    assert!(
+        adjourn_script.len() <= 300,
+        "adjourn spoken_script exceeded 300B ({}B): {adjourn_script}",
+        adjourn_script.len()
+    );
+    assert!(
+        !adjourn_script.contains(".."),
+        "adjourn should not emit double period: {adjourn_script}"
+    );
+}
+
+#[test]
+fn board_secrets_rejected_and_redacted_everywhere() {
+    let tmp = TempProfile::new("secrets");
+    let mut room = BoardRoom::open(&tmp.dir).expect("open");
+    let secret = "sk-1234567890abcdef123456";
+
+    assert!(DirectorSeat::custom(secret, None, None, None).is_err());
+    assert!(DirectorSeat::custom("Ops", Some(format!("use {secret}")), None, None).is_err());
+    assert!(DirectorSeat::custom("Ops", None, None, Some(secret.into())).is_err());
+    assert!(room.set_seat_model_hint("engineer", Some(secret.into())).is_err());
+    assert!(room.set_chair_name(secret).is_err());
+
+    let mock = MockDirectorResponder::new();
+    mock.fail_seat("engineer", format!("auth failed with api_key={secret}"));
+    room.handle_voice("convene the board on security", &mock)
+        .expect("convene");
+    let err_turn = room
+        .handle_voice("next speaker", &mock)
+        .expect("err turn")
+        .expect("parsed");
+    assert!(!err_turn.spoken_script().contains(secret));
+
+    let vote = room
+        .handle_voice("call a vote", &mock)
+        .expect("vote")
+        .expect("parsed");
+    assert!(!vote.spoken_script().contains(secret));
+    let raw_json = fs::read_to_string(tmp.dir.join(BOARD_STORE_FILENAME)).expect("json");
+    assert!(!raw_json.contains(secret));
+}
+
+#[test]
+fn convene_validates_seats_before_archiving_and_remove_repopulates_empty_seated_ids() {
+    let tmp = TempProfile::new("convene-atomicity");
+    let mut room = BoardRoom::open(&tmp.dir).expect("open");
+
+    room.handle_voice_offline("convene strategist on pricing")
+        .expect("convene 1");
+    assert_eq!(room.decisions().len(), 0);
+    assert_eq!(room.active_session().expect("active").topic, "pricing");
+
+    // Invalid seat request must NOT archive or clear the existing session!
+    let bad = room
+        .handle_command_offline(BoardCommand::Convene {
+            topic: "invalid".into(),
+            seats: vec!["nonexistent-director".into()],
+        })
+        .expect("bad convene");
+    assert!(bad.primary_spoken().contains("couldn't find directors"));
+    assert_eq!(room.decisions().len(), 0);
+    assert_eq!(room.active_session().expect("still active").topic, "pricing");
+
+    // Removing the only seated director in a subset session repopulates seated_ids from roster.
+    room.handle_voice_offline("remove strategist from the board")
+        .expect("remove strategist");
+    let seated = &room.active_session().expect("session").seated_ids;
+    assert!(!seated.is_empty());
+    assert_eq!(seated.len(), room.roster().len());
+}
+
+#[test]
+fn board_store_handles_zero_byte_file_and_rejects_future_schema_version() {
+    let tmp = TempProfile::new("schema-and-empty");
+    let path = tmp.dir.join(BOARD_STORE_FILENAME);
+    fs::write(&path, b"").expect("write empty");
+    let room = BoardRoom::open(&tmp.dir).expect("0-byte file opens as default");
+    assert_eq!(room.roster().len(), 5);
+
+    fs::write(
+        &path,
+        r#"{"version":999,"next_session_id":1,"next_decision_id":1,"next_vote_id":1,"config":{"style":"Grok Bot","chair_name":"Jake","chair_voice_index":0,"max_spoken_chars":280,"auto_synthesize_after_round":true},"roster":[],"active_session":null,"decisions":[]}"#,
+    )
+    .expect("write future version");
+    assert!(BoardRoom::open(&tmp.dir).is_err());
 }

@@ -498,17 +498,58 @@ impl SpeechFloor {
     ///
     /// Ignores stale completions whose `request_id` does not match the active grant.
     pub fn finish_current(&mut self, request_id: u64, now_secs: u64) -> Option<FloorGrant> {
+        if !self.finish_active_without_advancing(request_id) {
+            return None;
+        }
+        self.advance(now_secs)
+    }
+
+    /// Retire the active grant matching `request_id` into spoken history without
+    /// popping or activating the next queued request.
+    pub(crate) fn finish_active_without_advancing(&mut self, request_id: u64) -> bool {
         let matches_active = self
             .active
             .as_ref()
             .is_some_and(|grant| grant.request_id == request_id);
         if !matches_active {
-            return None;
+            return false;
         }
         if let Some(done) = self.active.take() {
             self.record_history(done);
         }
-        self.advance(now_secs)
+        true
+    }
+
+    /// Record a direct coordinator spoken reply in history without placing it in
+    /// `active` or the pending queue (preventing coordinator replies from wedging
+    /// the speech floor).
+    pub(crate) fn record_direct_reply(
+        &mut self,
+        speaker: SpeakerRef,
+        priority: SpeechPriority,
+        text: impl Into<String>,
+        now_secs: u64,
+    ) -> Option<FloorGrant> {
+        let raw = text.into();
+        let cleaned = strip_ansi(&raw).trim().to_owned();
+        if cleaned.is_empty() || sensitive(&cleaned) {
+            return None;
+        }
+        let clipped = clip(&cleaned, MAX_SPEECH_BYTES);
+        let id = self.allocate_id();
+        let request = SpeechRequest {
+            id,
+            speaker,
+            priority,
+            text: clipped,
+            dedupe_key: None,
+            generation: self.generation,
+            enqueued_at: now_secs,
+            ttl_secs: None,
+        };
+        let grant = self.grant_request(request, now_secs);
+        self.record_history(grant.clone());
+        Some(grant)
     }
 
     /// Convenience helper when the caller finishes whoever currently holds the floor.
@@ -527,6 +568,32 @@ impl SpeechFloor {
         self.queue.remove(0);
         let grant = self.grant_request(next, now_secs);
         self.active = Some(grant.clone());
+        Some(grant)
+    }
+
+    /// Take the next undelivered grant for immediate TTS delivery without
+    /// leaving `active` wedged or pre-popping/dropping subsequent queued turns.
+    ///
+    /// - Returns `None` while the user is speaking.
+    /// - If an undelivered `active` grant exists, takes it once, records it in
+    ///   history, and clears `active = None`.
+    /// - Otherwise pops the highest-priority queued turn, records it in history,
+    ///   leaves `active = None`, and returns the grant.
+    pub fn take_next_for_delivery(&mut self, now_secs: u64) -> Option<FloorGrant> {
+        self.prune_expired(now_secs);
+        if self.user_speaking {
+            return None;
+        }
+        if let Some(grant) = self.active.take() {
+            self.record_history(grant.clone());
+            return Some(grant);
+        }
+        if self.queue.is_empty() {
+            return None;
+        }
+        let next = self.queue.remove(0);
+        let grant = self.grant_request(next, now_secs);
+        self.record_history(grant.clone());
         Some(grant)
     }
 
@@ -558,11 +625,17 @@ impl SpeechFloor {
         Some(record)
     }
 
+    /// Release the user speech hold without automatically popping or granting a
+    /// waiting turn from the queue.
+    pub fn clear_user_speech(&mut self) {
+        self.user_speaking = false;
+        self.user_speaking_since = None;
+    }
+
     /// Release the user speech hold and immediately advance to the highest-priority
     /// waiting team utterance, if any.
     pub fn end_user_speech(&mut self, now_secs: u64) -> Option<FloorGrant> {
-        self.user_speaking = false;
-        self.user_speaking_since = None;
+        self.clear_user_speech();
         self.advance(now_secs)
     }
 

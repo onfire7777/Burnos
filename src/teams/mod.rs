@@ -385,7 +385,10 @@ impl TeamManager {
         let dir = profile_dir.as_ref();
         fs::create_dir_all(dir)?;
         let store_path = dir.join(TEAMS_STATE_FILE);
-        let state = if store_path.try_exists()? {
+        if store_path.is_symlink() {
+            return Err("Refusing to open symlinked teams state file.".into());
+        }
+        let mut state = if store_path.try_exists()? {
             let bytes = fs::read(&store_path)?;
             if bytes.is_empty() {
                 PersistedState::default()
@@ -404,6 +407,22 @@ impl TeamManager {
         } else {
             PersistedState::default()
         };
+        let min_team_id = state
+            .teams
+            .iter()
+            .map(|t| t.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        state.next_team_id = state.next_team_id.max(min_team_id).max(1);
+        let min_member_id = state
+            .teams
+            .iter()
+            .flat_map(|t| t.members.iter().map(|m| m.id))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        state.next_member_id = state.next_member_id.max(min_member_id).max(1);
         Ok(Self {
             store_path: Some(store_path),
             state,
@@ -432,6 +451,9 @@ impl TeamManager {
         };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+        }
+        if path.is_symlink() {
+            return Err("Refusing to write symlinked teams state file.".into());
         }
         let bytes = serde_json::to_vec_pretty(&self.state)?;
         atomic_write(path, &bytes)
@@ -524,10 +546,11 @@ impl TeamManager {
                         team.members.len()
                     )
                 } else {
+                    let clean_goal = team.goal.trim().trim_end_matches('.');
                     format!(
-                        "Created {label} with {} members to {}.",
+                        "Created {label} with {} members {}.",
                         team.members.len(),
-                        team.goal
+                        format_team_goal_phrase(clean_goal)
                     )
                 };
                 let card_lines = vec![team.brief_status()];
@@ -618,11 +641,11 @@ impl TeamManager {
             }
             TeamCommand::NextSpeaker => {
                 let preempted = self.floor.current_speaker().is_some();
-                let next = if preempted {
-                    self.floor.complete_current(now_secs)
-                } else {
-                    self.floor.end_user_speech(now_secs)
-                };
+                if let Some(active_id) = self.floor.current_speaker().map(|g| g.request_id) {
+                    let _ = self.floor.finish_active_without_advancing(active_id);
+                }
+                self.floor.clear_user_speech();
+                let next = self.floor.take_next_for_delivery(now_secs);
                 match next {
                     Some(grant) => Ok(TeamReply {
                         spoken: grant.attributed_text.clone(),
@@ -771,9 +794,9 @@ impl TeamManager {
 
         let mut created = Vec::with_capacity(normalized_specs.len());
         for (name, slug, goal, explicit_members) in normalized_specs {
-            let team_id = self.state.next_team_id;
-            self.state.next_team_id += 1;
-            let voice_index = ((team_id - 1) as usize) % VOICES.len();
+            let team_id = self.state.next_team_id.max(1);
+            self.state.next_team_id = team_id.saturating_add(1);
+            let voice_index = (team_id.saturating_sub(1) as usize) % VOICES.len();
             let member_defs = if explicit_members.is_empty() {
                 default_members_for(&slug, &name)
             } else {
@@ -781,8 +804,8 @@ impl TeamManager {
             };
             let mut members = Vec::with_capacity(member_defs.len());
             for (idx, (m_name, m_role)) in member_defs.into_iter().enumerate() {
-                let member_id = self.state.next_member_id;
-                self.state.next_member_id += 1;
+                let member_id = self.state.next_member_id.max(1);
+                self.state.next_member_id = member_id.saturating_add(1);
                 members.push(TeamMember {
                     id: member_id,
                     name: m_name,
@@ -1014,7 +1037,7 @@ impl TeamManager {
         Ok(self.finish_reply(
             spoken,
             label,
-            vec![format!("Status: paused")],
+            vec!["Status: paused".to_string()],
             vec![id],
             preempted,
             None,
@@ -1886,6 +1909,11 @@ impl TeamManager {
         self.floor.preempt_for_user_speech(now_secs)
     }
 
+    /// Release the user speech hold without auto-popping a waiting team turn.
+    pub fn clear_user_speech(&mut self) {
+        self.floor.clear_user_speech();
+    }
+
     /// Hook called when the user finishes speaking without claiming the floor.
     pub fn on_user_speech_end(&mut self) -> Option<FloorGrant> {
         self.on_user_speech_end_at(now())
@@ -1929,6 +1957,12 @@ impl TeamManager {
     /// Deterministic-clock variant of [`Self::poll_floor`].
     pub fn poll_floor_at(&mut self, now_secs: u64) -> Option<FloorGrant> {
         self.floor.advance(now_secs)
+    }
+
+    /// Poll one undelivered speech grant for immediate TTS delivery without
+    /// leaving `active` wedged or dropping subsequent queued updates.
+    pub fn poll_floor_for_delivery(&mut self, now_secs: u64) -> Option<FloorGrant> {
+        self.floor.take_next_for_delivery(now_secs)
     }
 
     fn status_all_at(&mut self, now_secs: u64) -> TeamReply {
@@ -2154,23 +2188,16 @@ impl TeamManager {
         now_secs: u64,
     ) -> TeamReply {
         let floor_grant = if claim_floor_as_user_requested {
-            // The user just spoke a query; ensure the speech floor grants the
-            // answer cleanly at UserRequested priority when idle.
-            if self.floor.is_user_speaking() {
-                let _ = self.floor.end_user_speech(now_secs);
-            }
-            match self.floor.submit(
+            // Coordinator status replies are spoken directly by the caller; record
+            // them in floor history without leaving them wedged in `floor.active`
+            // and clear any stale user-speech hold without dropping queued items.
+            self.floor.clear_user_speech();
+            self.floor.record_direct_reply(
                 SpeakerRef::coordinator(),
                 SpeechPriority::UserRequested,
                 spoken.clone(),
-                None,
                 now_secs,
-            ) {
-                EnqueueOutcome::Granted(grant) => Some(grant),
-                EnqueueOutcome::Queued { .. } | EnqueueOutcome::Dropped { .. } => {
-                    self.floor.current_speaker().cloned()
-                }
-            }
+            )
         } else {
             self.floor.current_speaker().cloned()
         };
@@ -2420,7 +2447,7 @@ fn strip_address_and_politeness(raw: &str) -> String {
         .trim_end_matches(['.', '!', '?'])
         .trim()
         .to_owned();
-    for _ in 0..4 {
+    for _ in 0..8 {
         let before = s.clone();
         for prefix in [
             "hey burnos",
@@ -2429,6 +2456,11 @@ fn strip_address_and_politeness(raw: &str) -> String {
             "burnos",
             "burn os",
             "burn-os",
+            "hey",
+            "um",
+            "uh",
+            "okay",
+            "ok",
             "please",
             "can you",
             "could you",
@@ -2437,10 +2469,9 @@ fn strip_address_and_politeness(raw: &str) -> String {
             "go ahead and",
             "i want you to",
             "i need you to",
+            "just",
             "let's",
             "lets",
-            "okay",
-            "ok",
         ] {
             if let Some(rest) = strip_word_prefix_ci(&s, prefix) {
                 s = rest
@@ -2453,12 +2484,49 @@ fn strip_address_and_politeness(raw: &str) -> String {
             break;
         }
     }
-    for suffix in [" please", " for me", " thanks", " thank you", " right now"] {
-        if let Some(rest) = strip_suffix_ci(&s, suffix) {
-            s = rest.trim_end_matches([',', ' ']).to_owned();
+    for _ in 0..4 {
+        let before = s.clone();
+        for suffix in [
+            " please",
+            " for me",
+            " thanks",
+            " thank you",
+            " right now",
+            " now",
+        ] {
+            if let Some(rest) = strip_suffix_ci(&s, suffix) {
+                s = rest.trim_end_matches([',', ' ']).to_owned();
+                break;
+            }
+        }
+        if s == before {
+            break;
         }
     }
     s
+}
+
+fn format_team_goal_phrase(goal: &str) -> String {
+    let lower = goal.to_ascii_lowercase();
+    if lower.starts_with("to ")
+        || lower.starts_with("for ")
+        || lower.starts_with("working on ")
+        || lower.starts_with("focused on ")
+        || lower.starts_with("on ")
+    {
+        goal.to_owned()
+    } else if lower.starts_with("the ")
+        || lower.starts_with("a ")
+        || lower.starts_with("an ")
+        || lower.starts_with("my ")
+        || lower.starts_with("our ")
+        || lower.starts_with("this ")
+        || lower.starts_with("that ")
+    {
+        format!("for {goal}")
+    } else {
+        format!("to {goal}")
+    }
 }
 
 fn normalize_for_parse(text: &str) -> String {
@@ -3013,7 +3081,7 @@ fn split_multi_team_clauses(raw: &str, lower: &str) -> Vec<(String, String)> {
                 continue;
             }
         }
-        i += 1;
+        i += lower[i..].chars().next().map_or(1, char::len_utf8);
     }
 
     if cut_points.is_empty() {
@@ -3056,7 +3124,7 @@ fn looks_like_team_clause_start(rhs: &str) -> bool {
         if matches!(clean, "to" | "for" | "that" | "which" | "and" | "with") {
             return false;
         }
-        if clean == "team" && idx >= 1 && idx <= 3 {
+        if clean == "team" && (1..=3).contains(&idx) {
             return true;
         }
     }
@@ -3145,8 +3213,11 @@ fn parse_single_team_spec(raw: &str, lower: &str) -> Option<TeamSpec> {
         return Some(TeamSpec::new(name, None));
     }
     goal_source = goal_source.trim_start_matches([':', ',', '-']).trim();
-    let goal = extract_goal_after_team(raw, goal_source);
-    Some(TeamSpec::new(name, goal))
+    if goal_source.is_empty() {
+        return Some(TeamSpec::new(name, None));
+    }
+    let goal = extract_goal_after_team(raw, goal_source)?;
+    Some(TeamSpec::new(name, Some(goal)))
 }
 
 fn split_goal_clause(raw: &str, lower: &str) -> (String, Option<String>) {
@@ -3198,7 +3269,7 @@ fn parse_add_member(raw: &str, lower: &str) -> Option<TeamCommand> {
     let to_idx = rest.rfind(" to ")?;
     let member_spec = rest[..to_idx].trim();
     let team_part = rest[to_idx + 4..].trim();
-    if !contains_word(team_part, "team") {
+    if !team_part.ends_with("team") {
         return None;
     }
     let team = clean_team_ref(team_part);

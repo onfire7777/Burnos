@@ -1,6 +1,7 @@
 use super::{Access, Config, Engine, Error, Language, OcrResult, image};
 use crate::tools::Cancel;
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -138,7 +139,8 @@ impl Ocr {
             .name("local-ocr".into())
             .spawn(move || {
                 for request in rx {
-                    let outcome = request.run(&mut engine);
+                    let outcome = catch_unwind(AssertUnwindSafe(|| request.run(&mut engine)))
+                        .unwrap_or(Err(Error::EngineFailed));
                     if request.control.check().is_ok() {
                         let _ = request.reply.send(outcome);
                     }
@@ -193,5 +195,113 @@ impl Ocr {
             control,
             result,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ocr::{GrayImage, Region};
+
+    fn test_png() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[0, 255]).unwrap();
+        }
+        bytes
+    }
+
+    struct PanicOnceEngine {
+        calls: usize,
+        panic_on_language: bool,
+    }
+
+    impl Engine for PanicOnceEngine {
+        fn supports_language(&self, tag: &str) -> bool {
+            if self.panic_on_language && tag == "fr-FR" {
+                panic!("simulated language check panic");
+            }
+            tag == "en-US"
+        }
+
+        fn recognize(
+            &mut self,
+            _image: &GrayImage,
+            _language: &Language,
+            _control: &Control,
+        ) -> Result<Vec<Region>, Error> {
+            self.calls += 1;
+            if self.calls == 1 {
+                panic!("simulated recognizer panic");
+            }
+            Ok(vec![Region {
+                text: format!("call {}", self.calls),
+                confidence: Some(1.0),
+                bounds: None,
+            }])
+        }
+    }
+
+    #[test]
+    fn recognizer_panic_returns_engine_failed_and_keeps_worker_alive() {
+        let ocr = Ocr::new(PanicOnceEngine {
+            calls: 0,
+            panic_on_language: false,
+        })
+        .unwrap();
+        let png = test_png();
+
+        let first = ocr
+            .submit(Access::RequestedNonSensitive, &png, Config::default())
+            .unwrap()
+            .wait();
+        assert_eq!(first.err(), Some(Error::EngineFailed));
+
+        let second = ocr
+            .submit(Access::RequestedNonSensitive, &png, Config::default())
+            .unwrap()
+            .wait()
+            .expect("worker thread must survive prior engine panic");
+        assert_eq!(second.text, "call 2");
+    }
+
+    #[test]
+    fn language_check_panic_returns_engine_failed_and_keeps_worker_alive() {
+        let ocr = Ocr::new(PanicOnceEngine {
+            calls: 1,
+            panic_on_language: true,
+        })
+        .unwrap();
+        let png = test_png();
+
+        let bad_lang = ocr
+            .submit(
+                Access::RequestedNonSensitive,
+                &png,
+                Config {
+                    language: Language::Tag("fr-FR".into()),
+                    ..Config::default()
+                },
+            )
+            .unwrap()
+            .wait();
+        assert_eq!(bad_lang.err(), Some(Error::EngineFailed));
+
+        let ok_lang = ocr
+            .submit(
+                Access::RequestedNonSensitive,
+                &png,
+                Config {
+                    language: Language::Tag("en-US".into()),
+                    ..Config::default()
+                },
+            )
+            .unwrap()
+            .wait()
+            .expect("worker thread must survive supports_language panic");
+        assert_eq!(ok_lang.text, "call 2");
     }
 }

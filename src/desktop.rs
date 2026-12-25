@@ -2,6 +2,7 @@
 use crate::{Result, tools::clip};
 pub mod calculator;
 mod controls;
+pub mod deep_use;
 mod grid;
 pub(crate) mod shortcut;
 pub use controls::{Controls, Resolution};

@@ -4,7 +4,7 @@
 //! directly inside `Harness::poll()`. Provides 5-field cron parsing and calendar math,
 //! natural-language schedule/voice parsing, offline catch-up policies, duplicate
 //! suppression, and deterministic clock-driven testing.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod cron;
 pub mod natural;
@@ -29,6 +29,74 @@ const STORE_VERSION: u32 = 1;
 const STORE_FILENAME: &str = "schedules.json";
 const MAX_STORE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CRON_COUNT_WALK: u64 = 256;
+
+/// Returns the host system's current local UTC offset in seconds east of UTC
+/// (e.g., `-28800` for PST / UTC-8, `+7200` for CEST / UTC+2).
+///
+/// Falls back to `0` (UTC) if the OS timezone query fails or on unsupported platforms.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn local_utc_offset_secs() -> i32 {
+    let Ok(now): std::result::Result<libc::time_t, _> = crate::store::now().try_into() else {
+        return 0;
+    };
+    let mut parts = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `localtime_r` writes into our stack-allocated `libc::tm` buffer
+    // without touching shared static storage, returning null on failure.
+    let parts = unsafe {
+        if libc::localtime_r(&now, parts.as_mut_ptr()).is_null() {
+            return 0;
+        }
+        parts.assume_init()
+    };
+    i32::try_from(parts.tm_gmtoff).unwrap_or(0)
+}
+
+/// Returns the host system's current local UTC offset in seconds east of UTC
+/// using Win32 `GetTimeZoneInformation`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn local_utc_offset_secs() -> i32 {
+    #[repr(C)]
+    struct TimeZoneInformation {
+        bias: i32,
+        standard_name: [u16; 32],
+        standard_date: windows_sys::Win32::Foundation::SYSTEMTIME,
+        standard_bias: i32,
+        daylight_name: [u16; 32],
+        daylight_date: windows_sys::Win32::Foundation::SYSTEMTIME,
+        daylight_bias: i32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTimeZoneInformation(lp_time_zone_information: *mut TimeZoneInformation) -> u32;
+    }
+
+    const TIME_ZONE_ID_UNKNOWN: u32 = 0;
+    const TIME_ZONE_ID_STANDARD: u32 = 1;
+    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
+
+    let mut info = std::mem::MaybeUninit::<TimeZoneInformation>::zeroed();
+    // SAFETY: `GetTimeZoneInformation` writes a `TIME_ZONE_INFORMATION` struct
+    // into our properly aligned stack buffer and returns the active zone mode.
+    let mode = unsafe { GetTimeZoneInformation(info.as_mut_ptr()) };
+    // SAFETY: `info` was zero-initialized before calling `GetTimeZoneInformation`.
+    let info = unsafe { info.assume_init() };
+    let total_bias_mins = match mode {
+        TIME_ZONE_ID_STANDARD => info.bias.saturating_add(info.standard_bias),
+        TIME_ZONE_ID_DAYLIGHT => info.bias.saturating_add(info.daylight_bias),
+        TIME_ZONE_ID_UNKNOWN => info.bias,
+        _ => return 0,
+    };
+    total_bias_mins.saturating_neg().saturating_mul(60)
+}
+
+/// Returns the host system's current local UTC offset in seconds east of UTC.
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn local_utc_offset_secs() -> i32 {
+    0
+}
 
 /// Policy governing occurrences missed while BurnOS was closed or the device was asleep.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1304,12 +1372,11 @@ impl Scheduler {
                 let ids = self.resolve_target(&target)?;
                 let mut affected = Vec::new();
                 for id in ids {
-                    if let Some(j) = self.get_job(id) {
-                        if matches!(j.state, JobState::Completed | JobState::Cancelled)
-                            && matches!(target, JobRef::All)
-                        {
-                            continue;
-                        }
+                    if let Some(j) = self.get_job(id)
+                        && matches!(j.state, JobState::Completed | JobState::Cancelled)
+                        && matches!(target, JobRef::All)
+                    {
+                        continue;
                     }
                     affected.push(self.pause_job(id, now_epoch_secs)?);
                 }
@@ -1329,12 +1396,11 @@ impl Scheduler {
                 let ids = self.resolve_target(&target)?;
                 let mut affected = Vec::new();
                 for id in ids {
-                    if let Some(j) = self.get_job(id) {
-                        if matches!(j.state, JobState::Completed | JobState::Cancelled)
-                            && matches!(target, JobRef::All)
-                        {
-                            continue;
-                        }
+                    if let Some(j) = self.get_job(id)
+                        && matches!(j.state, JobState::Completed | JobState::Cancelled)
+                        && matches!(target, JobRef::All)
+                    {
+                        continue;
                     }
                     affected.push(self.resume_job(id, now_epoch_secs)?);
                 }
@@ -1587,7 +1653,7 @@ where
 
             let mut latest_due = scheduled;
             let mut elapsed_slots = 1u64;
-            let mut next_after_now = cron.next_after_with_tz(latest_due, &tz);
+            let mut next_after_now = cron.next_after_with_tz(latest_due, tz);
 
             // Walk forward across elapsed occurrences up to a bounded step count.
             while let Some(next_slot) = next_after_now {
@@ -1600,7 +1666,7 @@ where
                     // Long offline outage on a frequent cron: jump directly near `now_epoch_secs`.
                     let probe_start = now_epoch_secs.saturating_sub(miss_grace_secs.saturating_add(60));
                     let mut cursor = probe_start;
-                    while let Some(candidate) = cron.next_after_with_tz(cursor, &tz) {
+                    while let Some(candidate) = cron.next_after_with_tz(cursor, tz) {
                         if candidate > now_epoch_secs {
                             next_after_now = Some(candidate);
                             break;
@@ -1610,14 +1676,14 @@ where
                             elapsed_slots = elapsed_slots.saturating_add(1);
                         }
                         cursor = candidate;
-                        next_after_now = cron.next_after_with_tz(cursor, &tz);
+                        next_after_now = cron.next_after_with_tz(cursor, tz);
                     }
                     if next_after_now.is_some_and(|n| n <= now_epoch_secs) {
-                        next_after_now = cron.next_after_with_tz(now_epoch_secs, &tz);
+                        next_after_now = cron.next_after_with_tz(now_epoch_secs, tz);
                     }
                     break;
                 }
-                next_after_now = cron.next_after_with_tz(latest_due, &tz);
+                next_after_now = cron.next_after_with_tz(latest_due, tz);
             }
 
             let is_on_time = now_epoch_secs.saturating_sub(latest_due) <= miss_grace_secs;

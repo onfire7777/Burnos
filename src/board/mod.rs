@@ -114,8 +114,20 @@ impl BoardStore {
         }
         let mut data = if path.exists() {
             let bytes = fs::read(&path)?;
-            serde_json::from_slice::<BoardStoreData>(&bytes)
-                .map_err(|e| format!("Failed to parse board store JSON: {e}"))?
+            if bytes.is_empty() {
+                BoardStoreData::default()
+            } else {
+                let parsed = serde_json::from_slice::<BoardStoreData>(&bytes)
+                    .map_err(|e| format!("Failed to parse board store JSON: {e}"))?;
+                if parsed.version > BOARD_SCHEMA_VERSION {
+                    return Err(format!(
+                        "Unsupported board store schema version {} (expected <= {BOARD_SCHEMA_VERSION})",
+                        parsed.version
+                    )
+                    .into());
+                }
+                parsed
+            }
         } else {
             BoardStoreData::default()
         };
@@ -192,7 +204,42 @@ pub struct BoardReply {
 
 impl BoardReply {
     /// Combined spoken script across all utterances in sequential playback order.
+    ///
+    /// For multi-ballot vote replies, leads with the upfront vote tally and
+    /// compact per-director stances so screen-free TTS stays sentence-bounded
+    /// within a single 300-byte spoken window while [`Self::utterances`] retains
+    /// every individual director utterance and Kokoro voice hint.
     pub fn spoken_script(&self) -> String {
+        if let Some(vote) = &self.vote
+            && self.utterances.len() > 2
+        {
+            let chair_prefix = self
+                .utterances
+                .last()
+                .map(|u| u.speaker_name.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Chair");
+            let mut body = vote.spoken_report();
+            if vote.tally.resolved_outcome() == VoteOutcome::Tied {
+                let chair_only = chair_prefix.strip_prefix("Chair ").unwrap_or(chair_prefix);
+                body.push_str(&format!(
+                    " Chair {chair_only}, say chair votes yes or chair votes no to break the tie."
+                ));
+            }
+            if !vote.ballots.is_empty() {
+                let stances: Vec<String> = vote
+                    .ballots
+                    .iter()
+                    .map(|b| format!("{} {}", b.voter_name, b.stance.spoken_label()))
+                    .collect();
+                let candidate = format!("{body} Ballots: {}.", stances.join(", "));
+                let full_len = chair_prefix.len() + 2 + candidate.len();
+                if full_len <= 295 {
+                    body = candidate;
+                }
+            }
+            return format_spoken_attribution(chair_prefix, &body, 295);
+        }
         self.utterances
             .iter()
             .map(|u| u.spoken.as_str())
@@ -252,6 +299,9 @@ impl BoardRoom {
         if trimmed.is_empty() {
             return Err("Chair name cannot be empty".into());
         }
+        if crate::privacy::sensitive(trimmed) {
+            return Err("Chair name cannot contain credentials or secrets".into());
+        }
         self.data.config.chair_name = trimmed.to_owned();
         if let Some(session) = &mut self.data.active_session {
             session.chair_name = trimmed.to_owned();
@@ -277,6 +327,12 @@ impl BoardRoom {
         let cleaned = model_hint
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty());
+        if cleaned
+            .as_deref()
+            .is_some_and(crate::privacy::sensitive)
+        {
+            return Err("Director model hint cannot contain credentials or secrets".into());
+        }
         self.data.roster[idx].model_hint = cleaned;
         let updated = self.data.roster[idx].clone();
         self.store.save(&self.data)?;
@@ -315,6 +371,14 @@ impl BoardRoom {
             .active_session
             .as_ref()
             .is_some_and(|s| matches!(s.status, SessionStatus::Active | SessionStatus::Paused))
+    }
+
+    /// True only when a session is actively running (NOT paused or adjourned).
+    pub fn is_session_active(&self) -> bool {
+        self.data
+            .active_session
+            .as_ref()
+            .is_some_and(|s| s.status == SessionStatus::Active)
     }
 
     /// Current sole speaker holding the voice floor, if any.
@@ -385,9 +449,11 @@ impl BoardRoom {
         utterance: &str,
         responder: &dyn DirectorResponder,
     ) -> Result<Option<BoardReply>> {
-        let Some(cmd) =
-            parse_voice_command_with_context(utterance, &self.data.roster, self.has_live_session())
-        else {
+        let Some(cmd) = parse_voice_command_with_context(
+            utterance,
+            &self.data.roster,
+            self.is_session_active(),
+        ) else {
             return Ok(None);
         };
         self.handle_command(cmd, responder).map(Some)
@@ -461,12 +527,8 @@ impl BoardRoom {
             ));
         }
 
-        let mut interrupt_audio = false;
-        if let Some(prev) = self.data.active_session.take() {
-            interrupt_audio = true;
-            let _ = self.archive_session(prev, None, responder)?;
-        }
-
+        // Validate requested seats BEFORE taking or archiving any existing session
+        // so an invalid seat selection never mutates in-memory or on-disk state.
         let selected_seats: Vec<DirectorSeat> = if requested_seats.is_empty() {
             self.data.roster.clone()
         } else {
@@ -494,6 +556,12 @@ impl BoardRoom {
             }
             chosen
         };
+
+        let mut interrupt_audio = false;
+        if let Some(prev) = self.data.active_session.take() {
+            interrupt_audio = true;
+            let _ = self.archive_session(prev, None, responder)?;
+        }
 
         let ts = now();
         let session_id = self.data.next_session_id;
@@ -529,12 +597,11 @@ impl BoardRoom {
         self.data.active_session = Some(session);
 
         let opening = format!(
-            "{} board convened on {} with {} as Chair. {} directors seated: {}. {} has the floor first.",
+            "{} board convened on {} with Chair {} ({} seats). {} has the floor.",
             self.data.config.style,
             stored_topic,
             self.data.config.chair_name,
             seat_names.len(),
-            seat_names.join(", "),
             first_name
         );
         let intro = self.make_chair_utterance(opening, UtteranceKind::ChairAnnouncement);
@@ -853,15 +920,18 @@ impl BoardRoom {
                     b.voice_index = seat.voice_index;
                     b
                 }
-                Err(err) => VoteBallot {
-                    voter_id: seat.id.clone(),
-                    voter_name: seat.name.clone(),
-                    is_chair: false,
-                    stance: VoteStance::Abstain,
-                    rationale: format!("Could not deliver ballot: {err}"),
-                    voice_index: seat.voice_index,
-                    timestamp: now(),
-                },
+                Err(err) => {
+                    let safe_err = redact_for_storage(&sanitize_for_speech(&err.to_string()));
+                    VoteBallot {
+                        voter_id: seat.id.clone(),
+                        voter_name: seat.name.clone(),
+                        is_chair: false,
+                        stance: VoteStance::Abstain,
+                        rationale: format!("Could not deliver ballot: {safe_err}"),
+                        voice_index: seat.voice_index,
+                        timestamp: now(),
+                    }
+                }
             };
 
             let vote_line = format!(
@@ -1141,6 +1211,9 @@ impl BoardRoom {
         let mut interrupt_audio = false;
         if let Some(session) = &mut self.data.active_session {
             session.seated_ids.retain(|id| id != &removed.id);
+            if session.seated_ids.is_empty() {
+                session.seated_ids = self.data.roster.iter().map(|s| s.id.clone()).collect();
+            }
             if session
                 .queue
                 .active_speaker()
@@ -1391,9 +1464,15 @@ impl BoardRoom {
         let record = self.archive_session(session, decision_override, responder)?;
         self.store.save(&self.data)?;
 
+        let clean_decision = record.decision.trim().trim_end_matches('.');
+        let vote_note = record
+            .vote
+            .as_ref()
+            .map(|v| format!(" {}", v.spoken_report()))
+            .unwrap_or_default();
         let msg = format!(
-            "Board adjourned on {}. Recorded decision {}: {}. {}",
-            record.topic, record.id, record.decision, record.synthesis.spoken_summary
+            "Board adjourned on {}. Recorded decision {}: {}.{}",
+            record.topic, record.id, clean_decision, vote_note
         );
         let mut reply = self.chair_notice(msg, UtteranceKind::DecisionRecord, true);
         reply.generation = gen_id;
@@ -1641,6 +1720,7 @@ impl BoardRoom {
             }
             Err(err) => {
                 // Never wedge the voice floor when a director's model/provider fails.
+                let safe_err = redact_for_storage(&sanitize_for_speech(&err.to_string()));
                 let status = {
                     let session = self.data.active_session.as_mut().expect("checked");
                     session.queue.release_floor(active.generation);
@@ -1650,7 +1730,7 @@ impl BoardRoom {
                 self.store.save(&self.data)?;
                 utterances.push(self.make_chair_utterance(
                     format!(
-                        "{} could not respond right now ({err}). Say next speaker or ask another director.",
+                        "{} could not respond right now ({safe_err}). Say next speaker or ask another director.",
                         seat.name
                     ),
                     UtteranceKind::StatusNotice,
@@ -1744,7 +1824,7 @@ impl BoardRoom {
             self.data.config.chair_voice_index,
             kind,
             text,
-            self.data.config.max_spoken_chars.max(340),
+            self.data.config.max_spoken_chars.min(290),
             now(),
         )
     }

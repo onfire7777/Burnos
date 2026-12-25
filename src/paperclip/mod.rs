@@ -24,17 +24,14 @@ pub use dag::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Current on-disk JSON schema version.
 pub const SCHEMA_VERSION: u32 = 1;
 
 const STATE_FILE_NAME: &str = "paperclip_state.json";
-static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Current Unix timestamp in seconds for live callers.
 ///
@@ -318,24 +315,37 @@ impl Coordinator {
             CoordinatorError::Storage(format!("failed to create {}: {e}", dir.display()))
         })?;
         let state_path = dir.join(STATE_FILE_NAME);
+        if state_path.is_symlink() {
+            return Err(CoordinatorError::Storage(format!(
+                "refusing to open symlinked state file {}",
+                state_path.display()
+            )));
+        }
         let state = if state_path.exists() {
             let raw = fs::read_to_string(&state_path).map_err(|e| {
                 CoordinatorError::Storage(format!("failed to read {}: {e}", state_path.display()))
             })?;
-            let mut loaded: CoordinatorState = serde_json::from_str(&raw).map_err(|e| {
-                CoordinatorError::Storage(format!("failed to parse {}: {e}", state_path.display()))
-            })?;
-            if loaded.schema_version != SCHEMA_VERSION {
-                return Err(CoordinatorError::UnsupportedSchemaVersion {
-                    found: loaded.schema_version,
-                    expected: SCHEMA_VERSION,
-                });
+            if raw.trim().is_empty() {
+                CoordinatorState::new(global_budget, default_lease_ttl_secs)
+            } else {
+                let mut loaded: CoordinatorState = serde_json::from_str(&raw).map_err(|e| {
+                    CoordinatorError::Storage(format!(
+                        "failed to parse {}: {e}",
+                        state_path.display()
+                    ))
+                })?;
+                if loaded.schema_version != SCHEMA_VERSION {
+                    return Err(CoordinatorError::UnsupportedSchemaVersion {
+                        found: loaded.schema_version,
+                        expected: SCHEMA_VERSION,
+                    });
+                }
+                loaded.dag.validate()?;
+                for id in loaded.agents.keys() {
+                    loaded.budgets.ensure_agent(id, BudgetLimit::unlimited());
+                }
+                loaded
             }
-            loaded.dag.validate()?;
-            for id in loaded.agents.keys() {
-                loaded.budgets.ensure_agent(id, BudgetLimit::unlimited());
-            }
-            loaded
         } else {
             CoordinatorState::new(global_budget, default_lease_ttl_secs)
         };
@@ -376,6 +386,12 @@ impl Coordinator {
         let Some(path) = self.state_path() else {
             return Ok(());
         };
+        if path.is_symlink() {
+            return Err(CoordinatorError::Storage(format!(
+                "refusing to write symlinked state file {}",
+                path.display()
+            )));
+        }
         let bytes = serde_json::to_vec_pretty(&self.state)
             .map_err(|e| CoordinatorError::Storage(format!("failed to serialize state: {e}")))?;
         atomic_write_json(&path, &bytes)
@@ -390,6 +406,14 @@ impl Coordinator {
         budget: BudgetLimit,
         now: u64,
     ) -> Result<PersistentAgent, CoordinatorError> {
+        if crate::privacy::sensitive(name)
+            || matches!(&role, AgentRole::Custom(r) if crate::privacy::sensitive(r))
+            || capabilities.iter().any(|c| crate::privacy::sensitive(c))
+        {
+            return Err(CoordinatorError::Storage(
+                "refusing to store credentials or secrets in agent registration".to_owned(),
+            ));
+        }
         let id = normalize_agent_id(name)?;
         if self.state.agents.contains_key(&id) {
             return Err(CoordinatorError::AgentAlreadyExists(id));
@@ -644,6 +668,21 @@ impl Coordinator {
         mut spec: NewWorkItem,
         now: u64,
     ) -> Result<WorkItem, CoordinatorError> {
+        if crate::privacy::sensitive(&spec.title)
+            || crate::privacy::sensitive(&spec.description)
+            || spec
+                .required_capabilities
+                .iter()
+                .any(|c| crate::privacy::sensitive(c))
+            || spec
+                .assigned_agent
+                .as_deref()
+                .is_some_and(crate::privacy::sensitive)
+        {
+            return Err(CoordinatorError::Storage(
+                "refusing to store credentials or secrets in task".to_owned(),
+            ));
+        }
         if let Some(ref assigned) = spec.assigned_agent {
             let id = self.resolve_agent_id(assigned)?;
             spec.assigned_agent = Some(id);
@@ -786,10 +825,16 @@ impl Coordinator {
         now: u64,
     ) -> Result<Vec<WorkItemId>, CoordinatorError> {
         let id = self.resolve_agent_id(agent_name_or_id)?;
+        let raw_output = output.into();
+        let safe_output = if crate::privacy::sensitive(&raw_output) {
+            "[redacted sensitive detail]".to_owned()
+        } else {
+            raw_output
+        };
         let unlocked = self
             .state
             .dag
-            .complete(item_id, &id, lease_id, output, now)?;
+            .complete(item_id, &id, lease_id, safe_output, now)?;
         if let Some(agent) = self.state.agents.get_mut(&id) {
             agent.completed_tasks = agent.completed_tasks.saturating_add(1);
             agent.updated_at = now;
@@ -809,10 +854,16 @@ impl Coordinator {
         now: u64,
     ) -> Result<WorkStatus, CoordinatorError> {
         let id = self.resolve_agent_id(agent_name_or_id)?;
+        let raw_error = error.into();
+        let safe_error = if crate::privacy::sensitive(&raw_error) {
+            "[redacted sensitive detail]".to_owned()
+        } else {
+            raw_error
+        };
         let status = self
             .state
             .dag
-            .fail(item_id, &id, lease_id, error, retryable, now)?;
+            .fail(item_id, &id, lease_id, safe_error, retryable, now)?;
         if let Some(agent) = self.state.agents.get_mut(&id) {
             agent.failed_tasks = agent.failed_tasks.saturating_add(1);
             agent.updated_at = now;
@@ -861,7 +912,13 @@ impl Coordinator {
     /// Returns `None` when the utterance is not a Paperclip coordination command
     /// so the foreground voice router can handle it normally.
     pub fn handle_voice(&mut self, utterance: &str, now: u64) -> Option<PaperclipReply> {
-        let cmd = parse_voice_command(utterance)?;
+        let known: Vec<&str> = self
+            .state
+            .agents
+            .values()
+            .flat_map(|a| [a.id.as_str(), a.name.as_str()])
+            .collect();
+        let cmd = parse_voice_command_with_agents(utterance, &known)?;
         Some(self.execute(cmd, now))
     }
 
@@ -1083,13 +1140,32 @@ impl Coordinator {
             PaperclipCommand::TaskStatus { task_id } => self.reply_task_status(task_id, now),
             PaperclipCommand::ListTasks { filter } => self.reply_list_tasks(filter, now),
             PaperclipCommand::CheckoutTask { agent, task_id } => {
+                let resolved_agent = if agent.trim().is_empty() {
+                    let active: Vec<&PersistentAgent> = self
+                        .state
+                        .agents
+                        .values()
+                        .filter(|a| a.is_active())
+                        .collect();
+                    if active.len() == 1 {
+                        active[0].id.clone()
+                    } else {
+                        let what = match task_id {
+                            Some(id) => format!("task {id}"),
+                            None => "the next task".to_owned(),
+                        };
+                        return PaperclipReply::err(format!("Which agent should check out {what}?"));
+                    }
+                } else {
+                    agent
+                };
                 let outcome = match task_id {
-                    Some(id) => self.checkout(&agent, id, None, now).map(Some),
-                    None => self.checkout_next(&agent, None, now),
+                    Some(id) => self.checkout(&resolved_agent, id, None, now).map(Some),
+                    None => self.checkout_next(&resolved_agent, None, now),
                 };
                 match outcome {
                     Ok(Some(out)) => {
-                        let display = self.display_name_for(&agent);
+                        let display = self.display_name_for(&resolved_agent);
                         let mut spoken = format!(
                             "{display} checked out task {}: {}.",
                             out.lease.work_item_id, out.task_title
@@ -1113,7 +1189,7 @@ impl Coordinator {
                         reply
                     }
                     Ok(None) => {
-                        let display = self.display_name_for(&agent);
+                        let display = self.display_name_for(&resolved_agent);
                         PaperclipReply::ok(format!("No ready tasks are available for {display}."))
                     }
                     Err(err) => PaperclipReply::err(spoken_error(&err)),
@@ -1518,6 +1594,43 @@ impl Coordinator {
 
         let summary = self.state.budgets.summary();
         let mut spoken = describe_account_spoken("Global", &self.state.budgets.global);
+        if !self.state.budgets.agents.is_empty() {
+            let mut agent_spoken = Vec::new();
+            for (id, acct) in self.state.budgets.agents.iter().take(4) {
+                let name = self
+                    .state
+                    .agents
+                    .get(id)
+                    .map(|a| a.name.as_str())
+                    .unwrap_or(id.as_str());
+                let detail = match (acct.limit.max_usd_cents, acct.limit.max_tokens) {
+                    (Some(usd_cap), Some(tok_cap)) => format!(
+                        "{name}: {} of {} and {} of {} tokens",
+                        spoken_usd_cents(acct.usage.usd_cents),
+                        spoken_usd_cents(usd_cap),
+                        format_tokens(acct.usage.tokens),
+                        format_tokens(tok_cap)
+                    ),
+                    (Some(usd_cap), None) => format!(
+                        "{name}: {} of {}",
+                        spoken_usd_cents(acct.usage.usd_cents),
+                        spoken_usd_cents(usd_cap)
+                    ),
+                    (None, Some(tok_cap)) => format!(
+                        "{name}: {} of {} tokens",
+                        format_tokens(acct.usage.tokens),
+                        format_tokens(tok_cap)
+                    ),
+                    (None, None) => format!(
+                        "{name}: {} and {} tokens",
+                        spoken_usd_cents(acct.usage.usd_cents),
+                        format_tokens(acct.usage.tokens)
+                    ),
+                };
+                agent_spoken.push(detail);
+            }
+            spoken.push_str(&format!(" Agents: {}.", agent_spoken.join("; ")));
+        }
         if !summary.blocked_agents.is_empty() {
             spoken.push_str(&format!(
                 " Blocked agents: {}.",
@@ -1864,6 +1977,15 @@ impl PaperclipReply {
 /// Deterministic, zero-allocation-light local routing with negation guards so
 /// ordinary chat, dictation, and non-coordination requests return `None`.
 pub fn parse_voice_command(utterance: &str) -> Option<PaperclipCommand> {
+    parse_voice_command_with_agents(utterance, &[])
+}
+
+/// Parses a natural spoken utterance into a [`PaperclipCommand`], optionally
+/// using currently registered agent IDs/names to disambiguate short budget phrases.
+pub fn parse_voice_command_with_agents(
+    utterance: &str,
+    known_agents: &[&str],
+) -> Option<PaperclipCommand> {
     let trimmed = utterance.trim();
     if trimmed.is_empty() || trimmed.len() > 512 {
         return None;
@@ -1878,9 +2000,9 @@ pub fn parse_voice_command(utterance: &str) -> Option<PaperclipCommand> {
         .or_else(|| parse_create_agent(&clean))
         .or_else(|| parse_list_agents(&clean))
         .or_else(|| parse_agent_lifecycle(&clean))
-        .or_else(|| parse_raise_budget(&clean))
-        .or_else(|| parse_set_budget(&clean))
-        .or_else(|| parse_budget_status(&clean))
+        .or_else(|| parse_raise_budget(&clean, known_agents))
+        .or_else(|| parse_set_budget(&clean, known_agents))
+        .or_else(|| parse_budget_status(&clean, known_agents))
         .or_else(|| parse_remove_dependency(&clean))
         .or_else(|| parse_add_dependency(&clean))
         .or_else(|| parse_assign_task(&clean))
@@ -1941,6 +2063,26 @@ fn clean_utterance(raw: &str) -> String {
         }
     }
 
+    // Strip commas/punctuation after conversational fillers ("okay,", "hey,", "um,",
+    // "uh,", "please,") BEFORE `commands::polite` so polite lead-ins strip cleanly.
+    for _ in 0..6 {
+        let before = s.clone();
+        for filler in ["okay", "ok", "hey", "um", "uh", "uhm", "please", "well"] {
+            if let Some(rest) = s.strip_prefix(filler)
+                && let Some(first) = rest.chars().next()
+                && matches!(first, ',' | ':' | ';')
+            {
+                s = rest
+                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | ';'))
+                    .to_owned();
+                break;
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+
     // Strip polite lead-ins and trailing "please" / "now".
     let polite = crate::commands::polite(&s);
     polite
@@ -1978,10 +2120,27 @@ fn strip_possessive(raw: &str) -> &str {
 }
 
 fn strip_agent_prefix(raw: &str) -> &str {
-    let s = raw.trim();
+    let s = strip_possessive(raw.trim());
     let s = s.strip_prefix("the ").unwrap_or(s);
     let s = s.strip_prefix("persistent ").unwrap_or(s);
-    s.strip_prefix("agent ").unwrap_or(s).trim()
+    let s = s.strip_prefix("agent ").unwrap_or(s);
+    let s = s.strip_suffix(" agent").unwrap_or(s);
+    let s = s.strip_suffix(" persistent").unwrap_or(s);
+    strip_possessive(s.trim())
+}
+
+fn matches_known_agent(raw: &str, known_agents: &[&str]) -> bool {
+    if known_agents.is_empty() {
+        return false;
+    }
+    let clean = strip_possessive(strip_agent_prefix(raw));
+    let Ok(norm) = normalize_agent_id(clean) else {
+        return false;
+    };
+    known_agents.iter().any(|known| {
+        known.eq_ignore_ascii_case(clean)
+            || normalize_agent_id(known).is_ok_and(|k| k == norm)
+    })
 }
 
 fn is_global_scope_word(raw: &str) -> bool {
@@ -1992,20 +2151,19 @@ fn is_global_scope_word(raw: &str) -> bool {
 }
 
 fn parse_overview(s: &str) -> Option<PaperclipCommand> {
+    let s = s
+        .strip_prefix("check ")
+        .or_else(|| s.strip_prefix("tell me "))
+        .or_else(|| s.strip_prefix("see "))
+        .unwrap_or(s);
     matches!(
         s,
         "paperclip status"
             | "coordination status"
-            | "team status"
             | "coordination summary"
             | "paperclip summary"
             | "show paperclip"
             | "show coordination"
-            | "show team status"
-            | "how is the team"
-            | "how is the team doing"
-            | "whats the team status"
-            | "what is the team status"
     )
     .then_some(PaperclipCommand::Overview)
 }
@@ -2031,9 +2189,18 @@ fn parse_reclaim(s: &str) -> Option<PaperclipCommand> {
 }
 
 fn parse_create_agent(s: &str) -> Option<PaperclipCommand> {
-    let rest = ["hire ", "create ", "register ", "add ", "spawn "]
-        .iter()
-        .find_map(|p| s.strip_prefix(p))?;
+    let (rest, requires_agent_suffix) = if let Some(r) =
+        ["hire ", "create ", "register ", "add ", "spawn "]
+            .iter()
+            .find_map(|p| s.strip_prefix(p))
+    {
+        (r, false)
+    } else {
+        let r = ["assign ", "spin up ", "set up "]
+            .iter()
+            .find_map(|p| s.strip_prefix(p))?;
+        (r, true)
+    };
 
     let rest = rest
         .strip_prefix("a ")
@@ -2047,6 +2214,10 @@ fn parse_create_agent(s: &str) -> Option<PaperclipCommand> {
         Some((h, w)) => (h.trim(), Some(w.trim())),
         None => (rest.trim(), None),
     };
+
+    if requires_agent_suffix && (head.contains(" to ") || !head.ends_with(" agent")) {
+        return None;
+    }
 
     let (name_raw, role) = if let Some(after_agent) = head.strip_prefix("agent ") {
         // Pattern A: "agent <name> [as [a|an] <role>]"
@@ -2145,8 +2316,10 @@ fn parse_agent_with_clause(
     if !budget_part.is_empty() {
         let cleaned = budget_part
             .trim()
-            .strip_prefix("a ")
-            .unwrap_or(budget_part.trim());
+            .trim_end_matches(',')
+            .trim();
+        let cleaned = cleaned.strip_suffix(" and").unwrap_or(cleaned).trim();
+        let cleaned = cleaned.strip_prefix("a ").unwrap_or(cleaned);
         let cleaned = cleaned
             .strip_prefix("budget of ")
             .or_else(|| cleaned.strip_prefix("budget "))
@@ -2191,19 +2364,33 @@ fn parse_list_agents(s: &str) -> Option<PaperclipCommand> {
 }
 
 fn parse_agent_lifecycle(s: &str) -> Option<PaperclipCommand> {
+    let extract_suffixed_agent = |rest: &str| -> Option<String> {
+        let trimmed = rest.trim().strip_prefix("the ").unwrap_or(rest.trim());
+        let inner = trimmed.strip_suffix(" agent")?;
+        let inner = inner.strip_prefix("persistent ").unwrap_or(inner);
+        extract_single_agent_name(inner)
+    };
+
     // Pause
     if let Some(rest) = s
         .strip_prefix("pause agent ")
         .or_else(|| s.strip_prefix("pause persistent agent "))
         .or_else(|| s.strip_prefix("freeze agent "))
     {
-        let name = extract_single_agent_name(rest)?;
+        let name = extract_single_agent_name(strip_agent_prefix(rest))?;
+        return Some(PaperclipCommand::PauseAgent { agent: name });
+    }
+    if let Some(rest) = s
+        .strip_prefix("pause ")
+        .or_else(|| s.strip_prefix("freeze "))
+        && let Some(name) = extract_suffixed_agent(rest)
+    {
         return Some(PaperclipCommand::PauseAgent { agent: name });
     }
     if let Some(rest) = s.strip_prefix("put agent ")
         && let Some(name_part) = rest.strip_suffix(" on hold")
     {
-        let name = extract_single_agent_name(name_part)?;
+        let name = extract_single_agent_name(strip_agent_prefix(name_part))?;
         return Some(PaperclipCommand::PauseAgent { agent: name });
     }
 
@@ -2214,7 +2401,16 @@ fn parse_agent_lifecycle(s: &str) -> Option<PaperclipCommand> {
         .or_else(|| s.strip_prefix("reactivate agent "))
         .or_else(|| s.strip_prefix("wake agent "))
     {
-        let name = extract_single_agent_name(rest)?;
+        let name = extract_single_agent_name(strip_agent_prefix(rest))?;
+        return Some(PaperclipCommand::ResumeAgent { agent: name });
+    }
+    if let Some(rest) = s
+        .strip_prefix("resume ")
+        .or_else(|| s.strip_prefix("unpause "))
+        .or_else(|| s.strip_prefix("reactivate "))
+        .or_else(|| s.strip_prefix("wake "))
+        && let Some(name) = extract_suffixed_agent(rest)
+    {
         return Some(PaperclipCommand::ResumeAgent { agent: name });
     }
 
@@ -2227,7 +2423,17 @@ fn parse_agent_lifecycle(s: &str) -> Option<PaperclipCommand> {
         .or_else(|| s.strip_prefix("remove agent "))
         .or_else(|| s.strip_prefix("decommission agent "))
     {
-        let name = extract_single_agent_name(rest)?;
+        let name = extract_single_agent_name(strip_agent_prefix(rest))?;
+        return Some(PaperclipCommand::RetireAgent { agent: name });
+    }
+    if let Some(rest) = s
+        .strip_prefix("retire ")
+        .or_else(|| s.strip_prefix("dismiss "))
+        .or_else(|| s.strip_prefix("fire "))
+        .or_else(|| s.strip_prefix("remove "))
+        .or_else(|| s.strip_prefix("decommission "))
+        && let Some(name) = extract_suffixed_agent(rest)
+    {
         return Some(PaperclipCommand::RetireAgent { agent: name });
     }
 
@@ -2239,20 +2445,31 @@ fn parse_agent_lifecycle(s: &str) -> Option<PaperclipCommand> {
         .or_else(|| s.strip_prefix("how is agent "))
     {
         let trimmed = rest.strip_suffix(" doing").unwrap_or(rest);
-        let name = extract_single_agent_name(trimmed)?;
+        let name = extract_single_agent_name(strip_agent_prefix(trimmed))?;
         return Some(PaperclipCommand::AgentStatus { agent: name });
+    }
+    if let Some(rest) = s
+        .strip_prefix("status of ")
+        .or_else(|| s.strip_prefix("check "))
+        .or_else(|| s.strip_prefix("inspect "))
+        .or_else(|| s.strip_prefix("how is "))
+    {
+        let trimmed = rest.strip_suffix(" doing").unwrap_or(rest);
+        if let Some(name) = extract_suffixed_agent(trimmed) {
+            return Some(PaperclipCommand::AgentStatus { agent: name });
+        }
     }
     if let Some(rest) = s.strip_prefix("agent ")
         && let Some(name_part) = rest.strip_suffix(" status")
     {
-        let name = extract_single_agent_name(name_part)?;
+        let name = extract_single_agent_name(strip_agent_prefix(name_part))?;
         return Some(PaperclipCommand::AgentStatus { agent: name });
     }
 
     None
 }
 
-fn parse_raise_budget(s: &str) -> Option<PaperclipCommand> {
+fn parse_raise_budget(s: &str, known_agents: &[&str]) -> Option<PaperclipCommand> {
     // Pattern 1: "raise/increase/bump <target> budget by <amount>" or "raise budget for <target> by <amount>"
     if let Some(rest) = ["raise ", "increase ", "bump ", "boost ", "expand "]
         .iter()
@@ -2262,6 +2479,17 @@ fn parse_raise_budget(s: &str) -> Option<PaperclipCommand> {
         let (target_part, amount_part) = rest
             .split_once(" by ")
             .or_else(|| rest.split_once(" with "))?;
+        let has_context = target_part.contains("budget")
+            || target_part.contains("cap")
+            || target_part.contains("limit")
+            || target_part.contains("token")
+            || target_part.starts_with("agent ")
+            || target_part.ends_with(" agent")
+            || amount_part.contains("token")
+            || matches_known_agent(target_part, known_agents);
+        if !has_context {
+            return None;
+        }
         let token_hint = target_part.contains("token");
         let (add_tokens, add_usd_cents) = parse_budget_amounts(amount_part, token_hint);
         if add_tokens.is_none() && add_usd_cents.is_none() {
@@ -2280,17 +2508,15 @@ fn parse_raise_budget(s: &str) -> Option<PaperclipCommand> {
         && let Some((amount_part, target_part)) = rest.split_once(" to ")
     {
         let target_clean = target_part.trim();
-        let mentions_budget = target_clean.contains("budget")
+        let has_context = target_clean.contains("budget")
+            || target_clean.contains("cap")
+            || target_clean.contains("limit")
             || target_clean.starts_with("agent ")
-            || is_global_scope_word(target_clean);
+            || target_clean.ends_with(" agent")
+            || amount_part.contains("token")
+            || matches_known_agent(target_clean, known_agents);
         let (add_tokens, add_usd_cents) = parse_budget_amounts(amount_part, false);
-        if (add_tokens.is_some() || add_usd_cents.is_some())
-            && (mentions_budget
-                || amount_part.contains("dollar")
-                || amount_part.contains("cent")
-                || amount_part.contains('$')
-                || amount_part.contains("token"))
-        {
+        if has_context && (add_tokens.is_some() || add_usd_cents.is_some()) {
             let agent = parse_budget_target(target_clean)?;
             return Some(PaperclipCommand::RaiseBudget {
                 agent,
@@ -2306,16 +2532,26 @@ fn parse_raise_budget(s: &str) -> Option<PaperclipCommand> {
         // Find where the amount starts (after target).
         let tokens: Vec<&str> = rest.split_whitespace().collect();
         if tokens.len() >= 2 {
-            // Try 1-word target, or "agent <name>" 2-word target, or "<scope> budget" 2-word target.
-            let split_idx = if tokens[0] == "agent" && tokens.len() >= 3 {
-                2
-            } else if tokens.len() >= 3 && tokens[1] == "budget" {
+            // Try 1-word target, or "agent <name>" / "<name> agent" / "<scope> budget" 2-word target.
+            let split_idx = if tokens.len() >= 3
+                && (tokens[0] == "agent" || tokens[1] == "budget" || tokens[1] == "agent")
+            {
                 2
             } else {
                 1
             };
             let target_str = tokens[..split_idx].join(" ");
             let amount_str = tokens[split_idx..].join(" ");
+            let has_context = s.contains("budget")
+                || s.contains("cap")
+                || s.contains("limit")
+                || target_str.starts_with("agent ")
+                || target_str.ends_with(" agent")
+                || amount_str.contains("token")
+                || matches_known_agent(&target_str, known_agents);
+            if !has_context {
+                return None;
+            }
             let amount_str = amount_str.replace(" more ", " ");
             let amount_clean = amount_str
                 .strip_suffix(" budget")
@@ -2343,7 +2579,7 @@ fn parse_raise_budget(s: &str) -> Option<PaperclipCommand> {
     None
 }
 
-fn parse_set_budget(s: &str) -> Option<PaperclipCommand> {
+fn parse_set_budget(s: &str, known_agents: &[&str]) -> Option<PaperclipCommand> {
     let (target_part, amount_part) = if let Some(rest) = s.strip_prefix("set ") {
         let rest = rest.strip_prefix("the ").unwrap_or(rest);
         let (left, right) = rest.split_once(" to ")?;
@@ -2351,11 +2587,22 @@ fn parse_set_budget(s: &str) -> Option<PaperclipCommand> {
             return None;
         }
         (left, right)
-    } else if let Some(rest) = s.strip_prefix("cap ") {
-        let rest = rest.strip_prefix("the ").unwrap_or(rest);
-        rest.split_once(" at ")?
     } else {
-        return None;
+        let rest = s.strip_prefix("cap ")?;
+        let rest = rest.strip_prefix("the ").unwrap_or(rest);
+        let (left, right) = rest.split_once(" at ")?;
+        let has_context = left.contains("budget")
+            || left.contains("limit")
+            || left.contains("token")
+            || left.starts_with("agent ")
+            || left.ends_with(" agent")
+            || is_global_scope_word(left)
+            || right.contains("token")
+            || matches_known_agent(left, known_agents);
+        if !has_context {
+            return None;
+        }
+        (left, right)
     };
 
     let token_hint = target_part.contains("token");
@@ -2371,15 +2618,21 @@ fn parse_set_budget(s: &str) -> Option<PaperclipCommand> {
     })
 }
 
-fn parse_budget_status(s: &str) -> Option<PaperclipCommand> {
+fn parse_budget_status(s: &str, known_agents: &[&str]) -> Option<PaperclipCommand> {
+    let s = s
+        .strip_prefix("tell me ")
+        .or_else(|| s.strip_prefix("see "))
+        .unwrap_or(s);
     if matches!(
         s,
         "show budget"
+            | "show the budget"
             | "show budgets"
             | "show agent budgets"
             | "show my agent budgets"
             | "list agent budgets"
             | "check budget"
+            | "check the budget"
             | "check budgets"
             | "check agent budgets"
             | "agent budgets"
@@ -2432,6 +2685,12 @@ fn parse_budget_status(s: &str) -> Option<PaperclipCommand> {
 
     if let Some(who) = s.strip_suffix(" budget")
         && who.split_whitespace().count() <= 2
+        && (is_global_scope_word(who)
+            || who.starts_with("agent ")
+            || who.ends_with(" agent")
+            || who.ends_with("'s")
+            || who.ends_with("s'")
+            || matches_known_agent(who, known_agents))
     {
         let agent = parse_budget_target(who)?;
         return Some(PaperclipCommand::BudgetStatus { agent });
@@ -2440,9 +2699,12 @@ fn parse_budget_status(s: &str) -> Option<PaperclipCommand> {
     None
 }
 
-/// Resolves a budget target clause to `Ok(None)` for global or `Ok(Some(agent))` for a named agent.
+/// Resolves a budget target clause to `Some(None)` for global or `Some(Some(agent))` for a named agent.
 fn parse_budget_target(raw: &str) -> Option<Option<String>> {
     let mut t = raw.trim();
+    if matches!(t, "the" | "a" | "an") {
+        return Some(None);
+    }
     t = t.strip_prefix("the ").unwrap_or(t);
     if let Some(after_for) = t
         .strip_prefix("budget for ")
@@ -2459,11 +2721,14 @@ fn parse_budget_target(raw: &str) -> Option<Option<String>> {
             }
         }
     }
-    if t.is_empty() || matches!(t, "budget" | "token budget") || is_global_scope_word(t) {
+    if t.is_empty()
+        || matches!(t, "the" | "a" | "an" | "budget" | "token budget" | "agent" | "agents")
+        || is_global_scope_word(t)
+    {
         return Some(None);
     }
     let name = strip_possessive(strip_agent_prefix(t));
-    if is_global_scope_word(name) {
+    if name.is_empty() || is_global_scope_word(name) {
         return Some(None);
     }
     let valid = extract_single_agent_name(name)?;
@@ -2648,6 +2913,15 @@ fn parse_add_task(s: &str) -> Option<PaperclipCommand> {
                     break;
                 }
                 if marker == " for " {
+                    if tail.ends_with(" agent")
+                        && let Some(name) = extract_single_agent_name(strip_agent_prefix(tail))
+                    {
+                        assigned_agent = Some(name);
+                        working.truncate(pos);
+                        working = working.trim().to_owned();
+                        matched = true;
+                        break;
+                    }
                     if let Some(role) = AgentRole::parse_known(tail) {
                         required_role = Some(role);
                         working.truncate(pos);
@@ -2701,6 +2975,11 @@ fn parse_add_task(s: &str) -> Option<PaperclipCommand> {
 }
 
 fn parse_list_tasks(s: &str) -> Option<PaperclipCommand> {
+    let s = s
+        .strip_prefix("check ")
+        .or_else(|| s.strip_prefix("tell me "))
+        .or_else(|| s.strip_prefix("see "))
+        .unwrap_or(s);
     let filter = match s {
         "show ready tasks"
         | "list ready tasks"
@@ -2708,6 +2987,7 @@ fn parse_list_tasks(s: &str) -> Option<PaperclipCommand> {
         | "show task queue"
         | "show ready queue"
         | "what tasks are ready"
+        | "which tasks are ready"
         | "what is ready"
         | "whats ready"
         | "what is ready to work on" => TaskFilter::Ready,
@@ -2717,11 +2997,13 @@ fn parse_list_tasks(s: &str) -> Option<PaperclipCommand> {
         | "list leases"
         | "show leased tasks"
         | "what tasks are leased"
+        | "which tasks are leased"
         | "who has what task" => TaskFilter::Active,
         "show blocked tasks"
         | "list blocked tasks"
         | "show blocked work items"
-        | "what tasks are blocked" => TaskFilter::Blocked,
+        | "what tasks are blocked"
+        | "which tasks are blocked" => TaskFilter::Blocked,
         "show completed work items"
         | "list completed work items"
         | "show completed dag tasks" => TaskFilter::Completed,
@@ -2746,17 +3028,26 @@ fn parse_checkout_task(s: &str) -> Option<PaperclipCommand> {
     if let Some(rest) = ["check out ", "checkout ", "claim "]
         .iter()
         .find_map(|p| s.strip_prefix(p))
-        && let Some((task_part, agent_part)) = rest
+    {
+        if let Some((task_part, agent_part)) = rest
             .rsplit_once(" for ")
             .or_else(|| rest.rsplit_once(" by "))
             .or_else(|| rest.rsplit_once(" as "))
-    {
-        let agent = extract_single_agent_name(strip_agent_prefix(agent_part))?;
-        let task_id = parse_task_or_next(task_part)?;
-        return Some(PaperclipCommand::CheckoutTask { agent, task_id });
+        {
+            let agent = extract_single_agent_name(strip_agent_prefix(agent_part))?;
+            let task_id = parse_explicit_task_or_next(task_part)?;
+            return Some(PaperclipCommand::CheckoutTask { agent, task_id });
+        }
+        // Pattern 1b: "check out [the] next [ready] task" without an explicit agent name.
+        if let Some(task_id) = parse_explicit_task_or_next(rest) {
+            return Some(PaperclipCommand::CheckoutTask {
+                agent: String::new(),
+                task_id,
+            });
+        }
     }
 
-    // Pattern 2: "[have|let] [agent] <name> (check out|checkout|claim|take) <task or next>"
+    // Pattern 2: "[have|let] [agent] <name> (check out|checkout|claim|take) <explicit task or next>"
     let body = s
         .strip_prefix("have ")
         .or_else(|| s.strip_prefix("let "))
@@ -2764,7 +3055,7 @@ fn parse_checkout_task(s: &str) -> Option<PaperclipCommand> {
     for verb in [" check out ", " checkout ", " claim ", " take "] {
         if let Some((agent_part, task_part)) = body.split_once(verb) {
             let agent = extract_single_agent_name(strip_agent_prefix(agent_part))?;
-            let task_id = parse_task_or_next(task_part)?;
+            let task_id = parse_explicit_task_or_next(task_part)?;
             return Some(PaperclipCommand::CheckoutTask { agent, task_id });
         }
     }
@@ -2772,7 +3063,8 @@ fn parse_checkout_task(s: &str) -> Option<PaperclipCommand> {
     None
 }
 
-fn parse_task_or_next(raw: &str) -> Option<Option<WorkItemId>> {
+/// Requires an explicit task/work-item/next-task reference (never a bare number).
+fn parse_explicit_task_or_next(raw: &str) -> Option<Option<WorkItemId>> {
     let t = raw.trim().strip_prefix("the ").unwrap_or(raw.trim());
     if matches!(
         t,
@@ -2780,7 +3072,15 @@ fn parse_task_or_next(raw: &str) -> Option<Option<WorkItemId>> {
     ) {
         return Some(None);
     }
-    parse_task_id(t).map(Some)
+    if let Some(id) = parse_explicit_task_ref(t) {
+        return Some(Some(id));
+    }
+    match t {
+        "first task" | "first work item" => Some(Some(1)),
+        "second task" | "second work item" => Some(Some(2)),
+        "third task" | "third work item" => Some(Some(3)),
+        _ => None,
+    }
 }
 
 fn parse_heartbeat(s: &str) -> Option<PaperclipCommand> {
@@ -3489,38 +3789,6 @@ fn spoken_error(err: &CoordinatorError) -> String {
 }
 
 fn atomic_write_json(path: &Path, content: &[u8]) -> Result<(), CoordinatorError> {
-    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}.{}.partial", std::process::id(), seq));
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    let mut file = open
-        .open(&tmp)
-        .map_err(|e| CoordinatorError::Storage(format!("failed to create temp file: {e}")))?;
-
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(content)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(CoordinatorError::Storage(format!(
-            "failed to write {}: {err}",
-            path.display()
-        )));
-    }
-
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = File::open(parent).and_then(|dir| dir.sync_all());
-    }
-    Ok(())
+    crate::store::atomic_write(path, content)
+        .map_err(|e| CoordinatorError::Storage(format!("failed to write {}: {e}", path.display())))
 }

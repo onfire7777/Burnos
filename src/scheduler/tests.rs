@@ -1196,3 +1196,46 @@ fn voice_end_to_end_workflow_and_privacy_and_limits() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn voice_fillers_stripped_cleanly_from_scheduled_prompts_and_local_utc_offset_sane() {
+    let t0 = utc(2026, 6, 15, 7, 0, 0);
+
+    // "hey can you schedule check my builds every morning at 8am" must NOT name the job "hey can you schedule..."
+    let cmd = parse_voice_command(
+        "hey can you schedule check my builds every morning at 8am",
+        t0,
+    )
+    .expect("schedule with hey filler");
+    match cmd {
+        VoiceCommand::Create {
+            prompt, schedule, ..
+        } => {
+            assert_eq!(prompt, "check my builds");
+            assert_eq!(schedule, ScheduleSpec::Cron("0 8 * * *".into()));
+        }
+        other => panic!("expected Create, got {other:?}"),
+    }
+
+    let cmd2 = parse_voice_command(
+        "okay, um, uh, ok, remind me to check the build in 15 minutes",
+        t0,
+    )
+    .expect("reminder with stacked fillers");
+    match cmd2 {
+        VoiceCommand::Create {
+            prompt, schedule, ..
+        } => {
+            assert_eq!(prompt, "check the build");
+            assert_eq!(schedule, ScheduleSpec::OneShotEpoch(t0 + 900));
+        }
+        other => panic!("expected Create, got {other:?}"),
+    }
+
+    // Local UTC offset must be within real-world timezone bounds [-12h, +14h].
+    let offset = local_utc_offset_secs();
+    assert!(
+        (-12 * 3600..=14 * 3600).contains(&offset),
+        "unexpected local_utc_offset_secs: {offset}"
+    );
+}

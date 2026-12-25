@@ -563,10 +563,11 @@ where
     let mut valid_epochs: Vec<u64> = Vec::new();
     for &off in &offsets {
         let epoch_i64 = base_epoch - off as i64;
-        if let Ok(epoch) = u64::try_from(epoch_i64) {
-            if offset_at(epoch) == off && !valid_epochs.contains(&epoch) {
-                valid_epochs.push(epoch);
-            }
+        if let Ok(epoch) = u64::try_from(epoch_i64)
+            && offset_at(epoch) == off
+            && !valid_epochs.contains(&epoch)
+        {
+            valid_epochs.push(epoch);
         }
     }
     valid_epochs.sort_unstable();

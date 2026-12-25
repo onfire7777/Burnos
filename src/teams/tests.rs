@@ -939,7 +939,7 @@ fn end_to_end_multi_team_voice_workflow() -> Result<()> {
     assert_eq!(r2.affected_team_ids.len(), 2);
     assert_eq!(mgr.live_teams().len(), 3);
 
-    // 2. Ask status by voice -> claims floor at UserRequested, reports all 3 teams.
+    // 2. Ask status by voice -> records direct UserRequested reply without wedging floor.active.
     let status = mgr
         .handle_voice_at("what are my teams doing?", 1002)?
         .expect("status");
@@ -947,15 +947,20 @@ fn end_to_end_multi_team_voice_workflow() -> Result<()> {
     assert!(status.spoken.contains("Research team"));
     assert!(status.spoken.contains("Coding team"));
     assert!(status.spoken.contains("QA team"));
-    let status_grant = status.floor_grant.expect("status holds floor");
+    let status_grant = status.floor_grant.expect("status recorded grant");
     assert_eq!(status_grant.priority, SpeechPriority::UserRequested);
+    assert!(
+        mgr.floor().current_speaker().is_none(),
+        "coordinator status reply must not wedge floor.active"
+    );
 
-    // 3. Teams finish/progress concurrently while BurnOS is still reading the status answer.
+    // 3. Teams finish/progress concurrently while the user holds the floor.
     let research_id = mgr.find_team("research")?.id;
     let research_gen = mgr.find_team("research")?.generation;
     let coding_id = mgr.find_team("coding")?.id;
     let coding_gen = mgr.find_team("coding")?.generation;
 
+    mgr.on_user_speech_start_at(1003);
     mgr.record_artifact_at(
         research_id,
         "Arbitration Design",
@@ -977,8 +982,8 @@ fn end_to_end_multi_team_voice_workflow() -> Result<()> {
         1006,
     )?;
 
-    // Finish the UserRequested status reply -> Research's Completion speaks FIRST, never Coding's Progress!
-    let next1 = mgr.finish_speaking_at(status_grant.request_id, 1007).expect("research next");
+    // User finishes speaking -> Research's Completion speaks FIRST, never Coding's Progress!
+    let next1 = mgr.on_user_speech_end_at(1007).expect("research next");
     assert_eq!(next1.priority, SpeechPriority::Completion);
     assert_eq!(next1.speaker.team_id, Some(research_id));
 
@@ -1125,5 +1130,163 @@ fn speech_floor_queue_capacity_evicts_oldest_lowest_priority_first() {
     let next2 = floor.finish_current(next1.request_id, 15).expect("newer progress");
     assert_eq!(next2.text, "Newer progress");
     assert!(floor.finish_current(next2.request_id, 16).is_none());
+}
+
+#[test]
+fn utf8_non_ascii_team_creation_does_not_panic() {
+    let cmd1 = parse_voice_command("create a café team").expect("café team");
+    assert!(matches!(cmd1, TeamCommand::CreateTeam { ref name, .. } if name == "café"));
+
+    let cmd2 = parse_voice_command("create a research team to review résumé.pdf")
+        .expect("résumé goal");
+    assert!(matches!(
+        cmd2,
+        TeamCommand::CreateTeam { ref name, ref goal, .. }
+            if name == "research" && goal == "review résumé.pdf"
+    ));
+
+    let cmd3 = parse_voice_command("spin up a café team and a naïve QA team")
+        .expect("multi utf-8 teams");
+    assert!(matches!(cmd3, TeamCommand::CreateMultipleTeams { ref teams } if teams.len() == 2));
+}
+
+#[test]
+fn speech_floor_delivery_avoids_three_way_lockout_and_preserves_queue() -> crate::Result<()> {
+    let mut mgr = TeamManager::in_memory();
+    let t1 = mgr.create_team_at("research", "analyze", vec![], 10)?;
+    let t2 = mgr.create_team_at("coding", "build", vec![], 11)?;
+
+    // (a) Coordinator status replies do not wedge floor.active.
+    let status = mgr
+        .handle_voice_at("what are my teams doing?", 12)?
+        .expect("status");
+    assert!(status.spoken.contains("2 active teams"));
+    assert!(mgr.floor().current_speaker().is_none());
+
+    // (b) User speech hold cleared via clear_user_speech without pre-popping queue.
+    mgr.on_user_speech_start_at(13);
+    assert!(mgr.floor().is_user_speaking());
+    mgr.report_progress_at(t1.id, t1.generation, None, "First progress", None, 14)?;
+    mgr.report_completion_at(t2.id, t2.generation, "Second completion", vec![], 15)?;
+    mgr.report_urgent_at(t1.id, t1.generation, None, "Third urgent", 16)?;
+    assert!(mgr.poll_floor_for_delivery(17).is_none());
+
+    mgr.clear_user_speech();
+    assert!(!mgr.floor().is_user_speaking());
+    assert!(mgr.floor().current_speaker().is_none());
+
+    // (c) All 3 queued updates deliver in strict priority order without dropping #2 or wedging #3.
+    let g1 = mgr.poll_floor_for_delivery(18).expect("urgent first");
+    assert_eq!(g1.priority, SpeechPriority::Urgent);
+    assert!(mgr.floor().current_speaker().is_none());
+    let g2 = mgr.poll_floor_for_delivery(19).expect("completion second");
+    assert_eq!(g2.priority, SpeechPriority::Completion);
+    assert!(mgr.floor().current_speaker().is_none());
+    let g3 = mgr.poll_floor_for_delivery(20).expect("progress third");
+    assert_eq!(g3.priority, SpeechPriority::Progress);
+    assert!(mgr.floor().current_speaker().is_none());
+    assert!(mgr.poll_floor_for_delivery(21).is_none());
+
+    // (d) Submitting to an idle floor (active = Some) delivers once via poll_floor_for_delivery.
+    let direct = mgr.report_completion_at(t1.id, t1.generation, "Idle floor completion", vec![], 22)?;
+    assert!(matches!(direct, EnqueueOutcome::Granted(_)));
+    let delivered = mgr.poll_floor_for_delivery(23).expect("active grant delivered");
+    assert_eq!(delivered.text, "Idle floor completion");
+    assert!(mgr.floor().current_speaker().is_none());
+    assert!(mgr.poll_floor_for_delivery(24).is_none());
+    Ok(())
+}
+
+#[test]
+fn voice_fillers_trailing_now_and_false_positive_guards() -> crate::Result<()> {
+    assert!(matches!(
+        parse_voice_command("hey can you create a research team to compare Rust browsers"),
+        Some(TeamCommand::CreateTeam { ref name, ref goal, .. })
+            if name == "research" && goal == "compare Rust browsers"
+    ));
+    assert_eq!(
+        parse_voice_command("um, okay, just pause the research team now"),
+        Some(TeamCommand::PauseTeam {
+            team: "research".into()
+        })
+    );
+    assert_eq!(
+        parse_voice_command("uh I want you to stop the coding team now please"),
+        Some(TeamCommand::StopTeam {
+            team: "coding".into()
+        })
+    );
+    // Unparsed trailing text after "team" must not create a team.
+    assert_eq!(
+        parse_voice_command("make a research team meeting on Tuesday"),
+        None
+    );
+    // Non-team destination ending in "checklist" must not trigger AddMember.
+    assert_eq!(
+        parse_voice_command("add reviewing notes to my team checklist"),
+        None
+    );
+
+    // Goal phrasing grammar: "for the parser" vs "to compare Rust browsers".
+    let mut mgr = TeamManager::in_memory();
+    let r1 = mgr
+        .handle_voice_at("please spin up a coding team for the parser", 100)?
+        .expect("coding team");
+    assert!(
+        r1.spoken.contains("with 3 members for the parser."),
+        "unexpected spoken phrasing: {}",
+        r1.spoken
+    );
+    let r2 = mgr
+        .handle_voice_at("create a research team to compare Rust browsers", 101)?
+        .expect("research team");
+    assert!(
+        r2.spoken
+            .contains("with 2 members to compare Rust browsers."),
+        "unexpected spoken phrasing: {}",
+        r2.spoken
+    );
+    Ok(())
+}
+
+#[test]
+fn zero_next_ids_in_persisted_json_clamp_without_underflow() -> crate::Result<()> {
+    let dir = std::env::temp_dir().join(format!("burnos-teams-zero-id-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("teams.json"),
+        r#"{"schema_version":1,"next_team_id":0,"next_member_id":0,"teams":[],"handoffs":{"next_handoff_id":1,"next_artifact_id":1,"packets":[]}}"#,
+    )?;
+    let mut mgr = TeamManager::open(&dir)?;
+    let team = mgr.create_team_at("alpha", "verify", vec![], 50)?;
+    assert_eq!(team.id, 1);
+    assert!(team.members.iter().all(|m| m.id >= 1));
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn teams_open_and_save_reject_symlinks() -> crate::Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = std::env::temp_dir().join(format!("burnos-teams-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let real = dir.join("real.json");
+    std::fs::write(&real, "{}")?;
+    let link = dir.join("teams.json");
+    symlink(&real, &link)?;
+
+    assert!(TeamManager::open(&dir).is_err());
+
+    // Remove link, open validly, then swap in symlink before save.
+    std::fs::remove_file(&link)?;
+    let mgr = TeamManager::open(&dir)?;
+    symlink(&real, &link)?;
+    assert!(mgr.save().is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
 }
 

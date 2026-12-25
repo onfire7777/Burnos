@@ -996,6 +996,16 @@ impl WorkDag {
         if self.default_lease_ttl_secs == 0 {
             return Err(DagError::InvalidTtl);
         }
+        if self.next_item_id == 0 {
+            return Err(DagError::CorruptState(
+                "next_item_id must be at least 1".to_owned(),
+            ));
+        }
+        if self.next_lease_id == 0 {
+            return Err(DagError::CorruptState(
+                "next_lease_id must be at least 1".to_owned(),
+            ));
+        }
         if let Some(&max_id) = self.items.keys().next_back()
             && self.next_item_id <= max_id
         {

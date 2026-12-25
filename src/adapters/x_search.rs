@@ -46,9 +46,7 @@ pub struct XBearerToken {
 
 impl Drop for XBearerToken {
     fn drop(&mut self) {
-        for b in &mut self.bytes {
-            *b = 0;
-        }
+        self.bytes.fill(0);
         self.bytes.clear();
     }
 }
@@ -147,10 +145,12 @@ impl XCredentialStore for SessionXCredentialStore {
     }
 }
 
+type EnvLookupFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// Environment-variable Bearer token provider checking explicit X token vars.
 pub struct EnvXCredentialStore {
     vars: Vec<String>,
-    lookup: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    lookup: EnvLookupFn,
 }
 
 impl fmt::Debug for EnvXCredentialStore {
@@ -1159,6 +1159,7 @@ pub enum XVoiceCommand {
 }
 
 /// Unified output for `XSearchAdapter::execute_voice_command`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum XCommandOutput {
@@ -1204,6 +1205,14 @@ impl XSearchAdapter {
             config: XSearchConfig::default(),
             clock: now_ms,
         }
+    }
+
+    /// Construct a live X adapter backed directly by a BurnOS [`HttpTransport`].
+    pub fn with_transport(
+        transport: Arc<dyn HttpTransport>,
+        credentials: Arc<dyn XCredentialStore>,
+    ) -> Self {
+        Self::new(Arc::new(LiveXHttpClient::new(transport)), credentials)
     }
 
     pub fn public_only(http: Arc<dyn XHttpClient>) -> Self {
@@ -1913,10 +1922,10 @@ pub fn parse_voice_command(utterance: &str) -> Option<XVoiceCommand> {
     }
 
     // 4. Search commands: "search x for ...", "search twitter for ...", "find tweets about ...", etc.
-    if let Some(query_text) = extract_x_search_body(orig, &orig_lower) {
-        if let Ok(q) = XSearchQuery::parse(&query_text) {
-            return Some(XVoiceCommand::Search(q));
-        }
+    if let Some(query_text) = extract_x_search_body(orig, &orig_lower)
+        && let Ok(q) = XSearchQuery::parse(&query_text)
+    {
+        return Some(XVoiceCommand::Search(q));
     }
 
     None
@@ -1966,10 +1975,11 @@ fn parse_profile_voice(orig: &str, lower: &str) -> Option<String> {
                 || lower.contains('#')
                 || lower.contains("no retweets")
                 || lower.contains("without retweets");
-            if is_profile_phrase && !has_topic_filter {
-                if let Ok(h) = normalize_handle(at_tok) {
-                    return Some(h);
-                }
+            if is_profile_phrase
+                && !has_topic_filter
+                && let Ok(h) = normalize_handle(at_tok)
+            {
+                return Some(h);
             }
         }
     }
@@ -2879,6 +2889,7 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_progress(
     sink: Option<&dyn ProgressSink>,
     adapter: &str,
@@ -2968,9 +2979,15 @@ mod tests {
         bearer_len: usize,
     }
 
+    type XHttpHandler = Box<
+        dyn Fn(&str, Option<&str>) -> Result<XHttpResponse, AdapterError> + Send + Sync,
+    >;
+    type TransportHandler =
+        Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, AdapterError> + Send + Sync>;
+
     struct MockXHttp {
         recorded: Mutex<Vec<RecordedRequest>>,
-        handler: Box<dyn Fn(&str, Option<&str>) -> Result<XHttpResponse, AdapterError> + Send + Sync>,
+        handler: XHttpHandler,
     }
 
     impl MockXHttp {
@@ -3013,7 +3030,7 @@ mod tests {
     }
 
     struct MockTransport {
-        handler: Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, AdapterError> + Send + Sync>,
+        handler: TransportHandler,
     }
 
     impl HttpTransport for MockTransport {

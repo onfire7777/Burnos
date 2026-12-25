@@ -195,6 +195,9 @@ fn strip_politeness_and_wake(raw: &str) -> String {
             "hey grok bot",
             "grok bot",
             "hey board",
+            "hey",
+            "um",
+            "uh",
             "okay",
             "ok",
             "alright",
@@ -208,6 +211,8 @@ fn strip_politeness_and_wake(raw: &str) -> String {
             "would you",
             "will you",
             "go ahead and",
+            "i want you to",
+            "just",
             "let's",
             "lets",
             "let us",
@@ -591,9 +596,7 @@ fn parse_remove_director(
     session_active: bool,
 ) -> Option<BoardCommand> {
     let mut target: Option<String> = None;
-    let mut explicit_board_context = norm.contains("director")
-        || norm.contains("board")
-        || norm.contains("seat");
+    let mut explicit_board_context = norm.contains("director") || norm.contains("board");
 
     for prefix in [
         "remove director ",
@@ -620,7 +623,9 @@ fn parse_remove_director(
             ] {
                 let lower = candidate.to_ascii_lowercase();
                 if lower.ends_with(suffix) {
-                    explicit_board_context = true;
+                    if suffix != " seat" {
+                        explicit_board_context = true;
+                    }
                     candidate = candidate[..candidate.len() - suffix.len()]
                         .trim()
                         .to_owned();
@@ -644,7 +649,7 @@ fn parse_remove_director(
     }
 
     let known_seat = is_known_director_name(&cand_norm, roster);
-    if explicit_board_context || known_seat || session_active && norm.starts_with("unseat ") {
+    if explicit_board_context || (session_active && (known_seat || norm.starts_with("unseat "))) {
         return Some(BoardCommand::RemoveDirector { target: candidate });
     }
     None
@@ -1008,6 +1013,9 @@ fn parse_call_vote(cleaned: &str, norm: &str, session_active: bool) -> Option<Bo
         "call the vote on ",
         "take a board vote on ",
         "take a vote on ",
+        "have the board vote on ",
+        "let the board vote on ",
+        "ask the board to vote on ",
         "board vote on ",
         "put it to a vote on ",
         "vote on ",
@@ -1046,6 +1054,9 @@ fn parse_call_vote(cleaned: &str, norm: &str, session_active: bool) -> Option<Bo
             | "call a board vote"
             | "take a vote"
             | "take a board vote"
+            | "have the board vote"
+            | "let the board vote"
+            | "ask the board to vote"
             | "put it to a vote"
             | "board vote"
             | "poll the vote"
@@ -1216,12 +1227,11 @@ fn parse_yield(norm: &str, session_active: bool) -> Option<BoardCommand> {
 fn parse_next_speaker(norm: &str, session_active: bool) -> Option<BoardCommand> {
     let explicit = matches!(
         norm,
-        "next speaker"
-            | "next director"
-            | "go to the next speaker"
+        "next director"
             | "go to the next director"
-            | "advance the speaker"
             | "next seat"
+            | "next board seat"
+            | "next board speaker"
             | "next in queue"
             | "next board member"
     );
@@ -1229,12 +1239,45 @@ fn parse_next_speaker(norm: &str, session_active: bool) -> Option<BoardCommand> 
         || (session_active
             && matches!(
                 norm,
-                "next" | "next person" | "next please" | "keep going" | "continue"
+                "next speaker"
+                    | "go to the next speaker"
+                    | "advance the speaker"
+                    | "next"
+                    | "next person"
+                    | "next please"
+                    | "keep going"
+                    | "continue"
             ))
     {
         return Some(BoardCommand::NextSpeaker);
     }
     None
+}
+
+fn starts_with_non_director_entity(tail: &str) -> bool {
+    let first = tail
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(
+        first.as_str(),
+        "team" | "teams" | "agent" | "agents" | "task" | "tasks"
+    )
+}
+
+fn target_is_non_director_entity(target_norm: &str) -> bool {
+    let stripped = target_norm.strip_prefix("the ").unwrap_or(target_norm).trim();
+    if stripped == "red team" {
+        return false;
+    }
+    stripped.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "team" | "teams" | "agent" | "agents" | "task" | "tasks"
+        )
+    })
 }
 
 fn parse_ask_director(
@@ -1243,6 +1286,13 @@ fn parse_ask_director(
     roster: &[DirectorSeat],
     session_active: bool,
 ) -> Option<BoardCommand> {
+    // Require an active board session for generic director aliases so Teams,
+    // Paperclip, and ordinary chat are never hijacked when no board is active.
+    let explicit_board_context = norm.contains("director") || norm.contains("board");
+    if !session_active && !explicit_board_context {
+        return None;
+    }
+
     // Pattern A: "what does <seat> think [about <prompt>]" / "what does <seat> say [about <prompt>]"
     for prefix in ["what does ", "what do "] {
         if let Some(rest) = strip_after_phrase(cleaned, prefix) {
@@ -1251,8 +1301,8 @@ fn parse_ask_director(
                     let target = seat_part.trim();
                     let target_norm = normal(target);
                     if !target_norm.is_empty()
-                        && (is_known_director_name(&target_norm, roster)
-                            || (session_active && target_norm.split_whitespace().count() <= 3))
+                        && !target_is_non_director_entity(&target_norm)
+                        && is_known_director_name(&target_norm, roster)
                     {
                         let prompt = clean_optional_prompt(tail);
                         return Some(BoardCommand::AskDirector {
@@ -1273,8 +1323,8 @@ fn parse_ask_director(
                     let target = seat_part.trim();
                     let target_norm = normal(target);
                     if !target_norm.is_empty()
-                        && (is_known_director_name(&target_norm, roster)
-                            || (session_active && target_norm.split_whitespace().count() <= 3))
+                        && !target_is_non_director_entity(&target_norm)
+                        && is_known_director_name(&target_norm, roster)
                     {
                         let prompt = clean_optional_prompt(tail);
                         return Some(BoardCommand::AskDirector {
@@ -1296,25 +1346,16 @@ fn parse_ask_director(
         "over to ",
         "check with ",
     ] {
-        if let Some(rest) = strip_after_phrase(cleaned, prefix) {
-            if let Some((target, prompt)) = split_target_and_prompt(&rest, roster, session_active) {
-                return Some(BoardCommand::AskDirector { target, prompt });
-            }
+        if let Some(rest) = strip_after_phrase(cleaned, prefix)
+            && let Some((target, prompt)) = split_target_and_prompt(&rest, roster)
+        {
+            return Some(BoardCommand::AskDirector { target, prompt });
         }
     }
 
     // Pattern D: Direct roster address when a session is active ("skeptic what could go wrong", "legal weigh in on contracts")
     if session_active {
-        let mut candidates: Vec<String> = default_director_aliases();
-        for seat in roster {
-            candidates.push(normal(&seat.name));
-            candidates.push(seat.id.replace('-', " "));
-            for alias in &seat.aliases {
-                candidates.push(normal(alias));
-            }
-        }
-        candidates.sort_by_key(|c| std::cmp::Reverse(c.len()));
-        candidates.dedup();
+        let candidates = known_director_aliases(roster);
         for alias in candidates {
             if alias.is_empty() {
                 continue;
@@ -1329,6 +1370,9 @@ fn parse_ask_director(
                 });
             }
             if let Some(rest) = strip_after_phrase(&stripped_cleaned, &format!("{alias} ")) {
+                if starts_with_non_director_entity(&rest) {
+                    continue;
+                }
                 let tail = rest
                     .trim_start_matches([',', ':', '-', ' '])
                     .trim_start_matches("your turn")
@@ -1341,6 +1385,9 @@ fn parse_ask_director(
                 });
             }
             if let Some(rest) = strip_after_phrase(&stripped_cleaned, &format!("{alias},")) {
+                if starts_with_non_director_entity(&rest) {
+                    continue;
+                }
                 let tail = rest.trim();
                 let prompt = (!tail.is_empty()).then(|| tail.to_owned());
                 return Some(BoardCommand::AskDirector {
@@ -1357,7 +1404,6 @@ fn parse_ask_director(
 fn split_target_and_prompt(
     rest: &str,
     roster: &[DirectorSeat],
-    session_active: bool,
 ) -> Option<(String, Option<String>)> {
     let trimmed = rest.trim();
     if trimmed.is_empty() {
@@ -1379,10 +1425,8 @@ fn split_target_and_prompt(
         if let Some((target_part, tail)) = split_once_ci(trimmed, sep) {
             let target = target_part.trim();
             let target_norm = normal(target);
-            if is_known_director_name(&target_norm, roster)
-                || (session_active
-                    && !target_norm.is_empty()
-                    && target_norm.split_whitespace().count() <= 3)
+            if !target_is_non_director_entity(&target_norm)
+                && is_known_director_name(&target_norm, roster)
             {
                 let prompt_text = if matches!(sep, " what " | " how " | " why " | " whether " | " if ")
                 {
@@ -1400,13 +1444,35 @@ fn split_target_and_prompt(
 
     // Exact or known seat name without prompt ("ask the skeptic", "hear from Legal").
     let norm_all = normal(trimmed);
-    if is_known_director_name(&norm_all, roster) {
+    if !target_is_non_director_entity(&norm_all) && is_known_director_name(&norm_all, roster) {
         return Some((trimmed.to_owned(), None));
     }
 
     // Match longest known seat prefix followed by free-form prompt ("ask the skeptic can we ship").
     let stripped_the = strip_after_phrase(trimmed, "the ").unwrap_or_else(|| trimmed.to_owned());
-    let mut known = default_director_aliases();
+    let known = known_director_aliases(roster);
+    for alias in known {
+        if let Some(after) = strip_after_phrase(&stripped_the, &format!("{alias} ")) {
+            if starts_with_non_director_entity(&after) {
+                continue;
+            }
+            let prompt = after.trim();
+            return Some((
+                alias,
+                (!prompt.is_empty()).then(|| prompt.to_owned()),
+            ));
+        }
+    }
+
+    None
+}
+
+fn known_director_aliases(roster: &[DirectorSeat]) -> Vec<String> {
+    let mut known: Vec<String> = if roster.is_empty() {
+        default_director_aliases()
+    } else {
+        Vec::new()
+    };
     for seat in roster {
         known.push(normal(&seat.name));
         known.push(seat.id.replace('-', " "));
@@ -1416,22 +1482,7 @@ fn split_target_and_prompt(
     }
     known.sort_by_key(|k| std::cmp::Reverse(k.len()));
     known.dedup();
-    for alias in known {
-        if let Some(after) = strip_after_phrase(&stripped_the, &format!("{alias} ")) {
-            let prompt = after.trim();
-            return Some((
-                alias,
-                (!prompt.is_empty()).then(|| prompt.to_owned()),
-            ));
-        }
-    }
-
-    // When a board session is active, allow short custom target names like "ask Legal" or "ask CFO".
-    if session_active && norm_all.split_whitespace().count() <= 3 {
-        return Some((trimmed.to_owned(), None));
-    }
-
-    None
+    known
 }
 
 fn clean_optional_prompt(tail: &str) -> Option<String> {
@@ -1482,7 +1533,7 @@ fn is_known_director_name(norm_target: &str, roster: &[DirectorSeat]) -> bool {
     if resolve_director(roster, &stripped).is_some() {
         return true;
     }
-    default_director_aliases().iter().any(|a| a == &stripped)
+    roster.is_empty() && default_director_aliases().iter().any(|a| a == &stripped)
 }
 
 fn strip_after_phrase(text: &str, phrase_lower: &str) -> Option<String> {

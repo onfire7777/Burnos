@@ -160,12 +160,11 @@ pub fn format_spoken_attribution(speaker_name: &str, body: &str, max_chars: usiz
     }
     let speaker = speaker_name.trim();
     let prefix = format!("{speaker}:");
-    let combined = if clean_body
-        .to_ascii_lowercase()
-        .starts_with(&prefix.to_ascii_lowercase())
+    let combined = if speaker.is_empty()
+        || clean_body
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
     {
-        clean_body
-    } else if speaker.is_empty() {
         clean_body
     } else {
         format!("{speaker}: {clean_body}")
@@ -290,6 +289,9 @@ impl DirectorSeat {
         if cleaned_name.is_empty() {
             return Err("Director name cannot be empty".into());
         }
+        if crate::privacy::sensitive(cleaned_name) {
+            return Err("Director name cannot contain credentials or secrets".into());
+        }
         if cleaned_name.len() > 48 {
             return Err("Director name is too long (maximum 48 characters)".into());
         }
@@ -299,17 +301,29 @@ impl DirectorSeat {
         }
         let voice_index = validate_voice_index(voice_index)?;
         let display_name = title_case_label(cleaned_name);
-        let mandate_text = mandate
+        let raw_mandate = mandate
             .map(|m| m.trim().to_owned())
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "Represent the {display_name} perspective concisely with clear tradeoffs and actionable advice."
-                )
-            });
+            .filter(|m| !m.is_empty());
+        if raw_mandate
+            .as_deref()
+            .is_some_and(crate::privacy::sensitive)
+        {
+            return Err("Director mandate cannot contain credentials or secrets".into());
+        }
+        let mandate_text = raw_mandate.unwrap_or_else(|| {
+            format!(
+                "Represent the {display_name} perspective concisely with clear tradeoffs and actionable advice."
+            )
+        });
         let model_hint = model_hint
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty());
+        if model_hint
+            .as_deref()
+            .is_some_and(crate::privacy::sensitive)
+        {
+            return Err("Director model hint cannot contain credentials or secrets".into());
+        }
         Ok(Self {
             id,
             name: display_name.clone(),
@@ -681,6 +695,7 @@ pub struct SpokenUtterance {
 
 impl SpokenUtterance {
     /// Construct an attributed screen-free utterance.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         turn_id: u64,
         generation: u64,
@@ -959,6 +974,7 @@ pub struct DecisionRecord {
 impl DecisionRecord {
     /// Concise screen-free spoken readout of a past board decision.
     pub fn spoken_brief(&self) -> String {
+        let clean_decision = self.decision.trim().trim_end_matches('.');
         let vote_note = self
             .vote
             .as_ref()
@@ -966,7 +982,7 @@ impl DecisionRecord {
             .unwrap_or_default();
         format!(
             "Decision {} on {}: {}.{}",
-            self.id, self.topic, self.decision, vote_note
+            self.id, self.topic, clean_decision, vote_note
         )
     }
 }
@@ -1160,7 +1176,7 @@ pub fn synthesize_deterministic(
             parts.push(format!("Watchout: {first_tension}."));
         }
         parts.push(recommendation.clone());
-        clip_spoken(&parts.join(" "), 340)
+        clip_spoken(&parts.join(" "), 260)
     };
 
     ChairSynthesis {
@@ -1215,7 +1231,7 @@ impl DirectorResponder for OfflineBoardResponder {
         let (statement, key_point, stance) = match seat.id.as_str() {
             "strategist" => (
                 format!(
-                    "On {focus}, anchor on long-term differentiation and reversible commitments.{prior_note} Pick the path that compounds leverage over the next year."
+                    "On {focus}, anchor on long-term leverage and reversible bets.{prior_note}"
                 ),
                 format!("Anchor {focus} on long-term leverage and reversible bets"),
                 if risky {
@@ -1226,7 +1242,7 @@ impl DirectorResponder for OfflineBoardResponder {
             ),
             "engineer" => (
                 format!(
-                    "For {focus}, keep the architecture deterministic, narrow the blast radius, and verify every invariant offline before expanding scope."
+                    "For {focus}, keep the architecture deterministic, narrow the blast radius, and verify every invariant offline."
                 ),
                 format!("Keep {focus} deterministic with tight failure boundaries"),
                 if risky {
@@ -1237,7 +1253,7 @@ impl DirectorResponder for OfflineBoardResponder {
             ),
             "skeptic" => (
                 format!(
-                    "My concern on {focus} is silent failure and unvalidated assumptions. Require a rollback path and concrete proof before committing."
+                    "My concern on {focus} is silent failure and unvalidated assumptions. Require a rollback path and concrete proof."
                 ),
                 format!("Require rollback proof and address risk on {focus}"),
                 if risky {
@@ -1248,7 +1264,7 @@ impl DirectorResponder for OfflineBoardResponder {
             ),
             "operator" => (
                 format!(
-                    "To execute {focus}, stage one measurable milestone first, assign a single owner, and confirm operational readiness before scaling."
+                    "To execute {focus}, stage one measurable milestone first with a single owner before scaling."
                 ),
                 format!("Stage {focus} in one measurable milestone first"),
                 if risky {
@@ -1259,7 +1275,7 @@ impl DirectorResponder for OfflineBoardResponder {
             ),
             "product" => (
                 format!(
-                    "From the user's seat on {focus}, keep the spoken flow effortless, cut unnecessary ceremony, and make the next action unmistakable without a screen."
+                    "From the user's seat on {focus}, keep the spoken flow effortless and make the next action clear without a screen."
                 ),
                 format!("Keep {focus} effortless and clear without a screen"),
                 if risky {
@@ -1331,7 +1347,7 @@ impl MockDirectorResponder {
     pub fn script_response(&self, seat_id: &str, response: DirectorResponse) {
         self.responses
             .lock()
-            .expect("mock lock")
+            .unwrap_or_else(|e| e.into_inner())
             .entry(seat_slug(seat_id))
             .or_default()
             .push_back(response);
@@ -1341,7 +1357,7 @@ impl MockDirectorResponder {
     pub fn script_vote(&self, seat_id: &str, stance: VoteStance) {
         self.votes
             .lock()
-            .expect("mock lock")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(seat_slug(seat_id), stance);
     }
 
@@ -1349,18 +1365,18 @@ impl MockDirectorResponder {
     pub fn fail_seat(&self, seat_id: &str, message: impl Into<String>) {
         self.failures
             .lock()
-            .expect("mock lock")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(seat_slug(seat_id), message.into());
     }
 
     /// Override `synthesize()` with a canned [`ChairSynthesis`].
     pub fn script_synthesis(&self, synthesis: ChairSynthesis) {
-        *self.synthesis.lock().expect("mock lock") = Some(synthesis);
+        *self.synthesis.lock().unwrap_or_else(|e| e.into_inner()) = Some(synthesis);
     }
 
     /// Return all recorded invocations in call order.
     pub fn recorded_calls(&self) -> Vec<RecordedResponderCall> {
-        self.calls.lock().expect("mock lock").clone()
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -1368,7 +1384,7 @@ impl DirectorResponder for MockDirectorResponder {
     fn respond(&self, seat: &DirectorSeat, context: &DirectorContext) -> Result<DirectorResponse> {
         self.calls
             .lock()
-            .expect("mock lock")
+            .unwrap_or_else(|e| e.into_inner())
             .push(RecordedResponderCall {
                 seat_id: seat.id.clone(),
                 model_hint: seat.model_hint.clone(),
@@ -1379,14 +1395,19 @@ impl DirectorResponder for MockDirectorResponder {
                 history_len: context.recent_turns.len(),
             });
 
-        if let Some(err) = self.failures.lock().expect("mock lock").get(&seat.id) {
+        if let Some(err) = self
+            .failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&seat.id)
+        {
             return Err(err.clone().into());
         }
 
         if let Some(scripted) = self
             .responses
             .lock()
-            .expect("mock lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get_mut(&seat.id)
             .and_then(|queue| {
                 if queue.len() > 1 {
@@ -1414,7 +1435,7 @@ impl DirectorResponder for MockDirectorResponder {
         let stance = self
             .votes
             .lock()
-            .expect("mock lock")
+            .unwrap_or_else(|e| e.into_inner())
             .get(&seat.id)
             .copied()
             .or(response.stance)
@@ -1437,7 +1458,12 @@ impl DirectorResponder for MockDirectorResponder {
         turns: &[BoardTurn],
         vote: Option<&VoteRecord>,
     ) -> Result<ChairSynthesis> {
-        if let Some(canned) = self.synthesis.lock().expect("mock lock").clone() {
+        if let Some(canned) = self
+            .synthesis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             return Ok(canned);
         }
         Ok(synthesize_deterministic(chair_name, topic, turns, vote))

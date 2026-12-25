@@ -1470,7 +1470,7 @@ fn parse_mp4_boxes<R: Read + Seek>(
                 if buf.len() >= 8 {
                     state.major_brand = Some(fourcc_to_string(&buf[0..4]));
                     let mut brands = Vec::new();
-                    for chunk in buf[8..].chunks_exact(4).take(64) {
+                    for chunk in buf[8..].as_chunks::<4>().0.iter().take(64) {
                         let b = fourcc_to_string(chunk);
                         if !b.trim().is_empty() && !brands.contains(&b) {
                             brands.push(b);
@@ -1740,7 +1740,7 @@ const EBML_ID_HEADER: u32 = 0x1A45_DFA3;
 const EBML_ID_DOC_TYPE: u32 = 0x4282;
 const EBML_ID_SEGMENT: u32 = 0x1853_8067;
 const EBML_ID_INFO: u32 = 0x1549_A966;
-const EBML_ID_TIMESTAMP_SCALE: u32 = 0x2AD7_B1;
+const EBML_ID_TIMESTAMP_SCALE: u32 = 0x002A_D7B1;
 const EBML_ID_DURATION: u32 = 0x4489;
 const EBML_ID_TITLE: u32 = 0x7BA9;
 const EBML_ID_TRACKS: u32 = 0x1654_AE6B;
@@ -1748,7 +1748,7 @@ const EBML_ID_TRACK_ENTRY: u32 = 0xAE;
 const EBML_ID_TRACK_NUMBER: u32 = 0xD7;
 const EBML_ID_TRACK_TYPE: u32 = 0x83;
 const EBML_ID_CODEC_ID: u32 = 0x86;
-const EBML_ID_LANGUAGE: u32 = 0x22B5_9C;
+const EBML_ID_LANGUAGE: u32 = 0x0022_B59C;
 const EBML_ID_VIDEO: u32 = 0xE0;
 const EBML_ID_PIXEL_WIDTH: u32 = 0xB0;
 const EBML_ID_PIXEL_HEIGHT: u32 = 0xBA;
@@ -2170,6 +2170,11 @@ impl VideoAdapter {
             timeout: DEFAULT_TIMEOUT,
             clock: now_ms,
         }
+    }
+
+    /// Construct a live video adapter backed directly by a BurnOS [`HttpTransport`].
+    pub fn with_transport(transport: Arc<dyn HttpTransport>) -> Self {
+        Self::new(Arc::new(LiveVideoHttpClient::new(transport)))
     }
 
     pub fn offline() -> Self {
@@ -3311,6 +3316,7 @@ fn clip_spoken(text: &str, max_chars: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_progress(
     sink: Option<&dyn ProgressSink>,
     adapter: &str,
@@ -3377,9 +3383,14 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    type VideoHttpHandler =
+        Box<dyn Fn(&str) -> Result<VideoHttpResponse, AdapterError> + Send + Sync>;
+    type TransportHandler =
+        Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, AdapterError> + Send + Sync>;
+
     struct MockVideoHttp {
         calls: Mutex<Vec<String>>,
-        handler: Box<dyn Fn(&str) -> Result<VideoHttpResponse, AdapterError> + Send + Sync>,
+        handler: VideoHttpHandler,
     }
 
     impl MockVideoHttp {
@@ -3411,7 +3422,7 @@ mod tests {
     }
 
     struct MockTransport {
-        handler: Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, AdapterError> + Send + Sync>,
+        handler: TransportHandler,
     }
 
     impl HttpTransport for MockTransport {

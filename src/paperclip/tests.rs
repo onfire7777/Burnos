@@ -664,7 +664,15 @@ fn parse_voice_agent_and_budget_commands() {
     );
 
     assert_eq!(
-        parse_voice_command("give nova 5 more dollars"),
+        parse_voice_command("give agent nova 5 more dollars"),
+        Some(PaperclipCommand::RaiseBudget {
+            agent: Some("nova".into()),
+            add_tokens: None,
+            add_usd_cents: Some(500),
+        })
+    );
+    assert_eq!(
+        parse_voice_command_with_agents("give nova 5 more dollars", &["nova"]),
         Some(PaperclipCommand::RaiseBudget {
             agent: Some("nova".into()),
             add_tokens: None,
@@ -1122,4 +1130,238 @@ fn voice_parser_handles_1000_mixed_utterances_cleanly() {
     }
     // 6 of 8 samples are valid commands -> 750 matches out of 1000.
     assert_eq!(matched, 750);
+}
+
+#[test]
+fn paperclip_hijack_guards_reject_ordinary_english_and_team_status() {
+    for ignored in [
+        "team status",
+        "how is the team doing",
+        "I take two",
+        "you take one",
+        "let me take two",
+        "they claim 5",
+        "give Bob $5",
+        "add $5 to my cart",
+        "cap rent at $2000",
+        "monthly budget",
+    ] {
+        assert_eq!(
+            parse_voice_command(ignored),
+            None,
+            "paperclip must not hijack '{ignored}'"
+        );
+    }
+
+    // "show the budget" resolves to global (None), NOT agent "the".
+    assert_eq!(
+        parse_voice_command("show the budget"),
+        Some(PaperclipCommand::BudgetStatus { agent: None })
+    );
+}
+
+#[test]
+fn paperclip_natural_phrasing_agent_suffix_fillers_and_spoken_agent_budgets() {
+    // assign/spin up/set up <role> agent with budget + trailing "and capabilities"
+    assert_eq!(
+        parse_voice_command("assign a researcher agent with a $5 budget"),
+        Some(PaperclipCommand::CreateAgent {
+            name: "researcher".into(),
+            role: AgentRole::Researcher,
+            capabilities: vec![],
+            max_tokens: None,
+            max_usd_cents: Some(500),
+        })
+    );
+    assert_eq!(
+        parse_voice_command(
+            "spin up a researcher agent with a $5 budget and capabilities rust, search"
+        ),
+        Some(PaperclipCommand::CreateAgent {
+            name: "researcher".into(),
+            role: AgentRole::Researcher,
+            capabilities: vec!["rust".into(), "search".into()],
+            max_tokens: None,
+            max_usd_cents: Some(500),
+        })
+    );
+    // Do NOT steal "spin up a coding team" from Teams!
+    assert_eq!(parse_voice_command("spin up a coding team"), None);
+
+    // Comma-after-filler + check/tell me/see + "which tasks are blocked"
+    assert_eq!(
+        parse_voice_command("Okay, what tasks are blocked?"),
+        Some(PaperclipCommand::ListTasks {
+            filter: TaskFilter::Blocked,
+        })
+    );
+    assert_eq!(
+        parse_voice_command("Hey, show agent budgets"),
+        Some(PaperclipCommand::BudgetStatus { agent: None })
+    );
+    assert_eq!(
+        parse_voice_command("could you check what tasks are blocked"),
+        Some(PaperclipCommand::ListTasks {
+            filter: TaskFilter::Blocked,
+        })
+    );
+    assert_eq!(
+        parse_voice_command("tell me which tasks are blocked"),
+        Some(PaperclipCommand::ListTasks {
+            filter: TaskFilter::Blocked,
+        })
+    );
+
+    // Trailing " agent" stripped across budget/checkout/assign/lifecycle
+    assert_eq!(
+        parse_voice_command("check budget for the researcher agent"),
+        Some(PaperclipCommand::BudgetStatus {
+            agent: Some("researcher".into()),
+        })
+    );
+    assert_eq!(
+        parse_voice_command("have the researcher agent check out the next task"),
+        Some(PaperclipCommand::CheckoutTask {
+            agent: "researcher".into(),
+            task_id: None,
+        })
+    );
+    assert_eq!(
+        parse_voice_command("assign task 1 to the researcher agent"),
+        Some(PaperclipCommand::AssignTask {
+            task_id: 1,
+            agent: Some("researcher".into()),
+        })
+    );
+    assert_eq!(
+        parse_voice_command("pause the researcher agent"),
+        Some(PaperclipCommand::PauseAgent {
+            agent: "researcher".into(),
+        })
+    );
+    assert_eq!(
+        parse_voice_command("resume the researcher agent"),
+        Some(PaperclipCommand::ResumeAgent {
+            agent: "researcher".into(),
+        })
+    );
+    assert_eq!(
+        parse_voice_command("retire the researcher agent"),
+        Some(PaperclipCommand::RetireAgent {
+            agent: "researcher".into(),
+        })
+    );
+
+    // Bare "check out the next task" resolves to sole active agent, or prompts if ambiguous.
+    let mut coord = Coordinator::in_memory();
+    let r = coord
+        .handle_voice("create a persistent researcher agent with a 5 dollar budget", 10)
+        .unwrap();
+    assert!(r.ok);
+
+    // Spoken global budget status MUST include configured agent budgets!
+    let budgets = coord.handle_voice("show agent budgets", 11).unwrap();
+    assert!(budgets.ok);
+    assert!(
+        budgets.spoken.contains("Researcher") && budgets.spoken.contains("5 dollars"),
+        "expected spoken budget summary to include Researcher's $5 budget, got: {}",
+        budgets.spoken
+    );
+
+    coord.handle_voice("add task review crates", 12).unwrap();
+    let co = coord
+        .handle_voice("check out the next task for me", 13)
+        .unwrap();
+    assert!(
+        co.ok && co.spoken.contains("Researcher") && co.spoken.contains("task 1"),
+        "sole active agent checkout failed: {}",
+        co.spoken
+    );
+
+    // With 2 active agents, bare checkout prompts cleanly.
+    coord
+        .handle_voice("create an engineer agent", 14)
+        .unwrap();
+    coord.handle_voice("add task write tests", 15).unwrap();
+    let ambig = coord.handle_voice("check out the next task", 16).unwrap();
+    assert!(!ambig.ok && ambig.spoken.contains("Which agent"));
+}
+
+#[test]
+fn paperclip_secrets_empty_file_symlinks_and_zero_dag_ids() {
+    let dir = TempDir::new("hardening");
+    let state_file = dir.path().join("paperclip_state.json");
+
+    // 0-byte file opens cleanly as default.
+    fs::write(&state_file, b"").unwrap();
+    let mut coord = Coordinator::open(dir.path()).unwrap();
+
+    // Sensitive credentials rejected in register_agent / add_task and redacted in complete / fail.
+    let secret = "sk-1234567890abcdef123456";
+    assert!(
+        coord
+            .register_agent(
+                &format!("bot api_key={secret}"),
+                AgentRole::Engineer,
+                vec![],
+                BudgetLimit::unlimited(),
+                10
+            )
+            .is_err()
+    );
+    coord
+        .register_agent("atlas", AgentRole::Engineer, vec![], BudgetLimit::unlimited(), 11)
+        .unwrap();
+    assert!(
+        coord
+            .add_task(NewWorkItem::new(format!("deploy with api_key={secret}")), 12)
+            .is_err()
+    );
+    let t1 = coord.add_task(NewWorkItem::new("safe task 1"), 13).unwrap();
+    let co1 = coord.checkout("atlas", t1.id, None, 14).unwrap();
+    coord
+        .complete("atlas", t1.id, co1.lease.lease_id, format!("token={secret}"), 15)
+        .unwrap();
+    let t2 = coord.add_task(NewWorkItem::new("safe task 2"), 16).unwrap();
+    let co2 = coord.checkout("atlas", t2.id, None, 17).unwrap();
+    coord
+        .fail("atlas", t2.id, co2.lease.lease_id, format!("bearer {secret}"), false, 18)
+        .unwrap();
+    let disk = fs::read_to_string(&state_file).unwrap();
+    assert!(!disk.contains(secret));
+
+    // WorkDag::validate rejects next_item_id == 0 and next_lease_id == 0 even when empty.
+    fs::write(
+        &state_file,
+        r#"{"schema_version":1,"agents":{},"budgets":{"global":{"limit":{},"usage":{"tokens":0,"usd_cents":0,"calls":0}},"agents":{}},"dag":{"next_item_id":0,"next_lease_id":1,"default_lease_ttl_secs":300,"items":{}}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        Coordinator::open(dir.path()),
+        Err(CoordinatorError::Dag(DagError::CorruptState(_)))
+    ));
+    fs::write(
+        &state_file,
+        r#"{"schema_version":1,"agents":{},"budgets":{"global":{"limit":{},"usage":{"tokens":0,"usd_cents":0,"calls":0}},"agents":{}},"dag":{"next_item_id":1,"next_lease_id":0,"default_lease_ttl_secs":300,"items":{}}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        Coordinator::open(dir.path()),
+        Err(CoordinatorError::Dag(DagError::CorruptState(_)))
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_dir = TempDir::new("symlink");
+        let target = sym_dir.path().join("other.json");
+        fs::write(&target, b"{}").unwrap();
+        let link = sym_dir.path().join("paperclip_state.json");
+        symlink(&target, &link).unwrap();
+        assert!(Coordinator::open(sym_dir.path()).is_err());
+        fs::remove_file(&link).unwrap();
+        let c = Coordinator::open(sym_dir.path()).unwrap();
+        symlink(&target, &link).unwrap();
+        assert!(c.save().is_err());
+    }
 }

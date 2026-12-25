@@ -198,35 +198,50 @@ impl Harness {
         }
         let chat = &self.profile().chat_model;
         let agents = &self.profile().agent_model;
-        let describe = |model: &Selection| match model {
-            Selection::BuiltIn => "the built-in model".to_string(),
-            Selection::File { .. } => "your local model file".to_string(),
-            Selection::Installed { tag, .. }
-                if matches!(tag.as_str(), "0.6b" | "1.7b" | "4b" | "8b" | "14b" | "32b") =>
-            {
-                format!("Qwen three {}", tag.to_ascii_uppercase())
+        let custom_chat = self.custom_local_model_label(true);
+        let custom_agents = self.custom_local_model_label(false);
+        let describe = |model: &Selection, custom: Option<&str>| {
+            if let Some(label) = custom {
+                return label.to_owned();
             }
-            _ => "an installed local model".to_string(),
+            match model {
+                Selection::BuiltIn => "the built-in model".to_string(),
+                Selection::File { .. } => "your local model file".to_string(),
+                Selection::Installed { tag, .. }
+                    if matches!(tag.as_str(), "0.6b" | "1.7b" | "4b" | "8b" | "14b" | "32b") =>
+                {
+                    format!("Qwen three {}", tag.to_ascii_uppercase())
+                }
+                _ => "an installed local model".to_string(),
+            }
         };
+        let chat_label = custom_chat.clone().unwrap_or_else(|| chat.label());
+        let agents_label = custom_agents.clone().unwrap_or_else(|| agents.label());
         Reply {
             delivery: Default::default(),
             view: View::Facts {
-                rows: vec![("Chat", chat.label()), ("Agents", agents.label())],
+                rows: vec![
+                    ("Chat", chat_label.clone()),
+                    ("Agents", agents_label.clone()),
+                ],
                 hint: "Say “Show models” to choose.",
             },
             card: Card::Models,
             text: format!(
                 "Chat  ·  {}\nAgents  ·  {}\nSay “Show models” to choose.",
-                clip(&chat.label(), 45),
-                clip(&agents.label(), 45)
+                clip(&chat_label, 45),
+                clip(&agents_label, 45)
             ),
-            spoken: if chat == agents {
-                format!("I use {} for chat and agents.", describe(chat))
+            spoken: if chat_label == agents_label {
+                format!(
+                    "I use {} for chat and agents.",
+                    describe(chat, custom_chat.as_deref())
+                )
             } else {
                 format!(
                     "For chat, I use {}. For agents, I use {}.",
-                    describe(chat),
-                    describe(agents)
+                    describe(chat, custom_chat.as_deref()),
+                    describe(agents, custom_agents.as_deref())
                 )
             },
         }
@@ -373,6 +388,7 @@ impl Harness {
             | "use the built-in model"
             | "use default model"
             | "use the default model" => {
+                self.reset_custom_local_models_to_builtin();
                 return self
                     .commit_choice(UseFor::Both, 1, Selection::BuiltIn)
                     .map(Some);
@@ -394,6 +410,12 @@ impl Harness {
         let Some((target, word)) = parse_choice(line) else {
             return Ok(None);
         };
+        let is_numeric_choice = number(if word == "too" { "two" } else { word })
+            .and_then(|i| usize::try_from(i).ok())
+            .is_some_and(|i| i > 0);
+        if !is_numeric_choice && self.picker.require_list().is_err() {
+            return Ok(None);
+        }
         self.picker.require_list()?;
         // Parakeet can hear the same Kokoro prompt as “2” or “too”.
         // Restrict the alias to the active, numbered model list.

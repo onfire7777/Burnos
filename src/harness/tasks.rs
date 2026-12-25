@@ -587,8 +587,12 @@ impl Harness {
             )));
         }
         match polite {
-            "what are you working on" | "task status" | "what are you doing" | "status" => {
+            "what are you working on" | "task status" | "what are you doing" | "status"
+            | "what tasks are running" | "what are my active tasks" => {
                 return self.open_tasks(false, true, None).map(Some);
+            }
+            "what are my tasks" | "what are the tasks" | "what tasks do i have" => {
+                return self.open_tasks(false, false, None).map(Some);
             }
             "more tasks" | "show more tasks" | "more agents" | "show more agents"
             | "next tasks" | "next agents" => return self.page_tasks(Some(true)).map(Some),
@@ -654,6 +658,12 @@ impl Harness {
         if let Some((action, object)) = command(polite)
             && let Some(t) = target(object)?
         {
+            if let Target::Number { id, agent: false } = t
+                && !self.profile().jobs.iter().any(|j| j.id == id)
+                && self.paperclip_has_task(id)
+            {
+                return Ok(None);
+            }
             let id = self.resolve_task(t, action)?.id;
             let result = self.task_action(id, action)?;
             self.picked(id);

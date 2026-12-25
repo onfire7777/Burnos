@@ -134,7 +134,7 @@ pub(crate) struct EscalationInput<'a> {
     pub already_escalated: bool,
 }
 
-fn looks_conversational_or_safe(goal: &str) -> bool {
+pub(crate) fn looks_conversational_or_safe(goal: &str) -> bool {
     let norm = normal(goal);
     let plain = commands::polite(&norm);
     if plain.split_whitespace().count() < 2 {
@@ -192,9 +192,11 @@ fn looks_conversational_or_safe(goal: &str) -> bool {
     false
 }
 
-fn looks_actionable(goal: &str) -> bool {
+pub(crate) fn looks_actionable(goal: &str) -> bool {
     let norm = normal(goal);
-    if is_approval_preference(&norm) {
+    if is_approval_preference(&norm)
+        || crate::harness::approval::parse_approval_setting(&norm).is_some()
+    {
         return true;
     }
     let plain = commands::polite(&norm);
@@ -263,6 +265,9 @@ fn is_capability_refusal(reply: &str) -> bool {
         "i do not have access to",
         "i dont have files",
         "i do not have files",
+        "i dont have tasks",
+        "i do not have tasks",
+        "i dont have access to your tasks",
         "i dont have the ability",
         "i am unable to",
         "im unable to",
@@ -277,8 +282,10 @@ fn is_fake_compliance(reply: &str) -> bool {
     [
         "ill make sure to ",
         "i will make sure to ",
-        "yes i can speak ",
-        "sure i can speak ",
+        "yes i can ",
+        "sure i can ",
+        "of course ",
+        "i can certainly ",
         "i can speak a little ",
     ]
     .iter()
@@ -436,7 +443,9 @@ fn starts_with_action_clause(clause: &str) -> bool {
     if norm.is_empty() {
         return false;
     }
-    if is_approval_preference(&norm) {
+    if is_approval_preference(&norm)
+        || crate::harness::approval::parse_approval_setting(&norm).is_some()
+    {
         return true;
     }
     let plain = commands::polite(&norm);

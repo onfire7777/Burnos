@@ -41,10 +41,18 @@ pub(super) fn action_risk(action: &Action) -> Option<ActionRisk> {
         | Action::VoiceSetting(..)
         | Action::Board(_)
         | Action::VoiceTeam(_)
-        | Action::Paperclip(_)
-        | Action::Schedule(_)
         | Action::XSearch(_)
         | Action::Video(_) => Some(ActionRisk::Everyday),
+        Action::Paperclip(cmd) => Some(if capabilities::is_paperclip_high_risk(cmd) {
+            ActionRisk::HighRisk
+        } else {
+            ActionRisk::Everyday
+        }),
+        Action::Schedule(cmd) => Some(if capabilities::is_schedule_high_risk(cmd) {
+            ActionRisk::HighRisk
+        } else {
+            ActionRisk::Everyday
+        }),
         Action::Gateway(cmd) => Some(if capabilities::is_gateway_send(cmd) {
             ActionRisk::HighRisk
         } else {
@@ -566,6 +574,50 @@ pub(super) fn parse_approval_setting(line: &str) -> Option<ApprovalCommand> {
     None
 }
 
+fn is_approval_help_question(line: &str) -> bool {
+    let normalized = normal(line);
+    let stripped = strip_conversational_edges(&normalized);
+    let has_approval_word = [
+        "approval word",
+        "approval words",
+        "confirmation word",
+        "confirmation words",
+        "approval mode",
+        "approval setting",
+        "approval settings",
+        "confirmation mode",
+        "confirmation setting",
+        "confirmation settings",
+    ]
+    .iter()
+    .any(|term| stripped.contains(term));
+    if !has_approval_word {
+        return false;
+    }
+    [
+        "how do i ",
+        "how can i ",
+        "how would i ",
+        "how to ",
+        "tell me how to ",
+    ]
+    .iter()
+    .any(|p| stripped.starts_with(p))
+        && [
+            "turn off",
+            "turn on",
+            "disable",
+            "enable",
+            "change",
+            "switch",
+            "set",
+            "stop",
+            "skip",
+        ]
+        .iter()
+        .any(|verb| stripped.contains(verb))
+}
+
 impl Harness {
     pub(super) fn approval_status_reply(&self) -> Reply {
         let mode = self.profile().approval_mode;
@@ -603,6 +655,12 @@ impl Harness {
     }
 
     pub(super) fn approval_setting_command(&mut self, line: &str) -> Result<Option<Reply>> {
+        if is_approval_help_question(line) {
+            return Ok(Some(Reply::new(
+                Card::Settings,
+                "Say “turn off approval words” to run commands immediately, “only confirm destructive actions” for smart approvals, or “turn approval words back on” to confirm every action.",
+            )));
+        }
         match parse_approval_setting(line) {
             Some(ApprovalCommand::Query) => Ok(Some(self.approval_status_reply())),
             Some(ApprovalCommand::Set(mode)) => self.apply_approval_mode(mode).map(Some),

@@ -62,7 +62,7 @@ impl Menu {
             self.clear_sequence();
         }
     }
-    fn clear_sequence(&mut self) {
+    pub(super) fn clear_sequence(&mut self) {
         self.queue.clear();
         self.queue_at = None;
         self.completed.clear();
@@ -232,11 +232,31 @@ fn clean_app_label(raw: &str) -> &str {
         .trim()
 }
 
+fn is_non_app_switch_target(target: &str) -> bool {
+    target.ends_with(" mode")
+        || target.ends_with(" tone")
+        || target.ends_with(" voice")
+        || target.ends_with(" channel")
+        || target.ends_with(" theme")
+        || target.ends_with(" style")
+        || target.ends_with(" profile")
+        || target.starts_with("a ")
+        || target.starts_with("an ")
+        || target.starts_with("my ")
+        || target.starts_with("your ")
+        || crate::web::Engine::named(target).is_some()
+        || matches!(
+            target,
+            "dark" | "light" | "local" | "cloud" | "offline" | "online" | "smart" | "auto" | "confirm"
+        )
+}
+
 pub(crate) fn open_request(line: &str) -> Option<&str> {
     let line = clean_polite(line);
     if line.starts_with("open source ") || line.starts_with("open ended ") {
         return None;
     }
+    let is_switch = line.starts_with("switch to ") || line.starts_with("switch over to ");
     let name = suffix(
         line,
         &[
@@ -266,7 +286,10 @@ pub(crate) fn open_request(line: &str) -> Option<&str> {
     .or_else(|| line.strip_prefix("open ")?.strip_suffix(" up"))
     .or_else(|| line.strip_prefix("start ")?.strip_suffix(" up"))?;
     let cleaned = clean_app_label(name);
-    (!cleaned.is_empty()).then_some(cleaned)
+    if cleaned.is_empty() || (is_switch && is_non_app_switch_target(cleaned)) {
+        return None;
+    }
+    Some(cleaned)
 }
 
 fn known_open_request(line: &str) -> Option<&str> {
@@ -393,6 +416,77 @@ fn strip_close_target(raw: &str) -> Option<&str> {
     Some(query)
 }
 
+fn is_non_app_close_idiom(target: &str) -> bool {
+    if matches!(
+        target,
+        "front door"
+            | "door"
+            | "call"
+            | "call right"
+            | "two birds"
+            | "time"
+            | "deal"
+            | "gap"
+            | "loop"
+            | "book"
+            | "eyes"
+            | "mouth"
+            | "up"
+            | "down"
+            | "off"
+            | "on"
+            | "it down"
+            | "the deal"
+            | "the gap"
+            | "the loop"
+            | "the book"
+    ) {
+        return true;
+    }
+    if target.starts_with("two birds") || target.starts_with("call ") {
+        return true;
+    }
+    let words: Vec<&str> = target.split_whitespace().collect();
+    if words.len() > 3 {
+        return true;
+    }
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "means" | "mean" | "right" | "why" | "how" | "what" | "does" | "do" | "with" | "from"
+                | "about" | "into" | "because" | "when" | "where"
+        )
+    }) {
+        return true;
+    }
+    false
+}
+
+fn is_non_modal_question(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.ends_with('?') {
+        return false;
+    }
+    let lower = normal(trimmed);
+    let mut s = lower.as_str();
+    for lead in ["hey burnos ", "hey burn os ", "burnos ", "burn os ", "hey ", "okay ", "ok ", "please "] {
+        if let Some(rest) = s.strip_prefix(lead) {
+            s = rest.trim_start();
+        }
+    }
+    ![
+        "can you ",
+        "could you ",
+        "would you ",
+        "will you ",
+        "would you mind ",
+        "do you mind ",
+        "mind ",
+    ]
+    .iter()
+    .any(|m| s.starts_with(m))
+}
+
 fn parse_close_clause<'a>(plain: &'a str, known: &impl Fn(&str) -> bool) -> Option<&'a str> {
     let plain = clean_polite(plain);
     let direct = suffix(
@@ -425,7 +519,11 @@ fn parse_close_clause<'a>(plain: &'a str, known: &impl Fn(&str) -> bool) -> Opti
     .or_else(|| plain.strip_prefix("shut ")?.strip_suffix(" off"))
     .or_else(|| plain.strip_prefix("shut "));
     if let Some(raw) = direct {
-        return strip_close_target(raw);
+        let target = strip_close_target(raw)?;
+        if !known(target) && is_non_app_close_idiom(target) {
+            return None;
+        }
+        return Some(target);
     }
     // Only treat ambiguous verbs ("stop", "turn off") as app close when
     // the named target is a known installed app on this machine.
@@ -556,8 +654,23 @@ fn parse_compound_apps(
         if let Some(app) = known_open_request(clause) {
             if matches!(
                 app,
-                "terminal" | "settings" | "a terminal" | "another terminal" | "new terminal"
-            ) || valid_name(app).is_err()
+                "terminal"
+                    | "settings"
+                    | "a terminal"
+                    | "another terminal"
+                    | "new terminal"
+                    | "tab"
+                    | "a tab"
+                    | "new tab"
+                    | "a new tab"
+                    | "browser tab"
+            ) || app.contains('.')
+                || app.starts_with("folder ")
+                || app.starts_with("directory ")
+                || app.starts_with("file ")
+                || app.starts_with("a folder ")
+                || app.starts_with("a file ")
+                || valid_name(app).is_err()
             {
                 return None;
             }
@@ -695,9 +808,11 @@ impl Harness {
                     for item in items {
                         let norm = normal(&item.label);
                         let compact = crate::platform::applications::name(&item.label);
+                        let canon = crate::platform::applications::canonical(&compact).to_owned();
                         let sound = crate::platform::applications::phonetic(&compact);
                         names.insert(norm);
                         names.insert(compact);
+                        names.insert(canon);
                         if !sound.is_empty() {
                             names.insert(format!("ph:{sound}"));
                         }
@@ -743,7 +858,12 @@ impl Harness {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn app_scope(&mut self, line: &str) -> Result<Option<Reply>> {
+        self.app_scope_with_raw(line, line)
+    }
+
+    pub(super) fn app_scope_with_raw(&mut self, line: &str, raw: &str) -> Result<Option<Reply>> {
         let plain = clean_polite(line);
         if let Some(rx) = self.applications.scan.as_ref() {
             let received = if self.applications.asking.is_some() && self.applications.names.is_empty()
@@ -767,10 +887,12 @@ impl Harness {
         }
         let known = |name: &str| {
             let compact = crate::platform::applications::name(name);
+            let canon = crate::platform::applications::canonical(&compact);
             let aliased = crate::platform::applications::canonical_alias(&compact);
             let sound = crate::platform::applications::phonetic(&compact);
             self.applications.names.contains(name)
                 || self.applications.names.contains(&compact)
+                || self.applications.names.contains(canon)
                 || aliased.is_some_and(|a| self.applications.names.contains(a))
                 || (!sound.is_empty() && self.applications.names.contains(&format!("ph:{sound}")))
         };
@@ -804,11 +926,16 @@ impl Harness {
         let Some(query) = parse_close_clause(plain, &known) else {
             return Ok(None);
         };
+        if is_non_modal_question(raw) && !known(query) {
+            return Ok(None);
+        }
         let (wanted, reference) =
             if matches!(query, "it" | "this" | "that" | "that one" | "this one") {
                 let Some((_, _, prior)) =
                     self.applications.focus.take().filter(|(start, turn, ..)| {
-                        start.elapsed() < Duration::from_secs(90) && *turn + 1 == self.memory.turn
+                        start.elapsed() < Duration::from_secs(90)
+                            && self.memory.turn >= *turn
+                            && self.memory.turn - *turn <= 1
                     })
                 else {
                     return Ok(Some(Reply::new(
@@ -922,11 +1049,22 @@ impl Harness {
         } else {
             self.applications.clear();
         }
+        let is_close = matches!(
+            &request,
+            AppRequest::PrepareClose { .. }
+                | AppRequest::CloseNamed { .. }
+                | AppRequest::Close(_)
+        );
+        let preview_msg = if is_close {
+            "Preview only. Nothing closed."
+        } else {
+            "Preview only. Nothing opened."
+        };
         let launcher = self
             .desktop
             .launcher
             .filter(|_| !self.desktop.preview_only)
-            .ok_or("Preview only. Nothing opened.")?;
+            .ok_or(preview_msg)?;
         let stop = Cancel::default();
         let cancel = stop.clone();
         let (tx, results) = mpsc::sync_channel(1);

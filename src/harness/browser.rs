@@ -47,6 +47,24 @@ pub(super) fn explicit_engine(line: &str) -> Option<Engine> {
     None
 }
 
+fn is_browser_name(service: &str) -> bool {
+    matches!(
+        service.trim(),
+        "safari"
+            | "chrome"
+            | "google chrome"
+            | "firefox"
+            | "arc"
+            | "edge"
+            | "microsoft edge"
+            | "brave"
+            | "browser"
+            | "the browser"
+            | "my browser"
+            | "web browser"
+    )
+}
+
 fn query(line: &str, default: Engine) -> Option<(Engine, &str)> {
     if let Some(tail) = suffix(line, &["open ", "go to ", "visit "])
         && let Some((service, q)) = [
@@ -66,7 +84,9 @@ fn query(line: &str, default: Engine) -> Option<(Engine, &str)> {
         .into_iter()
         .find_map(|sep| tail.split_once(sep))
     {
-        return Some((Engine::named(service)?, q));
+        return Engine::named(service)
+            .or_else(|| is_browser_name(service).then_some(default))
+            .map(|engine| (engine, q));
     }
     if let Some(tail) = suffix(
         line,
@@ -77,7 +97,9 @@ fn query(line: &str, default: Engine) -> Option<(Engine, &str)> {
         ],
     ) && let Some((service, q)) = tail.split_once(" for ")
     {
-        return Some((Engine::named(service)?, q));
+        return Engine::named(service)
+            .or_else(|| is_browser_name(service).then_some(default))
+            .map(|engine| (engine, q));
     }
     if let Some(q) = suffix(
         line,
@@ -107,7 +129,7 @@ fn query(line: &str, default: Engine) -> Option<(Engine, &str)> {
     if let Some(tail) = suffix(line, &["look up ", "search for ", "find "])
         && let Some((q, service)) = tail.rsplit_once(" on ")
     {
-        return Some((Engine::named(service)?, q));
+        return Engine::named(service).map(|engine| (engine, q));
     }
     if let Some(q) = line.strip_prefix("look up ") {
         let local_scope = [

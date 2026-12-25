@@ -370,6 +370,9 @@ impl Harness {
 }
 
 pub(super) fn folder_name(raw: &str) -> Option<String> {
+    if decision::ai_dispatch::split_compound_clauses(raw).is_some() {
+        return None;
+    }
     let folded = normal(raw);
     let line = commands::polite(&folded);
     let s = suffix(line, &["make ", "create ", "add "])?;
@@ -408,6 +411,9 @@ impl Harness {
                     .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
             })
             || name.contains(" and then ")
+            || name.to_ascii_lowercase().split_once(" and ").is_some_and(|(_, right)| {
+                decision::ai_dispatch::looks_actionable(right)
+            })
             || !safe(name)
         {
             return Err(

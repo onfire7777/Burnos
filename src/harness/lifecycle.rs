@@ -48,9 +48,14 @@ impl Harness {
     pub(super) fn close_review(&mut self, status: Status, reason: &str) -> Result<()> {
         #[cfg(any(windows, test))]
         self.clear_windows_agent();
-        if let Some(owner) = self.pending.take().and_then(|p| p.owner) {
-            self.end_chain(owner, status, reason.to_owned());
-            self.store.save()?;
+        if let Some(pending) = self.pending.take() {
+            self.step_queue.clear();
+            self.compound_prefix.clear();
+            self.applications.clear_sequence();
+            if let Some(owner) = pending.owner {
+                self.end_chain(owner, status, reason.to_owned());
+                self.store.save()?;
+            }
         }
         Ok(())
     }

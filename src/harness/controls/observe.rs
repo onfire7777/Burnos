@@ -246,7 +246,17 @@ impl Harness {
             if matches!(o.check, Inspect::Focus(_)) && page.total == 1 {
                 return Some(
                     match self.desktop.propose(Command::FocusField("one".into())) {
-                        Ok(proposal) => self.review_desktop(proposal, None),
+                        Ok(proposal) => {
+                            let reply = self.review_desktop(proposal, None);
+                            if reply.card != Card::Approval
+                                && reply.card != Card::Error
+                                && !self.has_pending()
+                                && self.observation.is_none()
+                            {
+                                self.verify_computer("Focused the requested field.".into());
+                            }
+                            reply
+                        }
                         Err(e) => Reply::error(e),
                     },
                 );

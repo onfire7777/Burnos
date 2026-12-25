@@ -130,6 +130,12 @@ impl Harness {
                 }
             }
             I::Observe | I::Controls | I::Grid | I::ReadSelection => {
+                if matches!(
+                    commands::polite(line),
+                    "pause" | "resume" | "stop" | "next" | "continue" | "hold" | "wait"
+                ) {
+                    return Ok(None);
+                }
                 if let Some(r) = self.control_command(line, raw)? {
                     return Ok(Some(r));
                 }
@@ -145,6 +151,12 @@ impl Harness {
                 }
             }
             I::Click | I::Fill | I::ScrollUp | I::ScrollDown => {
+                if matches!(
+                    commands::polite(line),
+                    "pause" | "resume" | "stop" | "next" | "continue" | "hold" | "wait"
+                ) {
+                    return Ok(None);
+                }
                 if let Some(r) = self.page_control_command(line, raw)? {
                     return Ok(Some(r));
                 }

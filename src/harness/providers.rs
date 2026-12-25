@@ -652,11 +652,9 @@ impl Harness {
             return self.undo_provider_change().map(Some);
         }
         if matches!(line, "undo" | "undo that")
-            && self
-                .providers
-                .undo_routes
-                .as_ref()
-                .is_some_and(|u| u.at.elapsed() <= UNDO_WINDOW)
+            && let Some(u) = self.providers.undo_routes.as_ref()
+            && u.at.elapsed() <= UNDO_WINDOW
+            && !self.local_model_undo_is_newer_than(u.at)
         {
             return self.undo_provider_change().map(Some);
         }
@@ -754,7 +752,6 @@ impl Harness {
             "disconnect ",
             "use cloud ",
             "connect open",
-            "use local model ",
             "cloud model ",
         ]
         .iter()

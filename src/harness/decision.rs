@@ -39,7 +39,7 @@ pub(super) const INTRO: &str = "I can work with your files, use apps and website
 // Keep explanations, negations and hypothetical speech out of tool dispatch.
 // Natural approval-preference phrasings ("don't ask for confirmation words")
 // are exempted so they reach settings or AI routing rather than generic refusal.
-fn discussion(line: &str) -> bool {
+pub(super) fn discussion(line: &str) -> bool {
     if ai_dispatch::is_approval_preference(line) {
         return false;
     }
@@ -127,7 +127,7 @@ fn search_web_false_positive(p: &Prediction, plain: &str, raw: &str) -> bool {
     ]
     .iter()
     .any(|cue| plain.contains(cue));
-    if !has_search_verb
+    !has_search_verb
         && [
             "what is ",
             "whats ",
@@ -139,10 +139,6 @@ fn search_web_false_positive(p: &Prediction, plain: &str, raw: &str) -> bool {
         ]
         .iter()
         .any(|q| plain.starts_with(q))
-    {
-        return true;
-    }
-    false
 }
 
 impl Harness {
@@ -458,8 +454,15 @@ impl Harness {
                 _ => {}
             }
         }
-        self.last_talk_conv_score = decision.map(|p| p.conversation);
-        self.voice_job(raw, Role::Talk)
+        let conv_score = decision.map(|p| p.conversation);
+        let reply = self.voice_job(raw, Role::Talk)?;
+        if let Some(score) = conv_score
+            && let Some(job) = self.profile().jobs.last()
+            && job.role == Role::Talk
+        {
+            self.talk_conv_scores.insert(job.id, score);
+        }
+        Ok(reply)
     }
 }
 

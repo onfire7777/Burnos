@@ -440,6 +440,12 @@ impl Harness {
                     Status::Paused,
                     "Several controls matched. Choose a specific target.",
                 ),
+                Ok(Some(r)) if r.text.contains("Say which one to close.") => (
+                    Status::Paused,
+                    "Several running apps matched. Choose a specific app.",
+                ),
+                Ok(Some(r)) if r.card == Card::Error => (Status::Failed, r.text.as_str()),
+                Err(_) => (Status::Failed, "Desktop action failed."),
                 _ => (
                     Status::Unconfirmed,
                     "I couldn't verify the requested desktop result. Check the window before trying again.",

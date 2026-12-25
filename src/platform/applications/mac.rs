@@ -30,8 +30,61 @@ fn entry(path: &Path) -> Option<App> {
         key: format!("{}:{}:{}", meta.dev(), meta.ino(), path.to_str()?),
     })
 }
-fn catalog(stop: &AtomicBool) -> Vec<(App, PathBuf)> {
+fn catalog_in_roots(roots: &[PathBuf], stop: &AtomicBool) -> Vec<(App, PathBuf)> {
     let mut apps = vec![];
+    for root in roots {
+        if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        let mut scanned = 0usize;
+        for item in entries.flatten() {
+            if stop.load(Ordering::Acquire) {
+                return vec![];
+            }
+            if scanned >= 4096 {
+                break;
+            }
+            scanned += 1;
+            let path = item.path();
+            if let Some(app) = entry(&path) {
+                apps.push((app, path));
+                continue;
+            }
+            // Scan one nested vendor/category directory (e.g. Utilities, Adobe,
+            // JetBrains, Chrome Apps) without following symlinks.
+            let is_real_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            let hidden = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|n| n.starts_with('.'));
+            if !is_real_dir || hidden {
+                continue;
+            }
+            let Ok(children) = fs::read_dir(&path) else {
+                continue;
+            };
+            for child in children.flatten() {
+                if stop.load(Ordering::Acquire) {
+                    return vec![];
+                }
+                if scanned >= 4096 {
+                    break;
+                }
+                scanned += 1;
+                let child_path = child.path();
+                if let Some(app) = entry(&child_path) {
+                    apps.push((app, child_path));
+                }
+            }
+        }
+    }
+    apps
+}
+
+fn catalog(stop: &AtomicBool) -> Vec<(App, PathBuf)> {
     let mut roots = vec![
         PathBuf::from("/Applications"),
         PathBuf::from("/System/Applications"),
@@ -43,25 +96,7 @@ fn catalog(stop: &AtomicBool) -> Vec<(App, PathBuf)> {
     if let Some(home) = std::env::home_dir() {
         roots.push(home.join("Applications"));
     }
-    for root in roots {
-        for dir in [&root, &root.join("Utilities")] {
-            if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
-            };
-            for item in entries.take(4096).flatten() {
-                if stop.load(Ordering::Acquire) {
-                    return vec![];
-                }
-                let path = item.path();
-                if let Some(app) = entry(&path) {
-                    apps.push((app, path));
-                }
-            }
-        }
-    }
+    let mut apps = catalog_in_roots(&roots, stop);
     let finder = PathBuf::from("/System/Library/CoreServices/Finder.app");
     if let Some(app) = entry(&finder) {
         apps.push((app, finder));
@@ -71,8 +106,17 @@ fn catalog(stop: &AtomicBool) -> Vec<(App, PathBuf)> {
 
 pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
     match request {
-        Request::Foreground | Request::PrepareClose { .. } => {
-            return autoreleasepool(|_| inspect(request, stop));
+        Request::Foreground => {
+            return autoreleasepool(|_| {
+                let app = foreground()?;
+                Ok(Outcome::Front(snapshot(&app)?))
+            });
+        }
+        Request::PrepareClose { wanted, reference } => {
+            return autoreleasepool(|_| prepare_close(wanted, reference, stop, false));
+        }
+        Request::CloseNamed { wanted, reference } => {
+            return autoreleasepool(|_| prepare_close(wanted, reference, stop, true));
         }
         Request::Close(ref target) => return autoreleasepool(|_| close(target, stop)),
         _ => {}
@@ -187,12 +231,70 @@ fn foreground() -> Result<Retained<AnyObject>> {
     front.ok_or("macOS couldn't identify the frontmost application.".into())
 }
 
+fn running_apps(stop: &AtomicBool) -> (Vec<Running>, Vec<Running>) {
+    let mut regular = Vec::new();
+    let mut accessory = Vec::new();
+    // SAFETY: Public AppKit read-only query of running GUI applications.
+    // No Accessibility, Automation, or Screen Recording permission required.
+    unsafe {
+        let workspace: Retained<AnyObject> = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let list: Retained<AnyObject> = msg_send![&*workspace, runningApplications];
+        let count: usize = msg_send![&*list, count];
+        for i in 0..count.min(4096) {
+            if stop.load(Ordering::Acquire) {
+                return (Vec::new(), Vec::new());
+            }
+            let app: Retained<AnyObject> = msg_send![&*list, objectAtIndex: i];
+            let terminated: Bool = msg_send![&*app, isTerminated];
+            if terminated.as_bool() {
+                continue;
+            }
+            // 0 = NSApplicationActivationPolicyRegular
+            // 1 = NSApplicationActivationPolicyAccessory
+            // 2 = NSApplicationActivationPolicyProhibited (skip helpers/daemons)
+            let policy: isize = msg_send![&*app, activationPolicy];
+            if !matches!(policy, 0 | 1) {
+                continue;
+            }
+            if let Ok(item) = snapshot(&app) {
+                if policy == 0 {
+                    regular.push(item);
+                } else {
+                    accessory.push(item);
+                }
+            }
+        }
+    }
+    (regular, accessory)
+}
+
+fn lookup_running(pid: i32) -> Option<Retained<AnyObject>> {
+    if pid <= 1 {
+        return None;
+    }
+    // SAFETY: Public AppKit lookup for one PID; caller immediately takes a
+    // fresh snapshot and compares full identity (pid, born, image, label).
+    unsafe {
+        let app: Option<Retained<AnyObject>> = msg_send![
+            class!(NSRunningApplication),
+            runningApplicationWithProcessIdentifier: pid
+        ];
+        app.filter(|a| {
+            let ended: Bool = msg_send![&**a, isTerminated];
+            !ended.as_bool()
+        })
+    }
+}
+
 fn close(expected: &Running, stop: &AtomicBool) -> Result<Outcome> {
-    let app = foreground()?;
+    let Some(app) = lookup_running(expected.pid) else {
+        return Err(format!("{} is already closed.", expected.label).into());
+    };
     let actual = snapshot(&app)?;
-    // SAFETY: this is one retained NSRunningApplication, not a PID lookup.
-    // An accepted quit can be refused or delayed (for instance by Save As).
-    // AppKit's main run loop stays live while this worker checks for exit.
+    // SAFETY: this is one retained NSRunningApplication whose full identity
+    // (pid, launch timestamp, bundle path, label) is revalidated inside
+    // guarded_close before terminate is dispatched. Works from foreground
+    // or background without requiring frontmost focus.
     running::guarded_close(
         expected,
         &actual,
@@ -211,30 +313,51 @@ fn close(expected: &Running, stop: &AtomicBool) -> Result<Outcome> {
     )
 }
 
-fn inspect(request: Request, stop: &AtomicBool) -> Result<Outcome> {
-    let app = foreground()?;
-    let front = snapshot(&app)?;
-    if let Request::PrepareClose { wanted, reference } = request {
-        if !front.is_request_for(&wanted, reference.as_ref()) {
-            return Err(format!(
-                "{} is in front. Bring the app you want to close to the front first.",
-                front.label
-            )
-            .into());
-        }
-        front.can_close()?;
-        // These two system utilities have no user documents. Never exempt
-        // an app by its spoken name or by what a process calls itself.
-        if matches!(
-            front.image.as_str(),
-            "/System/Applications/Utilities/Activity Monitor.app"
-                | "/System/Applications/Calculator.app"
-        ) {
-            return close(&front, stop);
-        }
-        return Ok(Outcome::ReviewClose(front));
+fn prepare_close(
+    wanted: String,
+    reference: Option<Running>,
+    stop: &AtomicBool,
+    execute_now: bool,
+) -> Result<Outcome> {
+    if stop.load(Ordering::Acquire) {
+        return Err("Cancelled.".into());
     }
-    Ok(Outcome::Front(front))
+    let front = foreground().ok().and_then(|a| snapshot(&a).ok());
+    let (regular, accessory) = running_apps(stop);
+    let selection = if reference.is_some() {
+        let mut all = regular;
+        all.extend(accessory);
+        running::select_close_target(&wanted, reference.as_ref(), front.as_ref(), &all)
+    } else {
+        match running::select_close_target(&wanted, None, front.as_ref(), &regular) {
+            running::CloseSelection::NotRunning => {
+                running::select_close_target(&wanted, None, front.as_ref(), &accessory)
+            }
+            other => other,
+        }
+    };
+    match selection {
+        running::CloseSelection::NotRunning => Ok(Outcome::NotRunning(wanted)),
+        running::CloseSelection::StaleReference => {
+            Err("That app changed or is already closed. Name the app you want to close.".into())
+        }
+        running::CloseSelection::Ambiguous(items) => Ok(Outcome::CloseChoices(items)),
+        running::CloseSelection::Matched(target) => {
+            target.can_close()?;
+            // These two system utilities have no user documents. Never exempt
+            // an app by its spoken name or by what a process calls itself.
+            if execute_now
+                || matches!(
+                    target.image.as_str(),
+                    "/System/Applications/Utilities/Activity Monitor.app"
+                        | "/System/Applications/Calculator.app"
+                )
+            {
+                return close(&target, stop);
+            }
+            Ok(Outcome::ReviewClose(target))
+        }
+    }
 }
 
 #[test]
@@ -248,4 +371,28 @@ fn safari_is_discoverable_when_shipped_in_an_apple_cryptex() {
         list.iter()
             .any(|(app, path)| app.label == "Safari" && path == system)
     );
+}
+
+#[test]
+fn catalog_discovers_depth_two_vendor_apps_and_rejects_symlinks() -> Result<()> {
+    let root = crate::store::fixture();
+    let vendor = root.join("Vendor Suite");
+    let nested = vendor.join("Studio App.app");
+    let top = root.join("Top App.app");
+    let hidden = root.join(".Hidden").join("Secret.app");
+    let deep = vendor.join("Sub").join("TooDeep.app");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir_all(&top)?;
+    fs::create_dir_all(&hidden)?;
+    fs::create_dir_all(&deep)?;
+    std::os::unix::fs::symlink(&top, root.join("Linked.app"))?;
+    let found = catalog_in_roots(std::slice::from_ref(&root), &AtomicBool::new(false));
+    let labels: Vec<&str> = found.iter().map(|(a, _)| a.label.as_str()).collect();
+    assert!(labels.contains(&"Top App"), "{labels:?}");
+    assert!(labels.contains(&"Studio App"), "{labels:?}");
+    assert!(!labels.contains(&"Secret"), "{labels:?}");
+    assert!(!labels.contains(&"TooDeep"), "{labels:?}");
+    assert!(!labels.contains(&"Linked"), "{labels:?}");
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

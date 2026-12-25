@@ -44,6 +44,10 @@ fn input(goal: &str) -> Option<Todo> {
             | "read my plan"
             | "show plan"
             | "show project plan"
+            | "show my reminders"
+            | "show reminders"
+            | "list my reminders"
+            | "list reminders"
     ) {
         return Some(Todo::List { status: None });
     }
@@ -59,6 +63,17 @@ fn input(goal: &str) -> Option<Todo> {
         ("add plan item ", Priority::Medium),
         ("add a to do ", Priority::Medium),
         ("add a todo ", Priority::Medium),
+        ("remind me to ", Priority::Medium),
+        ("make a reminder to ", Priority::Medium),
+        ("make a reminder for ", Priority::Medium),
+        ("set a reminder to ", Priority::Medium),
+        ("set a reminder for ", Priority::Medium),
+        ("create a reminder to ", Priority::Medium),
+        ("create a reminder for ", Priority::Medium),
+        ("add a reminder to ", Priority::Medium),
+        ("add a reminder for ", Priority::Medium),
+        ("add reminder to ", Priority::Medium),
+        ("add reminder for ", Priority::Medium),
     ] {
         if let Some(s) = line.strip_prefix(prefix) {
             let s = s.trim_start_matches(": ");
@@ -66,6 +81,9 @@ fn input(goal: &str) -> Option<Todo> {
                 .trim_end_matches(['.', '!'])
                 .trim()
                 .to_owned();
+            if title.is_empty() {
+                return None;
+            }
             return Some(Todo::Create {
                 title,
                 description: None,
@@ -646,6 +664,22 @@ mod tests {
         ] {
             assert!(brain::Tool::parse(bad).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn natural_reminder_phrases_create_and_list_plan_items() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = open(&dir)?;
+        let r1 = h.hear("Make a reminder to call mom at 5");
+        assert_eq!(r1.card, Card::Task, "{r1:?}");
+        assert_eq!(page(&r1).rows[0].goal, "call mom at 5");
+        let r2 = h.hear("Remind me to buy milk tomorrow.");
+        assert_eq!(r2.card, Card::Task, "{r2:?}");
+        assert!(h.plan().items.iter().any(|i| i.title == "buy milk tomorrow"));
+        let list = h.hear("Show my reminders");
+        assert!(list.text.contains("call mom at 5") && list.text.contains("buy milk tomorrow"));
+        assert!(input("remind me what did you say about mars").is_none());
         Ok(())
     }
 }

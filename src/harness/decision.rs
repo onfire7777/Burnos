@@ -2,6 +2,8 @@
 //! supplies arguments. Never feed generated speech back to hear().
 use super::*;
 use crate::intent::{Intent as I, Prediction};
+#[path = "ai_dispatch.rs"]
+pub(crate) mod ai_dispatch;
 mod assignment;
 pub(super) use assignment::{Team, literal_read};
 mod desktop;
@@ -35,7 +37,12 @@ impl Missing {
 pub(super) const INTRO: &str = "I can work with your files, use apps and websites, or ask other agents to help. Tell me what you want to get done. You can interrupt me at any time.";
 
 // Keep explanations, negations and hypothetical speech out of tool dispatch.
+// Natural approval-preference phrasings ("don't ask for confirmation words")
+// are exempted so they reach settings or AI routing rather than generic refusal.
 fn discussion(line: &str) -> bool {
+    if ai_dispatch::is_approval_preference(line) {
+        return false;
+    }
     line.contains(['"', '“', '”', '\u{60}'])
         || line.split_whitespace().any(|w| {
             matches!(
@@ -62,6 +69,80 @@ fn discussion(line: &str) -> bool {
         ]
         .iter()
         .any(|p| line.starts_with(p))
+}
+
+fn is_action_intent(intent: I) -> bool {
+    !matches!(intent, I::Talk | I::Discuss)
+}
+
+fn speech_setting_command(intent: I, line: &str) -> &'static str {
+    let words = |terms: &[&str]| {
+        line.split_whitespace()
+            .any(|w| terms.contains(&w))
+    };
+    match intent {
+        I::Louder | I::Quieter => {
+            if words(&["up", "louder", "raise", "increase", "boost", "higher"]) {
+                "louder"
+            } else if words(&["down", "quieter", "lower", "softer", "decrease", "drop"]) {
+                "quieter"
+            } else if intent == I::Louder {
+                "louder"
+            } else {
+                "quieter"
+            }
+        }
+        I::Faster | I::Slower => {
+            if words(&["faster", "quicker", "speed"]) && !words(&["slower", "slow", "reduce"]) {
+                "speak faster"
+            } else if words(&["slower", "slow", "reduce"]) {
+                "speak slower"
+            } else if intent == I::Faster {
+                "speak faster"
+            } else {
+                "speak slower"
+            }
+        }
+        I::Voice => "show voices",
+        _ => "open settings",
+    }
+}
+
+fn search_web_false_positive(p: &Prediction, plain: &str, raw: &str) -> bool {
+    let target = p.target.as_deref().map(normal).unwrap_or_default();
+    if target == plain || target == normal(raw) {
+        return true;
+    }
+    let has_search_verb = [
+        "search",
+        "google",
+        "look up",
+        "look for",
+        "online",
+        "web",
+        "internet",
+        "bing",
+        "duckduckgo",
+        "youtube",
+    ]
+    .iter()
+    .any(|cue| plain.contains(cue));
+    if !has_search_verb
+        && [
+            "what is ",
+            "whats ",
+            "who is ",
+            "why is ",
+            "how does ",
+            "describe ",
+            "explain ",
+        ]
+        .iter()
+        .any(|q| plain.starts_with(q))
+    {
+        return true;
+    }
+    false
 }
 
 impl Harness {
@@ -137,8 +218,49 @@ impl Harness {
             return Ok(Some(result));
         }
         // Raw model scores and top-two separation, not probabilities.
-        if p.score < 0.32 || p.margin < 0.075 {
+        // Rescue unambiguous action-vs-action ties (e.g. Files vs Work,
+        // Louder vs Quieter, Faster vs Slower, SearchWeb vs Delegate) when
+        // the dialogue classifier strongly favors action.
+        if p.score < 0.32 {
             return Ok(None);
+        }
+        if p.margin < 0.075 {
+            let strong_action = is_action_intent(p.intent)
+                && is_action_intent(p.runner_up)
+                && p.conversation + 0.12 < p.score;
+            if !strong_action {
+                return Ok(None);
+            }
+            match p.intent {
+                I::Louder | I::Quieter | I::Faster | I::Slower => {
+                    if line.contains("model")
+                        || line.contains("memory")
+                        || line.contains("provider")
+                        || line.contains("microphone")
+                        || line.contains("accessibility")
+                        || line.contains("system settings")
+                        || line.contains("system preferences")
+                        || line.contains("settings app")
+                    {
+                        return Ok(None);
+                    }
+                    return self.settings(speech_setting_command(p.intent, line));
+                }
+                I::Files
+                    if p.score >= 0.40
+                        && p.runner_up == I::Work
+                        && !plain.contains(" and ")
+                        && !plain.contains(" then ") =>
+                {
+                    return self.project_goal(I::Files, None, plain);
+                }
+                I::SearchWeb
+                    if p.target.is_some() && !search_web_false_positive(p, plain, raw) =>
+                {
+                    return self.computer_goal(p, plain, raw);
+                }
+                _ => return Ok(None),
+            }
         }
         let target = p.target.as_deref();
         // Explicit addresses must resolve in the named UI, even when a
@@ -269,14 +391,7 @@ impl Harness {
                 {
                     return Ok(None);
                 }
-                return self.settings(match p.intent {
-                    I::Faster => "speak faster",
-                    I::Slower => "speak slower",
-                    I::Louder => "louder",
-                    I::Quieter => "quieter",
-                    I::Voice => "show voices",
-                    _ => "open settings",
-                });
+                return self.settings(speech_setting_command(p.intent, line));
             }
             I::Help => Reply::new(Card::Welcome, INTRO),
             I::ClearTasks => {
@@ -306,23 +421,194 @@ impl Harness {
         decision: Option<&Prediction>,
         raw: &str,
     ) -> Result<Reply> {
+        let norm = normal(raw);
+        let plain = commands::polite(&norm);
         // Never drop a qualifier from a job by sending only a guessed substring.
         if let Some(p) = decision
             && !p.conversational()
-            && !discussion(&normal(raw))
+            && !discussion(&norm)
         {
             match p.intent {
-                I::Delegate | I::Pair if p.score >= 0.32 => return self.assign(p, raw),
+                I::Delegate | I::Pair if p.score >= 0.32 && p.conversation < p.score => {
+                    return self.assign(p, raw);
+                }
                 I::Work if p.score >= 0.29 && p.conversation < p.score => return self.pursue(raw),
                 I::Test | I::Check | I::Find | I::Build | I::Read | I::Todo
                     if p.score >= 0.26 && p.conversation < p.score =>
                 {
                     return self.pursue(raw);
                 }
+                I::SearchWeb
+                    if p.score >= 0.30
+                        && p.conversation + 0.12 < p.score
+                        && !search_web_false_positive(p, plain, raw) =>
+                {
+                    if let Some(reply) = self.computer_goal(p, plain, raw)? {
+                        return Ok(reply);
+                    }
+                    return self.pursue(raw);
+                }
                 I::Talk | I::Discuss => {}
+                // Strong non-conversational action intents that missed decide()'s
+                // margin threshold (e.g. Count vs Files, Launch vs SearchWeb)
+                // engage AI tool planning instead of falling into tool-blind Talk.
+                _ if p.score >= 0.30 && p.conversation + 0.12 < p.score => {
+                    return self.pursue(raw);
+                }
                 _ => {}
             }
         }
         self.voice_job(raw, Role::Talk)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Desktop, Detached};
+
+    fn prediction(
+        intent: I,
+        score: f32,
+        conversation: f32,
+        runner_up: I,
+        margin: f32,
+        target: Option<&str>,
+    ) -> Prediction {
+        Prediction {
+            intent,
+            score,
+            conversation,
+            runner_up,
+            margin,
+            target: target.map(str::to_owned),
+            value: None,
+            console: None,
+            workers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn discussion_allows_approval_preference_but_blocks_action_refusals() {
+        assert!(!discussion("dont make me say approval words anymore"));
+        assert!(!discussion("stop asking me to confirm everything"));
+        assert!(discussion("dont turn off confirmation words"));
+        assert!(discussion("dont close safari"));
+        assert!(discussion("how do i close safari on a mac"));
+    }
+
+    #[test]
+    fn action_vs_action_margin_rescue_preserves_q8_q10_and_fixes_volume_speed_files() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, true),
+        )?;
+        h.model = brain::Dispatcher::dormant();
+
+        // Q8: Describe a beach in two sentences (conv 0.509 > Work 0.431) -> stays Talk.
+        let q8 = prediction(I::Work, 0.431, 0.509, I::Pair, 0.108, None);
+        let r = h.open_request(Some(&q8), "Describe a beach in two sentences.")?;
+        assert_eq!(r.card, Card::Caption, "{r:?}");
+        assert_eq!(h.profile().jobs.last().unwrap().role, Role::Talk);
+        h.hard_stop();
+
+        // Q10: What is an example of a palindrome? (conv 0.465 > SearchWeb 0.337, full-utterance target) -> stays Talk.
+        let q10 = prediction(
+            I::SearchWeb,
+            0.337,
+            0.465,
+            I::Discuss,
+            0.119,
+            Some("What is an example of a palindrome"),
+        );
+        assert!(
+            h.decide(
+                &q10,
+                "what is an example of a palindrome",
+                "What is an example of a palindrome?"
+            )?
+            .is_none()
+        );
+        let r = h.open_request(Some(&q10), "What is an example of a palindrome?")?;
+        assert_eq!(r.card, Card::Caption, "{r:?}");
+        assert_eq!(h.profile().jobs.last().unwrap().role, Role::Talk);
+        h.hard_stop();
+
+        // Tight Louder/Quieter tie with explicit "up" resolves to Louder, not Quieter.
+        let before_vol = h.profile().volume;
+        let vol = prediction(I::Quieter, 0.430, 0.157, I::Louder, 0.072, None);
+        let r = h
+            .decide(
+                &vol,
+                "turn the volume up a little bit",
+                "Turn the volume up a little bit",
+            )?
+            .expect("volume rescued");
+        assert_eq!(r.card, Card::Volume, "{r:?}");
+        assert!(h.profile().volume > before_vol);
+
+        // Tight Faster/Slower tie with explicit "faster" resolves to Faster.
+        let before_speed = h.profile().speed;
+        let speed = prediction(I::Faster, 0.349, 0.109, I::Slower, 0.026, None);
+        let r = h
+            .decide(
+                &speed,
+                "can you speak a little faster please",
+                "Can you speak a little faster please?",
+            )?
+            .expect("speed rescued");
+        assert_eq!(r.card, Card::Settings, "{r:?}");
+        assert!(h.profile().speed > before_speed);
+
+        // Tight Files/Work tie ("What is in this folder?") resolves directly to Files.
+        let files = prediction(I::Files, 0.481, -0.029, I::Work, 0.072, None);
+        let r = h
+            .decide(&files, "what is in this folder", "What is in this folder?")?
+            .expect("files rescued");
+        assert_eq!(r.card, Card::Terminal, "{r:?}");
+
+        // Tight Count/Files tie ("What files do I have and how many?") escalates to Agent.
+        let count_tie = prediction(I::Count, 0.413, -0.074, I::Files, 0.003, None);
+        assert!(
+            h.decide(
+                &count_tie,
+                "what files do i have in here and how many are there",
+                "What files do I have in here and how many are there?"
+            )?
+            .is_none()
+        );
+        let r = h.open_request(
+            Some(&count_tie),
+            "What files do I have in here and how many are there?",
+        )?;
+        assert_eq!(r.card, Card::Task, "{r:?}");
+        assert_eq!(h.profile().jobs.last().unwrap().role, Role::Agent);
+        h.hard_stop();
+
+        // Low-margin SearchWeb with genuine query ("Look up how to make sourdough bread") succeeds.
+        let search = prediction(
+            I::SearchWeb,
+            0.347,
+            0.024,
+            I::Delegate,
+            0.064,
+            Some("how to make sourdough bread"),
+        );
+        let r = h
+            .decide(
+                &search,
+                "look up how to make sourdough bread",
+                "Look up how to make sourdough bread",
+            )?
+            .expect("search rescued");
+        assert_eq!(r.card, Card::Approval, "{r:?}");
+        assert!(r.text.contains("sourdough bread"), "{r:?}");
+
+        drop(h);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }

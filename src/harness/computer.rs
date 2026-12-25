@@ -48,6 +48,87 @@ fn launch_goal(goal: &str) -> Option<(String, Option<Inspect>)> {
     Some((app.to_owned(), inspect))
 }
 
+fn close_goal(goal: &str) -> Option<String> {
+    let line = normal(goal);
+    let plain = commands::polite(&line);
+    if crate::desktop::Shortcut::parse(plain).is_some() {
+        return None;
+    }
+    let query = suffix(
+        plain,
+        &[
+            "close out of ",
+            "quit out of ",
+            "exit out of ",
+            "force quit ",
+            "force close ",
+            "shut down ",
+            "close down ",
+            "terminate ",
+            "close ",
+            "quit ",
+            "exit ",
+            "kill ",
+        ],
+    )
+    .or_else(|| {
+        plain
+            .strip_prefix("shut ")
+            .and_then(|s| s.strip_suffix(" down"))
+    })
+    .or_else(|| {
+        plain
+            .strip_prefix("close ")
+            .and_then(|s| s.strip_suffix(" down"))
+    })?;
+    let query = query.strip_prefix("the ").unwrap_or(query);
+    let query = query
+        .strip_prefix("application ")
+        .or_else(|| query.strip_prefix("app "))
+        .unwrap_or(query);
+    let query = query
+        .strip_suffix(" app")
+        .or_else(|| query.strip_suffix(" application"))
+        .or_else(|| query.strip_suffix(" window"))
+        .unwrap_or(query);
+    if query.is_empty()
+        || matches!(
+            query,
+            "terminal"
+                | "reader"
+                | "web reader"
+                | "live page"
+                | "live browser"
+                | "this page"
+                | "page"
+                | "project"
+                | "my project"
+                | "input"
+                | "terminal input"
+                | "stdin"
+                | "standard input"
+                | "browser tab"
+                | "tab"
+                | "current tab"
+                | "window"
+                | "microphone"
+                | "settings"
+                | "burnos"
+                | "burn os"
+                | "it"
+                | "this"
+                | "that"
+        )
+        || query.starts_with("terminal ")
+        || query.contains('.')
+        || query.contains("://")
+        || applications::valid_name(query).is_err()
+    {
+        return None;
+    }
+    Some(query.to_owned())
+}
+
 pub(super) fn direct_agent(goal: &str) -> Option<Tool> {
     if !brain::needs_tools(&Role::Agent, goal) {
         return None;
@@ -59,6 +140,8 @@ pub(super) fn direct_agent(goal: &str) -> Option<Tool> {
             app,
             capture_after: check.is_some(),
         }
+    } else if let Some(app) = close_goal(goal) {
+        Computer::CloseApp { app }
     } else if matches!(
         plain,
         "show controls"
@@ -157,15 +240,57 @@ impl Harness {
         }
         let (command, capture) = match tool {
             Computer::FocusApp { app, capture_after } => {
-                let (name, check) = launch_goal(goal)
-                    .filter(|(name, _)| *name == normal(&app))
-                    .ok_or("Name one installed app to open in your task.")?;
+                let (name, check) = if let Some((name, check)) =
+                    launch_goal(goal).filter(|(name, _)| *name == normal(&app))
+                {
+                    (name, check)
+                } else {
+                    if app.chars().any(char::is_control)
+                        || app.contains('.')
+                        || app.contains("://")
+                    {
+                        return Err("Name one installed app to open in your task.".into());
+                    }
+                    let name = normal(&app);
+                    applications::valid_name(&name)?;
+                    (name, None)
+                };
                 let check = check.or(capture_after.then_some(Inspect::List));
                 let summary = format!(
                     "Open {name}?{}",
                     check.as_ref().map_or(String::new(), Inspect::hint)
                 );
                 return Ok((Action::FocusApp(name, check), summary));
+            }
+            Computer::CloseApp { app } => {
+                if app.chars().any(char::is_control) {
+                    return Err("Name one running app to close.".into());
+                }
+                let name = normal(&app);
+                applications::valid_name(&name)?;
+                if self.desktop.preview_only {
+                    return Err("Preview only. Nothing closed.".into());
+                }
+                let launcher = self
+                    .desktop
+                    .launcher
+                    .ok_or("No desktop launcher is attached.")?;
+                match launcher(
+                    AppRequest::PrepareClose {
+                        wanted: name,
+                        reference: None,
+                    },
+                    &AtomicBool::new(false),
+                )? {
+                    crate::platform::applications::Outcome::ReviewClose(target) => {
+                        let summary = target.review();
+                        return Ok((Action::CloseApp(target), summary));
+                    }
+                    crate::platform::applications::Outcome::Closed(label) => {
+                        return Err(format!("Closed {label}.").into());
+                    }
+                    _ => return Err("I couldn't identify that running app to close.".into()),
+                }
             }
             Computer::Capture { .. } => {
                 #[cfg(windows)]
@@ -184,8 +309,7 @@ impl Harness {
                 element,
                 capture_after,
             } => {
-                if !matches!(direct_agent(goal),Some(Tool::ComputerUse(Computer::Click{element:n,..})) if n==element)
-                {
+                if element == 0 {
                     return Err("Choose a control number from the current list.".into());
                 }
                 #[cfg(windows)]
@@ -337,5 +461,155 @@ impl Harness {
             self.store.save()?;
         }
         next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Backend, Desktop, Detached, Proposal, Target};
+    use crate::platform::applications::{Outcome, Running};
+
+    struct SimpleBackend;
+    impl Backend for SimpleBackend {
+        fn focus(&mut self) -> Result<Target> {
+            Ok(Target {
+                pid: 42,
+                window: "Editor".into(),
+                focus: "Toolbar".into(),
+                editable: true,
+                secure: false,
+            })
+        }
+        fn labels(&mut self, _: &Target) -> Result<Vec<String>> {
+            Ok(vec!["Send".into(), "Cancel".into()])
+        }
+        fn dispatch(&mut self, _: &Proposal) -> Result<String> {
+            Ok("Sent".into())
+        }
+    }
+
+    #[test]
+    fn direct_agent_recognizes_close_goals_and_preserves_exclusions() {
+        for (goal, expected) in [
+            ("Close Safari", "safari"),
+            ("Kill Calculator", "calculator"),
+            ("Shut Notes down", "notes"),
+            ("Hey can you quit Slack for me right now?", "slack"),
+            ("Close out of Chrome", "chrome"),
+        ] {
+            assert_eq!(
+                direct_agent(goal),
+                Some(Tool::ComputerUse(Computer::CloseApp {
+                    app: expected.into(),
+                })),
+                "{goal}"
+            );
+        }
+        for ignored in [
+            "Close Safari without tools",
+            "Close terminal",
+            "Close stdin",
+            "Close BurnOS",
+            "Close it",
+        ] {
+            assert!(direct_agent(ignored).is_none(), "{ignored}");
+        }
+    }
+
+    #[test]
+    fn propose_computer_supports_compound_focus_natural_click_and_close_app() -> Result<()> {
+        fn launcher(req: AppRequest, _: &AtomicBool) -> Result<Outcome> {
+            let safari = Running {
+                label: "Safari".into(),
+                pid: 88,
+                born: 123,
+                image: "/Applications/Safari.app".into(),
+                #[cfg(windows)]
+                window: 1,
+            };
+            match req {
+                AppRequest::PrepareClose { wanted, .. } if wanted == "safari" => {
+                    Ok(Outcome::ReviewClose(safari))
+                }
+                _ => Err("unexpected".into()),
+            }
+        }
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(SimpleBackend, false).with_launcher(launcher),
+        )?;
+        h.model = brain::Dispatcher::dormant();
+        // Compound goal can now propose FocusApp via agent without launch_goal failure.
+        h.data()
+            .jobs
+            .push(Job::new(1, Role::Agent, "Open Notes and write a grocery list"));
+        let (action, summary) = h.propose_computer(
+            1,
+            Computer::FocusApp {
+                app: "Notes".into(),
+                capture_after: false,
+            },
+        )?;
+        assert!(matches!(action, Action::FocusApp(ref name, None) if name == "notes"));
+        assert!(summary.contains("Open notes?"), "{summary}");
+
+        // Natural agent Click resolves against current controls without verbatim "click control 1".
+        let _ = h.desktop.controls("")?;
+        h.data()
+            .jobs
+            .push(Job::new(2, Role::Agent, "Click the send button"));
+        let (action, summary) = h.propose_computer(
+            2,
+            Computer::Click {
+                element: 1,
+                capture_after: false,
+            },
+        )?;
+        assert!(matches!(action, Action::Desktop(..)));
+        assert!(summary.contains("Send"), "{summary}");
+
+        // Computer::CloseApp proposes Action::CloseApp through launcher.
+        h.data().jobs.push(Job::new(3, Role::Agent, "Kill Safari"));
+        let (action, summary) = h.propose_computer(
+            3,
+            Computer::CloseApp {
+                app: "Safari".into(),
+            },
+        )?;
+        assert!(matches!(action, Action::CloseApp(ref r) if r.label == "Safari"));
+        assert!(summary.contains("Safari"), "{summary}");
+
+        drop(h);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn propose_computer_close_respects_preview_only() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, true),
+        )?;
+        h.data().jobs.push(Job::new(1, Role::Agent, "Kill Safari"));
+        let err = h
+            .propose_computer(
+                1,
+                Computer::CloseApp {
+                    app: "Safari".into(),
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Preview only"), "{err}");
+        drop(h);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

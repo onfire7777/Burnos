@@ -109,6 +109,33 @@ fn query(line: &str, default: Engine) -> Option<(Engine, &str)> {
     {
         return Some((Engine::named(service)?, q));
     }
+    if let Some(q) = line.strip_prefix("look up ") {
+        let local_scope = [
+            " in my files",
+            " in the files",
+            " in files",
+            " in the project",
+            " in this project",
+            " in this repo",
+            " in the repo",
+            " in the workspace",
+            " in this workspace",
+            " in my workspace",
+            " in memory",
+            " in my memories",
+            " in memories",
+            " in my notes",
+            " in the document",
+            " in cargo",
+            " tool",
+            " skill",
+        ]
+        .iter()
+        .any(|marker| q.contains(marker));
+        if !q.is_empty() && !local_scope {
+            return Some((default, q));
+        }
+    }
     None
 }
 
@@ -215,6 +242,8 @@ impl Harness {
                 "visit ",
                 "open website ",
                 "open the website ",
+                "pull up ",
+                "bring up ",
                 "open up ",
                 "open ",
             ],
@@ -333,6 +362,20 @@ mod tests {
             assert!(Site::home(name, true).is_err(), "{name}");
         }
         assert!(h.profile().history.is_empty() && h.profile().jobs.is_empty());
+        // Natural "look up <query>" and "pull up <domain>" reach the browser
+        // without hijacking local app or workspace queries.
+        let r = h.hear("Look up how to make sourdough bread");
+        assert_eq!(r.card, Card::Approval, "{}", r.text);
+        assert!(r.text.contains("sourdough bread"), "{}", r.text);
+        h.hear("cancel");
+        let r = h.hear("Pull up youtube.com for me");
+        let text = finish(&mut h, r);
+        assert!(
+            text.contains("https://youtube.com/") || text.contains("youtube.com"),
+            "{text}"
+        );
+        assert!(query("look up TODO in my files", Engine::Google).is_none());
+        assert!(Site::home("notes", false)?.is_none());
         drop(h);
         std::fs::remove_dir_all(dir)?;
         Ok(())

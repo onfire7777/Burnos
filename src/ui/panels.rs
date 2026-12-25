@@ -27,6 +27,39 @@ fn right(font: &Font, s: &mut Surface, text: &str, x: f32, y: f32, size: f32, co
     draw(font, s, text, [x - width(font, text, size), y], size, color)
 }
 
+fn cap_lines(
+    font: &Font,
+    mut lines: Vec<String>,
+    max_lines: usize,
+    size: f32,
+    available: f32,
+) -> Vec<String> {
+    if lines.len() <= max_lines {
+        return lines;
+    }
+    lines.truncate(max_lines);
+    if let Some(last) = lines.last_mut() {
+        let mut trimmed = String::new();
+        let mut x = width(font, "…", size);
+        for ch in last.chars() {
+            x += font.metrics(ch, size).advance_width;
+            if x > available {
+                break;
+            }
+            trimmed.push(ch);
+        }
+        *last = format!("{}…", trimmed.trim_end());
+    }
+    lines
+}
+
+fn percent_bar_bounds(key_width: f32, value_width: f32) -> Option<(f32, f32)> {
+    let x = (EDGE + key_width + 16.).max(130.);
+    let right_limit = W - EDGE - value_width.max(43.) - 12.;
+    let w = right_limit - x;
+    (w >= 20.).then_some((x, w))
+}
+
 impl Painter {
     fn sheet(
         &self,
@@ -119,8 +152,16 @@ impl Painter {
                     "Say “Why did it fail?” or “Show tasks”"
                 };
                 let available = W - EDGE * 2.;
-                let objective = wrap(self.face, goal, 15., available);
-                let rows = wrap(self.face, message, 16., available);
+                let objective =
+                    cap_lines(self.face, wrap(self.face, goal, 15., available), 2, 15., available);
+                let max_rows = if objective.len() > 1 { 7 } else { 8 };
+                let rows = cap_lines(
+                    self.face,
+                    wrap(self.face, message, 16., available),
+                    max_rows,
+                    16.,
+                    available,
+                );
                 let mut s = self.sheet(
                     scale,
                     label,
@@ -368,13 +409,15 @@ impl Painter {
                 for (i, (key, value)) in rows.iter().enumerate() {
                     let y = 68. + i as f32 * 32.;
                     draw(self.face, &mut s, key, [EDGE, y], 15., DIM);
-                    let max = W - EDGE * 2. - width(self.face, key, 15.) - 18.;
+                    let key_w = width(self.face, key, 15.);
+                    let max = W - EDGE * 2. - key_w - 18.;
                     let value = fit(self.face, value, 15.5, max);
+                    let val_w = width(self.face, &value, 15.5);
                     right(self.face, &mut s, &value, W - EDGE, y, 15.5, WHITE);
-                    if let Some(n) = value.strip_suffix('%').and_then(|v| v.parse::<u16>().ok()) {
+                    if let Some(n) = value.strip_suffix('%').and_then(|v| v.parse::<u16>().ok())
+                        && let Some((x, w)) = percent_bar_bounds(key_w, val_w)
+                    {
                         let full = if *key == "Speed" { 150 } else { 100 };
-                        let x = 130.;
-                        let w = W - EDGE - x - 55.;
                         s.rect([x, y - 7., w, 4.], 2., [50, 66, 86], 255);
                         s.rect(
                             [x, y - 7., w * n.min(full) as f32 / full as f32, 4.],
@@ -515,19 +558,37 @@ impl Painter {
                 choices,
                 hint,
             } => {
-                let lines = wrap(self.face, text, 17., W - 2. * EDGE);
+                let available = W - 2. * EDGE;
+                let shown_choices = &choices[..choices.len().min(5)];
+                let row_step = if shown_choices.len() >= 4 { 30. } else { 36. };
                 let lead = if goal.is_some() { 29. } else { 0. };
+                let footer_h = wrap(self.face, hint, 14., available).len() as f32 * 19.;
+                let text_budget = (350.
+                    - 86.
+                    - footer_h
+                    - lead
+                    - shown_choices.len() as f32 * row_step
+                    - 8.)
+                    .max(22.);
+                let max_lines = ((text_budget / 22.).floor() as usize).clamp(1, 4);
+                let lines = cap_lines(
+                    self.face,
+                    wrap(self.face, text, 17., available),
+                    max_lines,
+                    17.,
+                    available,
+                );
                 let y0 = lead + lines.len() as f32 * 22. + 4.;
                 let mut s = self.sheet(
                     scale,
                     "Question",
                     &fit(self.face, label, 13., 174.),
                     ICE,
-                    y0 + choices.len() as f32 * 36. + 4.,
+                    y0 + shown_choices.len() as f32 * row_step + 4.,
                     hint,
                 );
                 if let Some(goal) = goal {
-                    let summary = fit(self.face, goal, 15., W - 2. * EDGE);
+                    let summary = fit(self.face, goal, 15., available);
                     draw(self.face, &mut s, &summary, [EDGE, 64.], 15., ICE);
                 }
                 for (i, line) in lines.iter().enumerate() {
@@ -540,8 +601,8 @@ impl Painter {
                         WHITE,
                     );
                 }
-                for (i, value) in choices.iter().enumerate() {
-                    let y = 56. + y0 + 36. * i as f32;
+                for (i, value) in shown_choices.iter().enumerate() {
+                    let y = 56. + y0 + row_step * i as f32;
                     s.rect([EDGE, y, 24., 24.], 7., ICE, 241);
                     draw(
                         self.face,
@@ -551,7 +612,7 @@ impl Painter {
                         14.,
                         [10, 24, 41],
                     );
-                    let label = fit(self.face, value, 15., W - 2. * EDGE - 38.);
+                    let label = fit(self.face, value, 15., available - 38.);
                     draw(self.face, &mut s, &label, [EDGE + 35., y + 17.], 15., WHITE);
                 }
                 Some(s)
@@ -636,7 +697,8 @@ impl Painter {
                         DIM,
                     );
                 } else {
-                    for (index, line) in lines.iter().take(5).enumerate() {
+                    let visible = lines.len().min(5);
+                    for (index, line) in lines.iter().take(visible).enumerate() {
                         let selected =
                             *console && (line.starts_with("▸ ") || line.starts_with("› "));
                         if selected {
@@ -666,7 +728,7 @@ impl Painter {
                             12.5,
                             if selected {
                                 MINT
-                            } else if index + 1 == lines.len() {
+                            } else if index + 1 == visible {
                                 WHITE
                             } else {
                                 DIM
@@ -841,16 +903,50 @@ mod tests {
                 },
                 View::voice_preferences("W".repeat(35), "First local answer", "Detailed"),
                 View::context(713, 38, 40, "Mnemosyne for explicit saves"),
+                View::Outcome {
+                    task: 42,
+                    run: 1,
+                    goal: "Long objective description ".repeat(40),
+                    success: true,
+                    more: true,
+                },
+                View::Question {
+                    label: "Task 42".into(),
+                    goal: Some("Long goal ".repeat(30)),
+                    text: "Very detailed clarifying question ".repeat(25),
+                    choices: (1..=8).map(|i| format!("Option {i} description")).collect(),
+                    hint: "Say “Option one”, “Answer with …” or “Cancel”",
+                },
+                View::Question {
+                    label: "Task 43".into(),
+                    goal: None,
+                    text: "Multi-line question without choices ".repeat(25),
+                    choices: vec![],
+                    hint: "Say your answer or “Cancel”",
+                },
+                View::Facts {
+                    rows: vec![
+                        ("Volume", "80%".into()),
+                        ("Microphone gain level", "75%".into()),
+                        ("Very long descriptive label for percentage metric", "90%".into()),
+                    ],
+                    hint: "Say “Set volume to 50 percent”",
+                },
             ] {
                 let r = Reply {
                     card: Card::Settings,
                     view,
                     delivery: Default::default(),
                     spoken: String::new(),
-                    text: "sample".into(),
+                    text: format!("Header\n{}", "Long result body text. ".repeat(40)),
                 };
                 let s = painter.panel(&r, scale).unwrap();
-                assert!(s.h as f32 / scale <= 350.);
+                assert!(
+                    s.h as f32 / scale <= 350.,
+                    "panel height {} exceeded 350 for {:?}",
+                    s.h as f32 / scale,
+                    r.view
+                );
                 assert_eq!(s.w, (W * scale).round() as usize);
                 assert!(
                     s.pixels
@@ -866,6 +962,53 @@ mod tests {
                 16.
             ) <= 270.
         );
+        Ok(())
+    }
+
+    #[test]
+    fn percent_bar_bounds_never_overlap_wide_keys_and_process_highlights_fifth_visible_line()
+    -> Result<()> {
+        let painter = Painter::new()?;
+        let short_w = width(painter.face, "Volume", 15.);
+        let val_w = width(painter.face, "80%", 15.5);
+        let (x_short, w_short) = percent_bar_bounds(short_w, val_w).unwrap();
+        assert_eq!(x_short, 130.);
+        assert!(x_short >= EDGE + short_w + 16.);
+        assert!(w_short >= 20.);
+
+        let wide_w = width(painter.face, "Microphone gain level", 15.);
+        let (x_wide, w_wide) = percent_bar_bounds(wide_w, val_w).unwrap();
+        assert!(x_wide >= EDGE + wide_w + 16.);
+        assert!(x_wide + w_wide <= W - EDGE - val_w - 12. + 0.01);
+
+        let huge_w = width(
+            painter.face,
+            "An extraordinarily long facts row label exceeding available bar space",
+            15.,
+        );
+        assert!(percent_bar_bounds(huge_w, val_w).is_none());
+
+        // Compare 5 lines vs 8 lines in View::Process: the 5th visible line must
+        // render with the same bright WHITE highlight in both cases.
+        let make = |n: usize| Reply {
+            card: Card::Terminal,
+            view: View::Process {
+                console: false,
+                accepts_input: false,
+                task: 1,
+                terminal: 1,
+                seconds: 5,
+                program: "cargo test".into(),
+                folder: "Burnos".into(),
+                lines: (1..=n).map(|i| format!("line-{i} ######")).collect(),
+            },
+            delivery: Default::default(),
+            spoken: String::new(),
+            text: "Task 1".into(),
+        };
+        let exact_five = painter.panel(&make(5), 1.).unwrap();
+        let eight_lines = painter.panel(&make(8), 1.).unwrap();
+        assert_eq!(exact_five.pixels, eight_lines.pixels);
         Ok(())
     }
 }

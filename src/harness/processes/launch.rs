@@ -3,6 +3,10 @@
 use super::*;
 
 fn flags(raw: &str) -> String {
+    flags_for(raw, cfg!(windows))
+}
+
+fn flags_for(raw: &str, windows: bool) -> String {
     let raw = raw.trim().trim_end_matches(['!', '?', ',']);
     let raw = if raw.ends_with('.') && !raw.ends_with("..") && !raw.ends_with(" .") {
         &raw[..raw.len() - 1]
@@ -26,7 +30,21 @@ fn flags(raw: &str) -> String {
                 .is_some_and(|s| s.eq_ignore_ascii_case("three") || *s == "3")
         {
             parts.next();
-            "python3"
+            if windows { "python" } else { "python3" }
+        } else if first.eq_ignore_ascii_case("dot")
+            && parts.peek().is_some_and(|s| s.eq_ignore_ascii_case("net"))
+        {
+            parts.next();
+            "dotnet"
+        } else if first.eq_ignore_ascii_case(".net") {
+            "dotnet"
+        } else if first.eq_ignore_ascii_case("node")
+            && parts.peek().is_some_and(|s| s.eq_ignore_ascii_case("js"))
+        {
+            parts.next();
+            "node"
+        } else if first.eq_ignore_ascii_case("node.js") {
+            "node"
         } else {
             first
         };
@@ -156,5 +174,31 @@ mod tests {
         );
         assert_eq!(flags("go version."), "go version");
         assert_eq!(flags("rustc \"version\"."), "rustc \"version\"");
+        assert_eq!(
+            flags_for("python three double dash version.", false),
+            "python3 --version"
+        );
+        assert_eq!(
+            flags_for("python 3 dash m pytest.", false),
+            "python3 -m pytest"
+        );
+        assert_eq!(
+            flags_for("python three double dash version.", true),
+            "python --version"
+        );
+        assert_eq!(
+            flags_for("python 3 dash m pytest.", true),
+            "python -m pytest"
+        );
+        assert_eq!(
+            flags_for("dot net double dash version.", false),
+            "dotnet --version"
+        );
+        assert_eq!(flags_for("Dot Net test.", true), "dotnet test");
+        assert_eq!(
+            flags_for("node js double dash version.", false),
+            "node --version"
+        );
+        assert_eq!(flags_for("Node JS dash v.", true), "node -v");
     }
 }

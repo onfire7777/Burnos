@@ -4,8 +4,9 @@ use super::*;
 use std::{
     ffi::c_void,
     ptr::{null, null_mut},
+    sync::Mutex,
 };
-use windows_sys::Win32::Networking::WinHttp::*;
+use windows_sys::Win32::{Foundation::GetLastError, Networking::WinHttp::*};
 
 struct Handle(*mut c_void);
 impl Drop for Handle {
@@ -16,6 +17,91 @@ impl Drop for Handle {
         }
     }
 }
+
+struct CancelState {
+    handle: *mut c_void,
+    cancelled: bool,
+}
+// SAFETY: All reads, writes, and handle ownership transfers on the raw
+// WinHTTP request pointer are serialized through `CancelHandle`'s Mutex so
+// `WinHttpCloseHandle` is invoked at most once.
+unsafe impl Send for CancelState {}
+
+struct CancelHandle(Mutex<CancelState>);
+
+impl CancelHandle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(CancelState {
+            handle: null_mut(),
+            cancelled: false,
+        })))
+    }
+
+    fn attach(self: &Arc<Self>, raw: *mut c_void) -> Result<Option<RequestHandle>> {
+        if raw.is_null() {
+            return Err(UNAVAILABLE.into());
+        }
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled {
+            drop(state);
+            // SAFETY: `raw` is a fresh WinHTTP request handle owned exclusively here.
+            unsafe {
+                WinHttpCloseHandle(raw);
+            }
+            return Ok(None);
+        }
+        state.handle = raw;
+        Ok(Some(RequestHandle {
+            raw,
+            shared: Arc::clone(self),
+        }))
+    }
+
+    fn close(&self) {
+        let raw = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.cancelled = true;
+            std::mem::replace(&mut state.handle, null_mut())
+        };
+        if !raw.is_null() {
+            // SAFETY: `raw` was transferred out of `state.handle`, so this is
+            // the sole `WinHttpCloseHandle` call for the request handle.
+            unsafe {
+                WinHttpCloseHandle(raw);
+            }
+        }
+    }
+}
+
+struct RequestHandle {
+    raw: *mut c_void,
+    shared: Arc<CancelHandle>,
+}
+
+impl Drop for RequestHandle {
+    fn drop(&mut self) {
+        let raw = {
+            let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut state.handle, null_mut())
+        };
+        if !raw.is_null() {
+            // SAFETY: `raw` was still owned by `state.handle`, so this is the
+            // sole `WinHttpCloseHandle` call for the request handle.
+            unsafe {
+                WinHttpCloseHandle(raw);
+            }
+        }
+    }
+}
+
+pub(super) struct Session(Arc<CancelHandle>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 fn handle(ptr: *mut c_void) -> Result<Handle> {
     if ptr.is_null() {
         Err(UNAVAILABLE.into())
@@ -34,17 +120,27 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-pub(super) fn start(target: Address, exchange: Exchange, sink: Sink) -> Result<()> {
-    std::thread::Builder::new()
-        .name("burnos-provider-http".into())
-        .spawn(move || {
-            if perform(target, exchange, &sink).is_err() {
-                sink.fail(UNAVAILABLE)
-            }
-        })?;
-    Ok(())
+impl Session {
+    pub(super) fn start(target: Address, exchange: Exchange, sink: Sink) -> Result<Self> {
+        let cancel = CancelHandle::new();
+        let worker_cancel = Arc::clone(&cancel);
+        std::thread::Builder::new()
+            .name("burnos-provider-http".into())
+            .spawn(move || {
+                if perform(target, exchange, &sink, &worker_cancel).is_err() {
+                    sink.fail(UNAVAILABLE)
+                }
+            })?;
+        Ok(Self(cancel))
+    }
 }
-fn perform(target: Address, exchange: Exchange, sink: &Sink) -> Result<()> {
+
+fn perform(
+    target: Address,
+    exchange: Exchange,
+    sink: &Sink,
+    cancel: &Arc<CancelHandle>,
+) -> Result<()> {
     if !sink.active() {
         return Ok(());
     }
@@ -66,6 +162,7 @@ fn perform(target: Address, exchange: Exchange, sink: &Sink) -> Result<()> {
     };
     let disable =
         WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+    let decompression = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
     // SAFETY: synchronous API, zero-terminated OS strings and no callbacks.
     // Requests, body and session stay alive through the last blocking call.
     // No certificate or hostname validation options are relaxed.
@@ -83,7 +180,7 @@ fn perform(target: Address, exchange: Exchange, sink: &Sink) -> Result<()> {
         ))?;
         check(WinHttpSetTimeouts(s.0, 5000, 6000, 12000, 20000))?;
         let c = handle(WinHttpConnect(s.0, host.as_ptr(), target.port, 0))?;
-        let r = handle(WinHttpOpenRequest(
+        let Some(r) = cancel.attach(WinHttpOpenRequest(
             c.0,
             method.as_ptr(),
             path.as_ptr(),
@@ -91,11 +188,20 @@ fn perform(target: Address, exchange: Exchange, sink: &Sink) -> Result<()> {
             null(),
             null(),
             flags,
-        ))?;
+        ))?
+        else {
+            return Ok(());
+        };
         check(WinHttpSetOption(
-            r.0,
+            r.raw,
             WINHTTP_OPTION_DISABLE_FEATURE,
             (&raw const disable).cast(),
+            size_of::<u32>() as u32,
+        ))?;
+        check(WinHttpSetOption(
+            r.raw,
+            WINHTTP_OPTION_DECOMPRESSION,
+            (&raw const decompression).cast(),
             size_of::<u32>() as u32,
         ))?;
         if !sink.active() {
@@ -121,7 +227,7 @@ fn perform(target: Address, exchange: Exchange, sink: &Sink) -> Result<()> {
             );
         }
         let ok = WinHttpSendRequest(
-            r.0,
+            r.raw,
             headers.as_ptr(),
             headers.len() as u32,
             if post { bytes.as_ptr().cast() } else { null() },
@@ -134,11 +240,11 @@ fn perform(target: Address, exchange: Exchange, sink: &Sink) -> Result<()> {
         if !sink.active() {
             return Ok(());
         }
-        check(WinHttpReceiveResponse(r.0, null_mut()))?;
+        check(WinHttpReceiveResponse(r.raw, null_mut()))?;
         let mut code = 0u32;
         let mut size = size_of::<u32>() as u32;
         check(WinHttpQueryHeaders(
-            r.0,
+            r.raw,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             null(),
             (&raw mut code).cast(),
@@ -151,16 +257,23 @@ fn perform(target: Address, exchange: Exchange, sink: &Sink) -> Result<()> {
         if sink.page {
             let mut mime = [0u16; 256];
             let mut n = std::mem::size_of_val(&mime) as u32;
-            check(WinHttpQueryHeaders(
-                r.0,
+            let content_type = if WinHttpQueryHeaders(
+                r.raw,
                 WINHTTP_QUERY_CONTENT_TYPE,
                 null(),
                 mime.as_mut_ptr().cast(),
                 &mut n,
                 null_mut(),
-            ))?;
-            let count = mime.iter().position(|n| *n == 0).unwrap_or(mime.len());
-            if !sink.accepts_type(&String::from_utf16_lossy(&mime[..count])) {
+            ) != 0
+            {
+                let count = mime.iter().position(|n| *n == 0).unwrap_or(mime.len());
+                String::from_utf16_lossy(&mime[..count])
+            } else if GetLastError() == ERROR_WINHTTP_HEADER_NOT_FOUND {
+                String::new()
+            } else {
+                return Err(UNAVAILABLE.into());
+            };
+            if !sink.accepts_type(&content_type) {
                 return Ok(());
             }
         }
@@ -168,7 +281,7 @@ fn perform(target: Address, exchange: Exchange, sink: &Sink) -> Result<()> {
         while sink.active() {
             let mut n = 0;
             check(WinHttpReadData(
-                r.0,
+                r.raw,
                 buf.as_mut_ptr().cast(),
                 buf.len() as u32,
                 &mut n,

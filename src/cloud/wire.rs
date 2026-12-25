@@ -118,6 +118,8 @@ pub(super) struct Stream {
     closed: Cancel,
     #[cfg(target_os = "macos")]
     _session: mac::Session,
+    #[cfg(windows)]
+    _session: windows::Session,
 }
 impl Stream {
     pub(super) fn poll(&self) -> Result<Option<Event>> {
@@ -221,14 +223,40 @@ fn start(
     #[cfg(target_os = "macos")]
     let session = mac::Session::start(target, exchange, sink)?;
     #[cfg(windows)]
-    windows::start(target, exchange, sink)?;
+    let session = windows::Session::start(target, exchange, sink)?;
     Ok(Stream {
         rx,
         closed,
         #[cfg(target_os = "macos")]
         _session: session,
+        #[cfg(windows)]
+        _session: session,
     })
 }
+
+fn decode_html(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
+fn collect_html(stream: &Stream, cancel: &Cancel, until: Instant) -> Result<String> {
+    let mut bytes = vec![];
+    while !cancel.load(Ordering::Acquire) && Instant::now() < until {
+        match stream.poll()? {
+            None => continue,
+            Some(Event::Chunk(chunk)) => bytes.extend(chunk),
+            Some(Event::Done) => return Ok(decode_html(bytes)),
+            Some(Event::Failed(UNAVAILABLE)) => {
+                return Err("That site isn't available to the reader.".into());
+            }
+            Some(Event::Failed(msg)) => return Err(msg.into()),
+        }
+    }
+    Err("Page request stopped or timed out.".into())
+}
+
 pub(crate) fn public_html(page: &crate::web::PageUrl, cancel: &Cancel) -> Result<String> {
     page.check_host()?;
     let until = Instant::now() + Duration::from_secs(16);
@@ -239,22 +267,7 @@ pub(crate) fn public_html(page: &crate::web::PageUrl, cancel: &Cancel) -> Result
         secure: true,
     };
     let stream = start(target, Exchange::Page, cancel, until, 1024 * 1024)?;
-    let mut bytes = vec![];
-    while !cancel.load(Ordering::Acquire) && Instant::now() < until {
-        match stream.poll()? {
-            None => continue,
-            Some(Event::Chunk(chunk)) => bytes.extend(chunk),
-            Some(Event::Done) => {
-                return String::from_utf8(bytes)
-                    .map_err(|_| "The reader needs a UTF-8 page.".into());
-            }
-            Some(Event::Failed(UNAVAILABLE)) => {
-                return Err("That site isn't available to the reader.".into());
-            }
-            Some(Event::Failed(msg)) => return Err(msg.into()),
-        }
-    }
-    Err("Page request stopped or timed out.".into())
+    collect_html(&stream, cancel, until)
 }
 
 #[cfg(target_os = "macos")]
@@ -311,6 +324,64 @@ mod tests {
             }
             assert_eq!(got, b"<p>Yes</p>");
         }
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn html_reader_decodes_iso_8859_1_lossily_and_rejects_missing_content_type() -> Result<()> {
+        let (conn, server) = fixture(
+            Provider::OpenAI,
+            |mut socket| {
+                let (heads, _) = read(&mut socket);
+                if heads.starts_with("GET /latin1 ") {
+                    let body = b"<p>Caf\xe9</p>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=ISO-8859-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(resp.as_bytes()).unwrap();
+                    socket.write_all(body).unwrap();
+                } else {
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                        .unwrap();
+                }
+            },
+            2,
+        );
+        let port = conn.test_port.unwrap();
+        let cancel = flag();
+        let until = Instant::now() + Duration::from_secs(5);
+        let s1 = start(
+            Address {
+                host: "127.0.0.1".into(),
+                path: "/latin1".into(),
+                port,
+                secure: false,
+            },
+            Exchange::Page,
+            &cancel,
+            until,
+            1024,
+        )?;
+        let html = collect_html(&s1, &cancel, until)?;
+        assert_eq!(html, "<p>Caf\u{FFFD}</p>");
+
+        let s2 = start(
+            Address {
+                host: "127.0.0.1".into(),
+                path: "/no-mime".into(),
+                port,
+                secure: false,
+            },
+            Exchange::Page,
+            &cancel,
+            until,
+            1024,
+        )?;
+        let err = collect_html(&s2, &cancel, until).unwrap_err().to_string();
+        assert_eq!(err, "The destination did not return an HTML page.");
         server.join().unwrap();
         Ok(())
     }

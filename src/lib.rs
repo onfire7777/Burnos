@@ -29,6 +29,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
 }
 #[cfg(any(target_os = "macos", windows))]
 pub mod app;
+pub mod board;
 pub mod brain;
 #[doc(hidden)]
 pub mod browser_runtime;

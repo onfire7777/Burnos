@@ -234,6 +234,82 @@ impl Desktop {
         self.launcher = Some(launch);
         self
     }
+
+    #[doc(hidden)]
+    pub fn with_simulated_apps(mut self) -> Self {
+        use crate::platform::applications::{App, Outcome, Request, Running, resolve};
+        use std::sync::atomic::AtomicBool;
+
+        fn simulated(request: Request, stop: &AtomicBool) -> Result<Outcome> {
+            let apps = [
+                ("Activity Monitor", 101, "/System/Applications/Utilities/Activity Monitor.app"),
+                ("Calculator", 102, "/System/Applications/Calculator.app"),
+                ("Notes", 103, "/System/Applications/Notes.app"),
+                ("Safari", 104, "/System/Applications/Safari.app"),
+                ("Slack", 105, "/Applications/Slack.app"),
+                ("Visual Studio Code", 106, "/Applications/Visual Studio Code.app"),
+            ];
+            let mk_running = |label: &str, pid: i32, image: &str| Running {
+                label: label.to_owned(),
+                pid,
+                born: 500 + pid as u64,
+                image: image.to_owned(),
+                #[cfg(windows)]
+                window: pid as usize,
+            };
+            let find_running = |wanted: &str, reference: Option<&Running>| {
+                if let Some(r) = reference {
+                    return Some(r.clone());
+                }
+                let q = crate::tools::normal(wanted);
+                apps.iter()
+                    .find(|(label, ..)| {
+                        let r = mk_running(label, 1, "");
+                        r.matches(&q)
+                    })
+                    .map(|(label, pid, image)| mk_running(label, *pid, image))
+            };
+            match request {
+                Request::Foreground => Ok(Outcome::Front(mk_running(
+                    "Safari",
+                    104,
+                    "/System/Applications/Safari.app",
+                ))),
+                Request::PrepareClose { wanted, reference } => {
+                    match find_running(&wanted, reference.as_ref()) {
+                        Some(target) => Ok(Outcome::ReviewClose(target)),
+                        None => Ok(Outcome::NotRunning(wanted)),
+                    }
+                }
+                Request::CloseNamed { wanted, reference } => {
+                    match find_running(&wanted, reference.as_ref()) {
+                        Some(target) => Ok(Outcome::Closed(target.label)),
+                        None => Ok(Outcome::NotRunning(wanted)),
+                    }
+                }
+                Request::Close(target) => Ok(Outcome::Closed(target.label)),
+                other => {
+                    let catalog = apps
+                        .iter()
+                        .map(|(label, pid, image)| {
+                            (
+                                App {
+                                    label: (*label).to_owned(),
+                                    key: format!("sim-{pid}"),
+                                },
+                                (*label, *pid, *image),
+                            )
+                        })
+                        .collect();
+                    resolve(other, catalog, stop, |(label, pid, image)| {
+                        Ok(Some(mk_running(label, pid, image)))
+                    })
+                }
+            }
+        }
+        self.launcher = Some(simulated);
+        self
+    }
     pub(crate) fn selected_text(&mut self) -> Result<String> {
         self.invalidate_list();
         let target = self.available()?;

@@ -409,7 +409,7 @@ impl Harness {
         Ok(Some(result))
     }
 
-    fn pursue(&mut self, raw: &str) -> Result<Reply> {
+    pub(super) fn pursue(&mut self, raw: &str) -> Result<Reply> {
         let route = self
             .providers
             .route(&Role::Agent)
@@ -458,6 +458,7 @@ impl Harness {
                 _ => {}
             }
         }
+        self.last_talk_conv_score = decision.map(|p| p.conversation);
         self.voice_job(raw, Role::Talk)
     }
 }

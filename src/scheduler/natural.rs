@@ -304,9 +304,13 @@ fn is_list_command(lower: &str) -> bool {
             | "list schedules"
             | "list my schedules"
             | "list scheduled jobs"
+            | "list my scheduled jobs"
             | "list all scheduled jobs"
+            | "list scheduled tasks"
+            | "list my scheduled tasks"
             | "list cron"
             | "list cron jobs"
+            | "list my cron jobs"
             | "list crons"
             | "list automations"
             | "list my automations"
@@ -315,9 +319,13 @@ fn is_list_command(lower: &str) -> bool {
             | "show schedules"
             | "show my schedules"
             | "show scheduled jobs"
+            | "show my scheduled jobs"
             | "show all scheduled jobs"
+            | "show scheduled tasks"
+            | "show my scheduled tasks"
             | "show cron"
             | "show cron jobs"
+            | "show my cron jobs"
             | "show automations"
             | "show my automations"
             | "show repeating work"
@@ -512,6 +520,9 @@ fn parse_lifecycle_command(lower: &str, raw: &str, contextual: bool) -> Option<V
 
     // Run Now / Trigger
     for prefix in ["run ", "trigger ", "execute ", "fire "] {
+        if prefix == "fire " && lower.starts_with("fire up ") {
+            continue;
+        }
         if let Some(rest) = lower.strip_prefix(prefix) {
             let had_now = rest.ends_with(" now") || rest.ends_with(" immediately");
             let trimmed = rest

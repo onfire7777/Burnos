@@ -344,15 +344,7 @@ fn prepare_close(
         running::CloseSelection::Ambiguous(items) => Ok(Outcome::CloseChoices(items)),
         running::CloseSelection::Matched(target) => {
             target.can_close()?;
-            // These two system utilities have no user documents. Never exempt
-            // an app by its spoken name or by what a process calls itself.
-            if execute_now
-                || matches!(
-                    target.image.as_str(),
-                    "/System/Applications/Utilities/Activity Monitor.app"
-                        | "/System/Applications/Calculator.app"
-                )
-            {
+            if execute_now {
                 return close(&target, stop);
             }
             Ok(Outcome::ReviewClose(target))

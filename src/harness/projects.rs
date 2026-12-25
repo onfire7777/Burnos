@@ -387,9 +387,12 @@ impl Harness {
                 self.projects.pinned = Some(pinned);
             }
             self.task_board = None;
+            self.job_workflows.clear();
             self.undo = None;
             self.waiting = Default::default();
             self.desktop.clear();
+            #[cfg(any(windows, test))]
+            self.clear_windows_agent();
             self.memory.interrupt();
             self.bump_speech();
             return Ok(self.show_project());

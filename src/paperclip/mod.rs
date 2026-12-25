@@ -2073,6 +2073,11 @@ fn parse_create_agent(s: &str) -> Option<PaperclipCommand> {
     {
         // Pattern C: "hire <name> as <role>"
         (name_part.trim(), AgentRole::parse(role_part))
+    } else if let Some(role_part) = head.strip_suffix(" agent")
+        && let Some(role) = AgentRole::parse_known(role_part.trim())
+    {
+        // Pattern D: "create a [persistent] <known-role> agent [with ...]"
+        (role_part.trim(), role)
     } else {
         return None;
     };
@@ -2146,6 +2151,12 @@ fn parse_agent_with_clause(
             .strip_prefix("budget of ")
             .or_else(|| cleaned.strip_prefix("budget "))
             .unwrap_or(cleaned);
+        let cleaned = cleaned
+            .strip_suffix(" budget")
+            .or_else(|| cleaned.strip_suffix(" cap"))
+            .or_else(|| cleaned.strip_suffix(" limit"))
+            .unwrap_or(cleaned)
+            .trim();
         let (tok, usd) = parse_budget_amounts(cleaned, false);
         *max_tokens = tok;
         *max_usd_cents = usd;
@@ -2365,8 +2376,13 @@ fn parse_budget_status(s: &str) -> Option<PaperclipCommand> {
         s,
         "show budget"
             | "show budgets"
+            | "show agent budgets"
+            | "show my agent budgets"
+            | "list agent budgets"
             | "check budget"
             | "check budgets"
+            | "check agent budgets"
+            | "agent budgets"
             | "budget status"
             | "budgets"
             | "global budget"

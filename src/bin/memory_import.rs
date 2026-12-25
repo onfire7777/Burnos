@@ -475,10 +475,23 @@ mod tests {
 
                 for (idx, run) in runs.iter().enumerate() {
                     let n = idx + 1;
-                    for (offset, payload) in &run.pages {
+                    for (page_i, (offset, payload)) in run.pages.iter().enumerate() {
+                        let mut page = payload.clone();
+                        if let Some(obj) = page.as_object_mut()
+                            && !obj.contains_key("next_cursor")
+                        {
+                            if let Some((next_offset, _)) = run.pages.get(page_i + 1) {
+                                obj.insert(
+                                    "next_cursor".into(),
+                                    json!(format!("cursor_{next_offset}")),
+                                );
+                            } else {
+                                obj.insert("next_cursor".into(), Value::Null);
+                            }
+                        }
                         fs::write(
                             script_dir_canon.join(format!("run{n}_list_{offset}.json")),
-                            format!("{}\n", serde_json::to_string(payload)?),
+                            format!("{}\n", serde_json::to_string(&page)?),
                         )?;
                     }
                     fs::write(
@@ -544,10 +557,16 @@ while IFS= read -r LINE; do
       esac
       case "$LINE" in
         *'"name":"list_memories"'*)
-          OFFSET="0"
           case "$LINE" in
             *'"offset":'*)
-              OREST=${{LINE#*'"offset":'}}
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"isError":true,"content":[{{"text":"unexpected property: offset"}}]}}}}\n' "$ID"
+              continue
+              ;;
+          esac
+          OFFSET="0"
+          case "$LINE" in
+            *'"cursor":"cursor_'*)
+              OREST=${{LINE#*'"cursor":"cursor_'}}
               OFFSET=${{OREST%%[!0-9]*}}
               ;;
           esac

@@ -266,31 +266,17 @@ impl Harness {
                 if app.chars().any(char::is_control) {
                     return Err("Name one running app to close.".into());
                 }
-                let name = normal(&app);
+                let display = app.split_whitespace().collect::<Vec<_>>().join(" ");
+                let name = normal(&display);
                 applications::valid_name(&name)?;
                 if self.desktop.preview_only {
                     return Err("Preview only. Nothing closed.".into());
                 }
-                let launcher = self
-                    .desktop
-                    .launcher
-                    .ok_or("No desktop launcher is attached.")?;
-                match launcher(
-                    AppRequest::PrepareClose {
-                        wanted: name,
-                        reference: None,
-                    },
-                    &AtomicBool::new(false),
-                )? {
-                    crate::platform::applications::Outcome::ReviewClose(target) => {
-                        let summary = target.review();
-                        return Ok((Action::CloseApp(target), summary));
-                    }
-                    crate::platform::applications::Outcome::Closed(label) => {
-                        return Err(format!("Closed {label}.").into());
-                    }
-                    _ => return Err("I couldn't identify that running app to close.".into()),
+                if self.desktop.launcher.is_none() {
+                    return Err("No desktop launcher is attached.".into());
                 }
+                let summary = format!("Close {display}?");
+                return Ok((Action::CloseAppNamed(name), summary));
             }
             Computer::Capture { .. } => {
                 #[cfg(windows)]
@@ -298,12 +284,14 @@ impl Harness {
                     return self.propose_windows_capture();
                 }
                 #[cfg(not(windows))]
-                let target = self.desktop.available()?;
-                let msg = format!(
-                    "Show the accessible controls in “{}” locally?",
-                    clip(&target.window, 96)
-                );
-                return Ok((Action::Capture(target), msg));
+                {
+                    let target = self.desktop.available()?;
+                    let msg = format!(
+                        "Show the accessible controls in “{}” locally?",
+                        clip(&target.window, 96)
+                    );
+                    return Ok((Action::Capture(target), msg));
+                }
             }
             Computer::Click {
                 element,
@@ -572,7 +560,7 @@ mod tests {
         assert!(matches!(action, Action::Desktop(..)));
         assert!(summary.contains("Send"), "{summary}");
 
-        // Computer::CloseApp proposes Action::CloseApp through launcher.
+        // Computer::CloseApp proposes Action::CloseAppNamed so ApprovalMode governs once with zero double-approval.
         h.data().jobs.push(Job::new(3, Role::Agent, "Kill Safari"));
         let (action, summary) = h.propose_computer(
             3,
@@ -580,7 +568,7 @@ mod tests {
                 app: "Safari".into(),
             },
         )?;
-        assert!(matches!(action, Action::CloseApp(ref r) if r.label == "Safari"));
+        assert!(matches!(action, Action::CloseAppNamed(ref name) if name == "safari"));
         assert!(summary.contains("Safari"), "{summary}");
 
         drop(h);

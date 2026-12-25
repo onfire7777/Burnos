@@ -5,6 +5,7 @@ mod applications;
 mod approval;
 mod browser;
 mod calculator;
+mod capabilities;
 mod clarify;
 mod computer;
 #[cfg(any(windows, test))]
@@ -173,9 +174,18 @@ enum Action {
     UseCloud(providers::Choice),
     MemoryBrief(crate::memory::Hit, String),
     CloseApp(crate::platform::applications::Running),
+    CloseAppNamed(String),
     FocusApp(String, Option<controls::Inspect>),
     FillField(crate::desktop::Proposal, String),
     Team(Box<decision::Team>),
+    Board(crate::board::BoardCommand),
+    VoiceTeam(crate::teams::TeamCommand),
+    Paperclip(crate::paperclip::PaperclipCommand),
+    Gateway(crate::gateways::GatewayCommand),
+    Schedule(crate::scheduler::VoiceCommand),
+    Updater(crate::updater::VoiceCommand),
+    XSearch(crate::adapters::x_search::XVoiceCommand),
+    Video(crate::adapters::video::VideoVoiceCommand),
     Capture(crate::desktop::Target),
     #[cfg(any(windows, test))]
     WindowsCapture,
@@ -276,6 +286,19 @@ pub struct Harness {
     job_workflows: BTreeMap<u64, crate::orchestration::WorkflowEngine>,
     // One tool and skill registry, reused by every spoken catalog request.
     tool_registry: crate::registry::Registry,
+    board_room: Option<crate::board::BoardRoom>,
+    team_manager: Option<crate::teams::TeamManager>,
+    paperclip: Option<crate::paperclip::Coordinator>,
+    gateway_hub: Option<crate::gateways::GatewayHub>,
+    scheduler: Option<crate::scheduler::Scheduler>,
+    updater: Option<crate::updater::Updater>,
+    local_models: Option<crate::updater::LocalModelRegistry>,
+    last_video_analysis: Option<crate::adapters::video::VideoAnalysis>,
+    last_spoken_answer: Option<String>,
+    step_queue: decision::ai_dispatch::StepQueue,
+    in_compound_step: bool,
+    escalation_tracker: decision::ai_dispatch::EscalationTracker,
+    last_talk_conv_score: Option<f32>,
     #[cfg(any(windows, test))]
     windows_agent: Option<crate::platform::win_agent::Adapter>,
     #[cfg(any(windows, test))]
@@ -380,6 +403,15 @@ const APP_TOOLS: &[(&str, &str)] = &[
         r#"{"tool":"web_extract","url":"https://example.org/","include_links":true}"#,
     ),
     ("open_app", r#"{"tool":"open_app","app":"Calculator"}"#),
+    ("close_app", r#"{"tool":"close_app","app":"Calculator"}"#),
+    ("x_search", r#"{"tool":"x_search","query":"rust lang"}"#),
+    ("video", r#"{"tool":"video","action":"analyze","target":"demo.mp4"}"#),
+    ("gateway", r#"{"tool":"gateway","action":"status"}"#),
+    ("schedule", r#"{"tool":"schedule","action":"list"}"#),
+    ("board", r#"{"tool":"board","action":"status"}"#),
+    ("team", r#"{"tool":"team","action":"status"}"#),
+    ("paperclip", r#"{"tool":"paperclip","action":"status"}"#),
+    ("updater", r#"{"tool":"updater","action":"status"}"#),
     ("office_read", r#"{"tool":"office_read","path":"report.docx"}"#),
     ("office_search", r#"{"tool":"office_search","query":"budget"}"#),
     (
@@ -605,6 +637,85 @@ fn office_capabilities_text() -> String {
     }
 }
 
+fn split_office_preposition(rest: &str) -> Option<(&str, &str)> {
+    rest.rsplit_once(" in ")
+        .or_else(|| rest.rsplit_once(" of "))
+        .or_else(|| rest.rsplit_once(" from "))
+}
+
+fn rfind_ascii_ci(haystack: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    let needle_len = needle_lower.len();
+    if needle_len == 0 || haystack.len() < needle_len {
+        return None;
+    }
+    let bytes = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    for start in (0..=bytes.len() - needle_len).rev() {
+        if haystack.is_char_boundary(start)
+            && haystack.is_char_boundary(start + needle_len)
+            && bytes[start..start + needle_len]
+                .iter()
+                .zip(needle.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some((start, start + needle_len));
+        }
+    }
+    None
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    let needle_len = needle_lower.len();
+    if needle_len == 0 || haystack.len() < needle_len {
+        return None;
+    }
+    let bytes = haystack.as_bytes();
+    let needle = needle_lower.as_bytes();
+    for start in 0..=bytes.len() - needle_len {
+        if haystack.is_char_boundary(start)
+            && haystack.is_char_boundary(start + needle_len)
+            && bytes[start..start + needle_len]
+                .iter()
+                .zip(needle.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some((start, start + needle_len));
+        }
+    }
+    None
+}
+
+fn raw_trailing_file(raw: &str, normalized_file: &str) -> String {
+    let tail = recall::spoken_tail(raw, normalized_file);
+    let cleaned = tail
+        .trim()
+        .trim_end_matches(['.', '!', '?', ',', ';'])
+        .trim();
+    if !cleaned.is_empty() && normal(cleaned) == normal(normalized_file) {
+        cleaned.to_owned()
+    } else {
+        normalized_file.to_owned()
+    }
+}
+
+fn sanitize_pdf_source_id(file: &str) -> String {
+    let out: String = file
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "document.pdf".into()
+    } else {
+        out
+    }
+}
+
 fn office_request(asked: &str) -> Option<OfficeRequest<'_>> {
     for prefix in ["read the document ", "read the report "] {
         if let Some(file) = asked.strip_prefix(prefix) {
@@ -617,34 +728,45 @@ fn office_request(asked: &str) -> Option<OfficeRequest<'_>> {
             }
         }
     }
-    if let Some(rest) = asked.strip_prefix("what's on slide ") {
-        if let Some((number, file)) = rest.split_once(" in ") {
-            let number = match number.trim() {
-                "one" | "1" => 1,
-                "two" | "2" => 2,
-                "three" | "3" => 3,
-                "four" | "4" => 4,
-                "five" | "5" => 5,
-                other => other.parse().ok()?,
-            };
-            let file = file.trim();
-            if office_extension(file) {
-                return Some(OfficeRequest {
-                    kind: OfficeKind::Slide(number),
-                    file,
-                });
-            }
+    if let Some(rest) = [
+        "whats on slide ",
+        "what is on slide ",
+        "what's on slide ",
+        "read slide ",
+        "show slide ",
+    ]
+    .iter()
+    .find_map(|p| asked.strip_prefix(p))
+        && let Some((num_str, file)) = split_office_preposition(rest)
+    {
+        let slide_num = usize::try_from(number(num_str.trim())?).ok()?;
+        let file = file.trim();
+        if slide_num >= 1 && office_extension(file) {
+            return Some(OfficeRequest {
+                kind: OfficeKind::Slide(slide_num),
+                file,
+            });
         }
     }
-    if let Some(rest) = asked.strip_prefix("what's in cell ") {
-        if let Some((cell, file)) = rest.split_once(" in ") {
-            let file = file.trim();
-            if office_extension(file) {
-                return Some(OfficeRequest {
-                    kind: OfficeKind::Cell(cell.trim()),
-                    file,
-                });
-            }
+    if let Some(rest) = [
+        "whats in cell ",
+        "what is in cell ",
+        "what's in cell ",
+        "read cell ",
+        "show cell ",
+        "check cell ",
+    ]
+    .iter()
+    .find_map(|p| asked.strip_prefix(p))
+        && let Some((cell, file)) = split_office_preposition(rest)
+    {
+        let cell = cell.trim();
+        let file = file.trim();
+        if !cell.is_empty() && office_extension(file) {
+            return Some(OfficeRequest {
+                kind: OfficeKind::Cell(cell),
+                file,
+            });
         }
     }
     if let Some(rest) = asked.strip_prefix("find ") {
@@ -810,7 +932,7 @@ impl Harness {
         let (tx, rx) = mpsc::channel();
         let replay_models = model.parent().unwrap_or(Path::new("")).to_path_buf();
         let library = crate::models::Library::new(model, &store.dir);
-        Ok(Self {
+        let mut harness = Self {
             terminal_workers: Default::default(),
             memory: recall::Recall::default(),
             early_speech: false,
@@ -870,6 +992,19 @@ impl Harness {
             pending_office_edit: None,
             job_workflows: BTreeMap::new(),
             tool_registry: registered_app_tools(),
+            board_room: None,
+            team_manager: None,
+            paperclip: None,
+            gateway_hub: None,
+            scheduler: None,
+            updater: None,
+            local_models: None,
+            last_video_analysis: None,
+            last_spoken_answer: None,
+            step_queue: Default::default(),
+            in_compound_step: false,
+            escalation_tracker: Default::default(),
+            last_talk_conv_score: None,
             #[cfg(any(windows, test))]
             windows_agent: None,
             #[cfg(any(windows, test))]
@@ -878,7 +1013,9 @@ impl Harness {
             windows_snapshot: None,
             #[cfg(any(windows, test))]
             windows_list: None,
-        })
+        };
+        harness.maybe_open_persisted_capabilities();
+        Ok(harness)
     }
     /// Desktop and audio diagnostics can consume a two-part spoken reply.
     /// Text-only clients receive one final answer by default.
@@ -958,6 +1095,9 @@ impl Harness {
         self.dictating = false;
         self.last_dictation.clear();
         self.stop_all_jobs();
+        self.on_user_speech_interrupt_capabilities(true);
+        self.step_queue.clear();
+        self.escalation_tracker.clear();
         self.desktop.clear();
         #[cfg(any(windows, test))]
         self.clear_windows_agent();
@@ -979,7 +1119,10 @@ impl Harness {
         self.input_off = true;
         self.muted = true;
         self.dictating = false;
+        self.step_queue.clear();
         self.desktop.clear();
+        #[cfg(any(windows, test))]
+        self.clear_windows_agent();
         let review = self.dismiss_review();
         self.bump_speech();
         let stopped = self.stop_chat();
@@ -1019,6 +1162,9 @@ impl Harness {
         self.applications.clear();
         self.close_reader();
         self.projects.close();
+        self.step_queue.clear();
+        #[cfg(any(windows, test))]
+        self.clear_windows_agent();
         self.bump_speech();
         let review = self.dismiss_review();
         self.muted = !self.muted;
@@ -1049,6 +1195,8 @@ impl Harness {
         self.applications.clear();
         self.desktop.hide_grid();
         self.desktop.dismiss_controls();
+        #[cfg(any(windows, test))]
+        self.clear_windows_agent();
     }
 
     // A saved attempt may predate today's validation. Keep its history,
@@ -1614,6 +1762,8 @@ impl Harness {
                     Status::Failed
                 };
                 job.result = answer.clone();
+                let talk_goal = (job.role == Role::Talk).then(|| job.goal.clone());
+                let talk_direct = job.role == Role::Talk && job.direct;
                 let follow = job.follow_up.take().filter(|_| job.role == Role::Terminal);
                 let source_ids = cited.iter().map(|h| h.id.clone()).collect();
                 if job.role == Role::Talk {
@@ -1676,6 +1826,32 @@ impl Harness {
                 } else {
                     reply
                 };
+                if let Some(goal) = talk_goal
+                    && !talk_direct
+                    && !self.muted
+                    && !self.dictating
+                    && self.pending.is_none()
+                    && self.awake
+                    && !self.input_off
+                {
+                    let already = self.escalation_tracker.has_escalated(id, &goal);
+                    let esc = decision::ai_dispatch::EscalationInput {
+                        goal: &goal,
+                        reply: &answer,
+                        reply_succeeded: success,
+                        conversation_score: self.last_talk_conv_score,
+                        already_escalated: already,
+                    };
+                    if decision::ai_dispatch::should_escalate_talk_to_agent(&esc).is_some() {
+                        self.escalation_tracker.record(id, &goal);
+                        if let Ok(agent_reply) = self.pursue(&goal) {
+                            return Ok(Some(agent_reply));
+                        }
+                    }
+                }
+                if success && !reply.text.trim().is_empty() && !sensitive(&reply.text) {
+                    self.last_spoken_answer = Some(reply.text.clone());
+                }
                 if self.muted || self.dictating || self.pending.is_some() || !self.awake {
                     return Ok(None);
                 }
@@ -1761,6 +1937,26 @@ impl Harness {
                 Err(e) => return Some(Reply::error(e)),
             }
         }
+        if let Some(reply) = self.poll_capabilities(occupied) {
+            return Some(reply);
+        }
+        if !occupied
+            && !self.busy()
+            && !self.has_pending()
+            && !self.muted
+            && !self.dictating
+            && self.awake
+            && !self.input_off
+            && let Some(next_clause) = self.step_queue.pop_next()
+        {
+            return match self.run_compound_clause(&next_clause) {
+                Ok(reply) => Some(self.drain_step_queue(reply).unwrap_or_else(Reply::error)),
+                Err(err) => {
+                    self.step_queue.clear();
+                    Some(Reply::error(err))
+                }
+            };
+        }
         None
     }
     fn propose_tool(&mut self, tool: brain::Tool, child: bool) -> Result<(Action, String)> {
@@ -1838,6 +2034,38 @@ impl Harness {
                 let review = format!("Open {display}?");
                 Ok((Action::FocusApp(name, None), review))
             }
+            Tool::CloseApp { app } => {
+                if app.chars().any(char::is_control) {
+                    return Err("Name one running app to close.".into());
+                }
+                let display = app.split_whitespace().collect::<Vec<_>>().join(" ");
+                let name = normal(&display);
+                applications::valid_name(&name)?;
+                if self.desktop.preview_only {
+                    return Err("Preview only. Nothing closed.".into());
+                }
+                if self.desktop.launcher.is_none() {
+                    return Err("No desktop launcher is attached.".into());
+                }
+                let review = format!("Close {display}?");
+                Ok((Action::CloseAppNamed(name), review))
+            }
+            Tool::Board { action, topic } => self.propose_board_tool(&action, topic.as_deref()),
+            Tool::Team { action, name, goal } => {
+                self.propose_team_tool(&action, name.as_deref(), goal.as_deref())
+            }
+            Tool::Paperclip { action, goal } => {
+                self.propose_paperclip_tool(&action, goal.as_deref())
+            }
+            Tool::Gateway {
+                action,
+                channel,
+                message,
+            } => self.propose_gateway_tool(&action, channel.as_deref(), message.as_deref()),
+            Tool::Schedule { action, spec } => self.propose_schedule_tool(&action, spec.as_deref()),
+            Tool::Updater { action } => self.propose_updater_tool(&action),
+            Tool::XSearch { query, mode } => self.propose_x_search_tool(&query, mode.as_deref()),
+            Tool::Video { action, target } => self.propose_video_tool(&action, target.as_deref()),
             Tool::OfficeEdit { path, old, new } => {
                 let cwd = self.cwd();
                 let rel_base = cwd.strip_prefix(&self.workspace).unwrap_or(Path::new(""));
@@ -2044,7 +2272,8 @@ impl Harness {
             return Err("Confirmation expired or did not match. Nothing was run.".into());
         }
         let p = self.pending.take().ok_or("Review unavailable.")?;
-        self.execute_action(p.action, p.owner)
+        let reply = self.execute_action(p.action, p.owner)?;
+        self.drain_step_queue(reply)
     }
     fn execute_action(&mut self, action: Action, owner: Option<(u64, u64)>) -> Result<Reply> {
         if let Some(owner) = owner {
@@ -2124,6 +2353,15 @@ impl Harness {
             Action::CloseApp(target) => {
                 self.launch(crate::platform::applications::Request::Close(target))
             }
+            Action::CloseAppNamed(app) => self.close_for_task(app),
+            Action::Board(cmd) => self.perform_board(cmd),
+            Action::VoiceTeam(cmd) => self.perform_voice_team(cmd),
+            Action::Paperclip(cmd) => self.perform_paperclip(cmd),
+            Action::Gateway(cmd) => self.perform_gateway(cmd),
+            Action::Schedule(cmd) => self.perform_schedule(cmd),
+            Action::Updater(cmd) => self.perform_updater(cmd),
+            Action::XSearch(cmd) => self.perform_x_search(cmd),
+            Action::Video(cmd) => self.perform_video(cmd),
             Action::Visit(site) => self.launch(crate::platform::applications::Request::Visit(site)),
             Action::Clarify(_) => Err("A question cannot approve an action.".into()),
             Action::Directory(name) => self.make_directory(&name),
@@ -2180,6 +2418,9 @@ impl Harness {
                 p.projects.clear_history();
                 p.terminals.clear();
                 p.current = None;
+                self.job_workflows.clear();
+                self.step_queue.clear();
+                self.escalation_tracker.clear();
                 self.readback = None;
                 self.undo = None;
                 self.store.save()?;
@@ -3204,6 +3445,10 @@ impl Harness {
         }
         if !line.is_empty() {
             self.question.take();
+            self.on_user_speech_interrupt_capabilities(false);
+            if !self.has_pending() && !self.in_compound_step {
+                self.step_queue.clear();
+            }
         }
         if !self.muted && self.awake && !self.dictating && !line.is_empty() {
             self.memory.turn += 1;
@@ -3283,6 +3528,9 @@ impl Harness {
             && reply.card != Card::Error
             && !(reply.text.is_empty() && reply.spoken.is_empty())
         {
+            if !sensitive(&reply.text) && !self.providers.contains_key(&reply.text) {
+                self.last_spoken_answer = Some(reply.text.clone());
+            }
             let control = commands::address(&line, self.profile().wake.as_deref()).unwrap_or(&line);
             if !commands::unspecified_goal(control) {
                 self.last_request = Some(raw.to_owned());
@@ -3295,19 +3543,67 @@ impl Harness {
         }
     }
 
+    fn run_compound_clause(&mut self, clause: &str) -> Result<Reply> {
+        let prev = self.in_compound_step;
+        self.in_compound_step = true;
+        let line = normal(clause);
+        let result = self.route(&line, clause, None, None);
+        self.in_compound_step = prev;
+        result
+    }
 
+    fn drain_step_queue(&mut self, initial: Reply) -> Result<Reply> {
+        if self.busy() || self.has_pending() || initial.card == Card::Error {
+            return Ok(initial);
+        }
+        let mut combined = Vec::new();
+        if !initial.text.trim().is_empty() {
+            combined.push(initial.text.trim().to_owned());
+        }
+        let mut last = initial;
+        while !self.busy() && !self.has_pending() {
+            let Some(next_clause) = self.step_queue.pop_next() else {
+                break;
+            };
+            match self.run_compound_clause(&next_clause) {
+                Ok(reply) => {
+                    if self.busy() || self.has_pending() {
+                        return Ok(reply);
+                    }
+                    if reply.card == Card::Error {
+                        self.step_queue.clear();
+                        return Ok(reply);
+                    }
+                    if !reply.text.trim().is_empty() {
+                        combined.push(reply.text.trim().to_owned());
+                    }
+                    last = reply;
+                }
+                Err(err) => {
+                    self.step_queue.clear();
+                    return Err(err);
+                }
+            }
+        }
+        if combined.len() > 1 {
+            Ok(Reply::new(last.card, combined.join(" ")))
+        } else {
+            Ok(last)
+        }
+    }
 
-
-    fn adapter_pdf_sources_command(&mut self, line: &str) -> Option<Reply> {
+    fn adapter_pdf_sources_command(&mut self, line: &str, raw: &str) -> Option<Reply> {
         let asked = commands::polite(line);
         let file = asked
             .strip_prefix("show the sources in ")
-            .or_else(|| asked.strip_prefix("show sources in "))?;
+            .or_else(|| asked.strip_prefix("show sources in "))
+            .or_else(|| asked.strip_prefix("extract sources from "))?;
         let file = file.trim();
         if !file.to_ascii_lowercase().ends_with(".pdf") {
             return None;
         }
-        Some(Reply::new(Card::Voice, self.adapter_pdf_sources(file)))
+        let orig_file = raw_trailing_file(raw, file);
+        Some(Reply::new(Card::Voice, self.adapter_pdf_sources(&orig_file)))
     }
 
     fn adapter_pdf_sources(&self, file: &str) -> String {
@@ -3319,12 +3615,18 @@ impl Harness {
         {
             return "The document couldn't be opened.".into();
         }
-        let bytes = match std::fs::read(self.workspace.join(path)) {
+        let cwd = self.cwd();
+        let base = cwd.strip_prefix(&self.workspace).unwrap_or(Path::new(""));
+        let rel = base.join(path);
+        let Ok(resolved) = tools::resolve(&self.workspace, &rel) else {
+            return "The document couldn't be opened.".into();
+        };
+        let bytes = match tools::read_limited(&resolved, 8 * 1024 * 1024) {
             Ok(bytes) => bytes,
             Err(_) => return "The document couldn't be opened.".into(),
         };
         let source = crate::adapters::pdf::PdfSourceMeta {
-            source_id: file.replace(' ', "_"),
+            source_id: sanitize_pdf_source_id(file),
             title: Some(file.to_string()),
             retrieved_at_ms: 0,
             trust: crate::adapters::core::TrustLevel::LocalData,
@@ -3457,7 +3759,7 @@ impl Harness {
     }
 
 
-    fn office_edit_command(&mut self, line: &str) -> Option<Reply> {
+    fn office_edit_command(&mut self, line: &str, raw: &str) -> Option<Reply> {
         let asked = commands::polite(line);
         if matches!(asked, "apply the edit" | "confirm the edit") {
             return Some(Reply::new(Card::Voice, self.apply_pending_office_edit()));
@@ -3469,15 +3771,71 @@ impl Harness {
             return Some(Reply::new(Card::Voice, "There is no edit waiting."));
         }
         let rest = asked.strip_prefix("replace ")?;
-        let (change, file) = rest.rsplit_once(" in the document ")?;
-        let (old_text, new_text) = change.split_once(" with ")?;
-        let file = file.trim();
-        if !office_extension(file) || old_text.trim().is_empty() {
+        let (change, norm_file, used_the_doc) =
+            if let Some((c, f)) = rest.rsplit_once(" in the document ") {
+                (c, f.trim(), true)
+            } else if let Some((c, f)) = rest.rsplit_once(" in ")
+                && office_extension(f.trim())
+            {
+                (c, f.trim(), false)
+            } else {
+                return None;
+            };
+        let (norm_old, norm_new) = change.split_once(" with ")?;
+        if !office_extension(norm_file) || norm_old.trim().is_empty() {
             return None;
         }
+        // Preserve original case and punctuation from `raw` while matching structure on `line`.
+        let (orig_file, orig_old, orig_new) =
+            if let Some((_, after_rep)) = find_ascii_ci(raw, "replace ") {
+                let tail = &raw[after_rep..];
+                let sep = if used_the_doc {
+                    " in the document "
+                } else {
+                    " in "
+                };
+                if let Some((sep_start, sep_end)) = rfind_ascii_ci(tail, sep) {
+                    let raw_change = &tail[..sep_start];
+                    let raw_file = tail[sep_end..]
+                        .trim()
+                        .trim_end_matches(['.', '!', '?', ',', ';'])
+                        .trim();
+                    if let Some((w_start, w_end)) = find_ascii_ci(raw_change, " with ") {
+                        let raw_old = raw_change[..w_start].trim();
+                        let raw_new = raw_change[w_end..].trim();
+                        if !raw_old.is_empty() && office_extension(raw_file) {
+                            (raw_file.to_owned(), raw_old.to_owned(), raw_new.to_owned())
+                        } else {
+                            (
+                                raw_trailing_file(raw, norm_file),
+                                norm_old.trim().to_owned(),
+                                norm_new.trim().to_owned(),
+                            )
+                        }
+                    } else {
+                        (
+                            raw_trailing_file(raw, norm_file),
+                            norm_old.trim().to_owned(),
+                            norm_new.trim().to_owned(),
+                        )
+                    }
+                } else {
+                    (
+                        raw_trailing_file(raw, norm_file),
+                        norm_old.trim().to_owned(),
+                        norm_new.trim().to_owned(),
+                    )
+                }
+            } else {
+                (
+                    raw_trailing_file(raw, norm_file),
+                    norm_old.trim().to_owned(),
+                    norm_new.trim().to_owned(),
+                )
+            };
         Some(Reply::new(
             Card::Voice,
-            self.propose_spoken_office_edit(file, old_text.trim(), new_text.trim()),
+            self.propose_spoken_office_edit(&orig_file, &orig_old, &orig_new),
         ))
     }
 
@@ -3590,7 +3948,7 @@ impl Harness {
         }
     }
 
-    fn office_command(&mut self, line: &str) -> Option<Reply> {
+    fn office_command(&mut self, line: &str, raw: &str) -> Option<Reply> {
         let asked = commands::polite(line);
         if matches!(
             asked,
@@ -3614,10 +3972,24 @@ impl Harness {
             return Some(Reply::new(Card::Voice, self.office_workspace_search(query)));
         }
         if let Some(request) = office_agent_request(asked) {
-            return Some(Reply::new(Card::Voice, self.office_reply(request)));
+            let orig_file = raw_trailing_file(raw, request.file);
+            return Some(Reply::new(
+                Card::Voice,
+                self.office_reply(OfficeRequest {
+                    kind: request.kind,
+                    file: &orig_file,
+                }),
+            ));
         }
         let request = office_request(asked)?;
-        Some(Reply::new(Card::Voice, self.office_reply(request)))
+        let orig_file = raw_trailing_file(raw, request.file);
+        Some(Reply::new(
+            Card::Voice,
+            self.office_reply(OfficeRequest {
+                kind: request.kind,
+                file: &orig_file,
+            }),
+        ))
     }
 
     fn office_workspace_search(&self, query: &str) -> String {
@@ -3695,16 +4067,20 @@ impl Harness {
         }
     }
 
-    fn ocr_command(&mut self, line: &str) -> Option<Reply> {
+    fn ocr_command(&mut self, line: &str, raw: &str) -> Option<Reply> {
         let asked = commands::polite(line);
         let named = if asked == "read the text in this image" {
             None
-        } else if let Some(name) = asked.strip_prefix("read the text in ") {
-            Some(name.trim())
+        } else if let Some(name) = asked
+            .strip_prefix("read the text in ")
+            .or_else(|| asked.strip_prefix("read the text from "))
+            .or_else(|| asked.strip_prefix("extract text from "))
+        {
+            Some(raw_trailing_file(raw, name.trim()))
         } else {
             return None;
         };
-        let bytes = match self.ocr_image_bytes(named) {
+        let bytes = match self.ocr_image_bytes(named.as_deref()) {
             Ok(bytes) => bytes,
             Err(message) => return Some(Reply::new(Card::Voice, message)),
         };
@@ -3749,8 +4125,12 @@ impl Harness {
             {
                 return Err("The image couldn't be opened.");
             }
-            let path = self.workspace.join(rel);
-            return std::fs::read(path).map_err(|_| "The image couldn't be opened.");
+            let cwd = self.cwd();
+            let base = cwd.strip_prefix(&self.workspace).unwrap_or(Path::new(""));
+            let resolved =
+                tools::resolve(&self.workspace, &base.join(rel)).map_err(|_| "The image couldn't be opened.")?;
+            return tools::read_limited(&resolved, 8 * 1024 * 1024)
+                .map_err(|_| "The image couldn't be opened.");
         }
         let now_ms = self.clipboard_started.elapsed().as_millis() as u64;
         for entry in self.clipboard_history.entries(now_ms) {
@@ -4144,13 +4524,16 @@ impl Harness {
         if let Some(reply) = self.clipboard_history_command(line) {
             return Ok(reply);
         }
-        if let Some(reply) = self.ocr_command(line) {
+        if let Some(reply) = self.explicit_clipboard_command(line) {
             return Ok(reply);
         }
-        if let Some(reply) = self.office_edit_command(line) {
+        if let Some(reply) = self.ocr_command(line, raw) {
             return Ok(reply);
         }
-        if let Some(reply) = self.office_command(line) {
+        if let Some(reply) = self.office_edit_command(line, raw) {
+            return Ok(reply);
+        }
+        if let Some(reply) = self.office_command(line, raw) {
             return Ok(reply);
         }
         if let Some(reply) = self.continuity_command(raw) {
@@ -4159,7 +4542,7 @@ impl Harness {
         if let Some(reply) = self.registry_voice_command(line) {
             return Ok(reply);
         }
-        if let Some(reply) = self.adapter_pdf_sources_command(line) {
+        if let Some(reply) = self.adapter_pdf_sources_command(line, raw) {
             return Ok(reply);
         }
         if let Some(reply) = self.approval_setting_command(line)? {
@@ -4192,8 +4575,9 @@ impl Harness {
         ) {
             return Ok(Reply::new(Card::Welcome, decision::INTRO));
         }
+        let dismiss_cmd = commands::polite(line);
         if matches!(
-            commands::polite(line),
+            dismiss_cmd,
             "hide that"
                 | "dismiss"
                 | "close that"
@@ -4202,7 +4586,8 @@ impl Harness {
                 | "clear highlights"
                 | "hide numbers"
                 | "clear the screen labels"
-        ) {
+        ) && !(dismiss_cmd == "close that" && self.has_recent_app())
+        {
             self.dismiss_ui();
             return Ok(Reply::quiet());
         }
@@ -4272,10 +4657,37 @@ impl Harness {
             "read the result back" => "read the result",
             other => other,
         };
+        if let Some(r) = self.board_voice_command(question)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.paperclip_priority_voice_command(question)? {
+            return Ok(r);
+        }
         if let Some(r) = self.plan_command(line, raw)? {
             return Ok(r);
         }
         if let Some(r) = self.tasks(task_line, raw)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.teams_voice_command(question)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.paperclip_voice_command(question)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.gateway_voice_command(question)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.scheduler_voice_command(question)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.updater_voice_command(line, question)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.x_search_voice_command(question)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.video_voice_command(question)? {
             return Ok(r);
         }
         if let Some(reply) = self.calculator_request(line)? {
@@ -4373,6 +4785,13 @@ impl Harness {
         }
         if let Some(reply) = self.application_command(line)? {
             return Ok(reply);
+        }
+        if !self.in_compound_step
+            && let Some(plan) = decision::ai_dispatch::split_compound_clauses(question)
+            && let Some(first) = self.step_queue.enqueue_plan(plan)
+        {
+            let reply = self.run_compound_clause(&first)?;
+            return self.drain_step_queue(reply);
         }
         self.stop_chat()?;
         self.open_request(decision, question)
@@ -4678,13 +5097,21 @@ mod tests {
     fn spoken_registry_catalog_uses_the_voice_access_layer() {
         run(|h, _| {
             h.awake = true;
-            let catalog = h.hear("what can i do here");
-            assert!(catalog.text.contains("read"), "{}", catalog.text);
-            assert!(catalog.text.contains("terminal"), "{}", catalog.text);
-            let tools = h.hear("list tools");
+            let mut catalog = h.hear("what can i do here");
+            let mut all_catalog = catalog.text.clone();
+            while matches!(catalog.view, View::Page { more: true, .. }) {
+                catalog = h.hear("read more");
+                all_catalog.push_str(&catalog.text);
+            }
+            assert!(all_catalog.contains("read"), "{all_catalog}");
+            assert!(all_catalog.contains("terminal"), "{all_catalog}");
+            assert!(all_catalog.contains("board"), "{all_catalog}");
+            assert!(all_catalog.contains("close app"), "{all_catalog}");
+            let mut tools = h.hear("list tools");
             let mut all_tools = tools.text.clone();
-            if matches!(tools.view, View::Page { more: true, .. }) {
-                all_tools.push_str(&h.hear("read more").text);
+            while matches!(tools.view, View::Page { more: true, .. }) {
+                tools = h.hear("read more");
+                all_tools.push_str(&tools.text);
             }
             assert!(all_tools.contains("read"), "{all_tools}");
             assert!(all_tools.contains("write"), "{all_tools}");

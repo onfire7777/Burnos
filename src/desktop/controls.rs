@@ -64,8 +64,17 @@ impl Listing {
         query: &str,
         exact: bool,
     ) -> Result<Self> {
+        Self::build(target, labels, query, exact, false)
+    }
+    fn build(
+        target: Target,
+        labels: Vec<String>,
+        query: &str,
+        exact: bool,
+        fields: bool,
+    ) -> Result<Self> {
         let query = normal(query);
-        let positions = labels
+        let mut positions = labels
             .iter()
             .enumerate()
             .filter_map(|(i, label)| {
@@ -82,6 +91,50 @@ impl Listing {
                 .then_some(i)
             })
             .collect::<Vec<_>>();
+        if positions.is_empty() && !exact && !query.is_empty() {
+            let role = if fields {
+                deep_use::ControlRole::TextField
+            } else {
+                deep_use::ControlRole::Button
+            };
+            let snapshots: Vec<deep_use::ControlSnapshot> = labels
+                .iter()
+                .enumerate()
+                .filter_map(|(i, label)| {
+                    if label.len() > 768 || label.chars().any(char::is_control) {
+                        return None;
+                    }
+                    let trimmed = label.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    Some(
+                        deep_use::ControlSnapshot::new(i.to_string(), i + 1, trimmed, role)
+                            .with_editable(fields),
+                    )
+                })
+                .collect();
+            match deep_use::resolve_semantic_target(&query, &snapshots) {
+                deep_use::SemanticResolution::Unique(id) => {
+                    if let Ok(idx) = id.parse::<usize>()
+                        && idx < labels.len()
+                    {
+                        positions.push(idx);
+                    }
+                }
+                deep_use::SemanticResolution::Ambiguous(candidates) => {
+                    for cand in candidates {
+                        if let Ok(idx) = cand.id.parse::<usize>()
+                            && idx < labels.len()
+                            && !positions.contains(&idx)
+                        {
+                            positions.push(idx);
+                        }
+                    }
+                }
+                deep_use::SemanticResolution::NotFound => {}
+            }
+        }
         if positions.is_empty() {
             return Err(if query.is_empty() {
                 "This window doesn't expose any usable controls."
@@ -91,7 +144,7 @@ impl Listing {
             .into());
         }
         Ok(Self {
-            fields: false,
+            fields,
             created: Instant::now(),
             target,
             labels,
@@ -100,15 +153,14 @@ impl Listing {
         })
     }
     fn fields(target: Target, labels: Vec<String>, query: &str, exact: bool) -> Result<Self> {
-        let mut result = Self::new(target, labels, query, exact).map_err(|_| {
+        Self::build(target, labels, query, exact, true).map_err(|_| {
             if query.is_empty() {
                 "I couldn't find any accessible, editable fields here."
             } else {
                 "I couldn't match that field. Say show fields."
             }
-        })?;
-        result.fields = true;
-        Ok(result)
+            .into()
+        })
     }
     pub(super) fn page(&self) -> Controls {
         let start = self.page * ROWS;

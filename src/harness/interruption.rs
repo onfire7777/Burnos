@@ -77,8 +77,12 @@ impl Harness {
         if self.dictating {
             self.dictating = false;
             self.desktop.clear();
+            #[cfg(any(windows, test))]
+            self.clear_windows_agent();
             return Reply::silent(Card::Voice, "I missed that. Dictation stopped.");
         }
+        #[cfg(any(windows, test))]
+        self.clear_windows_agent();
         Reply::silent(Card::Voice, "I missed that. Please repeat.")
     }
 

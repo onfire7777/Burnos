@@ -134,7 +134,8 @@ impl Harness {
             self.desktop.choose(request.trim_start_matches("number "))?
         } else {
             // A 'type' request must keep the user's literal suffix.
-            let cmd = Command::parse(plain, raw);
+            let cmd = Command::parse(plain, raw)
+                .or_else(|| capabilities::parse_deep_key_chord(plain));
             let Some(cmd) = cmd else { return Ok(None) };
             self.stop_chat()?;
             match self.desktop.resolve(cmd)? {

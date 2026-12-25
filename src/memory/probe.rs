@@ -321,16 +321,18 @@ fn authoritative_fingerprint(entry: &Value) -> Result<String> {
 }
 
 fn probe_records(server: &mut Server, page_limit: u64) -> Result<(u64, String)> {
-    let mut offset: u64 = 0;
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = BTreeSet::new();
     let mut expected_total: Option<u64> = None;
     let mut seen_cids = BTreeSet::new();
     let mut fingerprints: Vec<(String, String)> = Vec::new();
 
     loop {
-        let data = server.invoke(
-            "list_memories",
-            json!({"limit": page_limit, "offset": offset}),
-        )?;
+        let args = match cursor.as_deref() {
+            Some(c) => json!({"limit": page_limit, "cursor": c}),
+            None => json!({"limit": page_limit}),
+        };
+        let data = server.invoke("list_memories", args)?;
         if !identity_matches(&data) {
             return Err("Unable to verify memory owner.".into());
         }
@@ -359,11 +361,24 @@ fn probe_records(server: &mut Server, page_limit: u64) -> Result<(u64, String)> 
         if fingerprints.len() as u64 > total {
             return Err("Memory listing exceeded reported total.".into());
         }
-        offset = offset
-            .checked_add(items.len() as u64)
-            .ok_or("Memory listing offset overflow")?;
-        if fingerprints.len() as u64 == total {
-            break;
+        let next_cursor = match data.get("next_cursor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+            Some(_) => return Err("Invalid memory pagination cursor.".into()),
+        };
+        match next_cursor {
+            Some(next) => {
+                if !seen_cursors.insert(next.clone()) {
+                    return Err("Duplicate memory cursor while paging.".into());
+                }
+                cursor = Some(next);
+            }
+            None => {
+                if fingerprints.len() as u64 != total {
+                    return Err("Incomplete memory listing.".into());
+                }
+                break;
+            }
         }
     }
 

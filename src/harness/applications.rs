@@ -338,6 +338,11 @@ fn is_close_excluded(query: &str) -> bool {
             | "panel"
             | "card"
             | "notifications"
+            | "website"
+            | "this website"
+            | "this web page"
+            | "this webpage"
+            | "live website"
     ) || query.starts_with("terminal ")
         // This runs before inference. Leave stdin requests with the
         // terminal expert even when a speaker says "close the input".
@@ -910,6 +915,8 @@ impl Harness {
         };
         self.stop_chat()?;
         self.desktop.clear();
+        #[cfg(any(windows, test))]
+        self.clear_windows_agent();
         if keep_sequence {
             self.applications.clear_for_step();
         } else {

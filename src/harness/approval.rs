@@ -27,6 +27,7 @@ pub(super) fn action_risk(action: &Action) -> Option<ActionRisk> {
         // Tier 1: Everyday / reversible UI, app lifecycle, web visit, read, settings.
         Action::FocusApp(..)
         | Action::CloseApp(_)
+        | Action::CloseAppNamed(_)
         | Action::Visit(_)
         | Action::PageSnapshot(_)
         | Action::UsePage(_)
@@ -37,7 +38,23 @@ pub(super) fn action_risk(action: &Action) -> Option<ActionRisk> {
         | Action::Capture(_)
         | Action::ReadClipboard
         | Action::QuickSearch(_)
-        | Action::VoiceSetting(..) => Some(ActionRisk::Everyday),
+        | Action::VoiceSetting(..)
+        | Action::Board(_)
+        | Action::VoiceTeam(_)
+        | Action::Paperclip(_)
+        | Action::Schedule(_)
+        | Action::XSearch(_)
+        | Action::Video(_) => Some(ActionRisk::Everyday),
+        Action::Gateway(cmd) => Some(if capabilities::is_gateway_send(cmd) {
+            ActionRisk::HighRisk
+        } else {
+            ActionRisk::Everyday
+        }),
+        Action::Updater(cmd) => Some(if capabilities::is_updater_high_risk(cmd) {
+            ActionRisk::HighRisk
+        } else {
+            ActionRisk::Everyday
+        }),
         #[cfg(any(windows, test))]
         Action::WindowsCapture | Action::WindowsReviewed => Some(ActionRisk::Everyday),
         Action::SavedSkill(

@@ -54,6 +54,7 @@ mod privacy;
 pub mod store;
 pub mod tools;
 pub mod ui;
+pub mod updater;
 pub mod usage;
 pub mod vad;
 pub mod voice;

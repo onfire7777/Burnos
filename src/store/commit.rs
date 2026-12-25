@@ -326,8 +326,7 @@ mod tests {
         assert!(!is_windows_dir_flush_access_denied(
             &std::io::Error::from_raw_os_error(WINDOWS_ERROR_SHARING_VIOLATION)
         ));
-        assert!(!is_windows_dir_flush_access_denied(&std::io::Error::new(
-            std::io::ErrorKind::Other,
+        assert!(!is_windows_dir_flush_access_denied(&std::io::Error::other(
             "io failure"
         )));
     }

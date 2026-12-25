@@ -69,6 +69,31 @@ fn push_unique(out: &mut Vec<String>, candidate: String) {
     }
 }
 
+fn is_protected_app_name(key: &str) -> bool {
+    matches!(
+        key,
+        "finder"
+            | "dock"
+            | "loginwindow"
+            | "systemuiserver"
+            | "controlcenter"
+            | "notificationcenter"
+            | "spotlight"
+            | "explorer"
+            | "fileexplorer"
+            | "windowserver"
+            | "shellexperiencehost"
+            | "startmenuexperiencehost"
+            | "searchhost"
+            | "applicationframehost"
+            | "dwm"
+            | "csrss"
+            | "winlogon"
+            | "burnos"
+            | "burnos2"
+    )
+}
+
 impl Running {
     // Some Windows shell activations return only a process handle.
     // It suffices to constrain the existing read-only control probe, never
@@ -165,30 +190,20 @@ impl Running {
     }
 
     pub(super) fn can_close(&self) -> Result<()> {
+        let mut protected = self.candidate_names().into_iter().any(|c| {
+            is_protected_app_name(c.as_str()) || is_protected_app_name(canonical(&c))
+        });
+        if !protected && let Some(leaf) = image_leaf(&self.image) {
+            let leaf_name = name(leaf);
+            protected = is_protected_app_name(&leaf_name)
+                || is_protected_app_name(canonical(&leaf_name));
+        }
         if self.pid <= 1
             || self.pid as u32 == std::process::id()
             || self.image.is_empty()
             || self.born == 0
             || !safe(&self.label)
-            || matches!(
-                name(&self.label).as_str(),
-                "finder"
-                    | "dock"
-                    | "loginwindow"
-                    | "systemuiserver"
-                    | "controlcenter"
-                    | "notificationcenter"
-                    | "spotlight"
-                    | "explorer"
-                    | "fileexplorer"
-                    | "windowserver"
-                    | "shellexperiencehost"
-                    | "startmenuexperiencehost"
-                    | "searchhost"
-                    | "dwm"
-                    | "csrss"
-                    | "winlogon"
-            )
+            || protected
         {
             return Err("I can't safely close that application.".into());
         }
@@ -622,5 +637,68 @@ mod tests {
         assert!(word.matches("Word"));
         assert!(word.matches("Microsoft Word"));
         assert!(word.matches("winword"));
+    }
+
+    #[test]
+    fn can_close_blocks_localized_protected_apps_uwp_frame_host_and_burnos() {
+        let mk = |label: &str, pid: i32, image: &str| Running {
+            label: label.into(),
+            pid,
+            image: image.into(),
+            born: 42,
+            #[cfg(windows)]
+            window: pid as usize,
+        };
+        for blocked in [
+            // Non-English localized macOS system apps matched by .app bundle stem
+            mk(
+                "Kontrollzentrum",
+                1001,
+                "/System/Library/CoreServices/ControlCenter.app",
+            ),
+            mk(
+                "Mitteilungszentrale",
+                1002,
+                "/System/Library/CoreServices/NotificationCenter.app",
+            ),
+            mk("Leiste", 1003, "/System/Library/CoreServices/Dock.app"),
+            // Localized BurnOS label backed by BurnOS bundle or binary
+            mk("Voice Assistant", 1004, "/Applications/BurnOS.app"),
+            mk("Voice Assistant", 1005, "/Applications/BurnOS 2.app"),
+            mk("Assistant", 1006, "/usr/local/bin/burnos"),
+            // Windows UWP host and localized File Explorer
+            mk(
+                "ApplicationFrameHost",
+                1007,
+                r"C:\Windows\System32\ApplicationFrameHost.exe",
+            ),
+            mk(
+                "Calculator Frame",
+                1008,
+                r"C:\Windows\System32\ApplicationFrameHost.exe",
+            ),
+            mk("Datei-Explorer", 1009, r"C:\Windows\explorer.exe"),
+        ] {
+            assert!(
+                blocked.can_close().is_err(),
+                "expected protected block for {blocked:?}"
+            );
+        }
+
+        // Ordinary user apps remain closable.
+        assert!(
+            mk("Notizen", 1010, "/System/Applications/Notes.app")
+                .can_close()
+                .is_ok()
+        );
+        assert!(
+            mk(
+                "Calculator",
+                1011,
+                r"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator\CalculatorApp.exe"
+            )
+            .can_close()
+            .is_ok()
+        );
     }
 }

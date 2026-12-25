@@ -267,7 +267,7 @@ impl MapSecretResolver {
     pub fn insert(&self, reference: &CredentialRef, raw_secret: &str) -> Result<(), PolicyError> {
         reference.validate()?;
         let checked = SecretValue::new(raw_secret.as_bytes().to_vec())?;
-        let mut guard = self.entries.write().expect("secret map lock");
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         if let Some(mut prior) = guard.insert(reference.describe(), checked.as_bytes().to_vec()) {
             crate::cloud::wipe(&mut prior);
         }
@@ -275,7 +275,7 @@ impl MapSecretResolver {
     }
 
     pub fn remove(&self, reference: &CredentialRef) {
-        let mut guard = self.entries.write().expect("secret map lock");
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
         if let Some(mut prior) = guard.remove(&reference.describe()) {
             crate::cloud::wipe(&mut prior);
         }
@@ -284,18 +284,17 @@ impl MapSecretResolver {
 
 impl Drop for MapSecretResolver {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.entries.write() {
-            for value in guard.values_mut() {
-                crate::cloud::wipe(value);
-            }
-            guard.clear();
+        let mut guard = self.entries.write().unwrap_or_else(|e| e.into_inner());
+        for value in guard.values_mut() {
+            crate::cloud::wipe(value);
         }
+        guard.clear();
     }
 }
 
 impl fmt::Debug for MapSecretResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let count = self.entries.read().map(|g| g.len()).unwrap_or(0);
+        let count = self.entries.read().unwrap_or_else(|e| e.into_inner()).len();
         f.debug_struct("MapSecretResolver")
             .field("configured_keys", &count)
             .field("fallback_to_env", &self.fallback_to_env)
@@ -307,7 +306,12 @@ impl SecretResolver for MapSecretResolver {
     fn resolve(&self, reference: &CredentialRef) -> Result<SecretValue, PolicyError> {
         reference.validate()?;
         let key = reference.describe();
-        if let Some(bytes) = self.entries.read().expect("secret map lock").get(&key) {
+        if let Some(bytes) = self
+            .entries
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
             return SecretValue::new(bytes.clone());
         }
         if self.fallback_to_env {

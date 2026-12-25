@@ -57,6 +57,114 @@ pub(super) struct Listing {
     page: usize,
 }
 
+fn infer_control_role(label: &str, fields: bool) -> deep_use::ControlRole {
+    let norm = normal(label);
+    if fields {
+        if norm.contains("search")
+            || norm.contains("find")
+            || norm.contains("filter")
+            || norm.contains("address")
+            || norm.contains("omnibox")
+            || norm.contains("url")
+            || norm.contains("location bar")
+        {
+            deep_use::ControlRole::SearchField
+        } else if norm.contains("body")
+            || norm.contains("comment")
+            || norm.contains("message")
+            || norm.contains("editor")
+            || norm.contains("notes")
+        {
+            deep_use::ControlRole::TextArea
+        } else {
+            deep_use::ControlRole::TextField
+        }
+    } else if !norm.ends_with(" button")
+        && (norm == "search"
+            || norm.contains("search box")
+            || norm.contains("search bar")
+            || norm.contains("search field")
+            || norm.contains("smart search")
+            || norm.contains("address bar")
+            || norm.contains("address and search")
+            || norm.contains("location bar")
+            || norm.contains("url bar")
+            || norm.contains("omnibox"))
+    {
+        deep_use::ControlRole::SearchField
+    } else if !norm.ends_with(" button")
+        && (norm.contains("text field")
+            || norm.contains("text box")
+            || norm.contains("textbox")
+            || norm.contains("input field")
+            || norm.contains("input box"))
+    {
+        deep_use::ControlRole::TextField
+    } else if norm.contains("checkbox") || norm.contains("check box") {
+        deep_use::ControlRole::CheckBox
+    } else if norm.contains("toggle") || norm.contains("switch") {
+        deep_use::ControlRole::Switch
+    } else if norm.contains("radio") {
+        deep_use::ControlRole::RadioButton
+    } else if norm.contains("slider") {
+        deep_use::ControlRole::Slider
+    } else if norm.contains("link") || norm.contains("hyperlink") {
+        deep_use::ControlRole::Link
+    } else if norm.contains("dropdown")
+        || norm.contains("drop down")
+        || norm.contains("menu")
+        || norm.contains("picker")
+        || norm.contains("combo")
+    {
+        deep_use::ControlRole::MenuButton
+    } else if (norm == "tab" || norm.ends_with(" tab"))
+        && !norm.starts_with("close ")
+        && !norm.starts_with("new ")
+        && !norm.starts_with("reopen ")
+        && !norm.starts_with("open ")
+    {
+        deep_use::ControlRole::Tab
+    } else {
+        deep_use::ControlRole::Button
+    }
+}
+
+fn click_hints_field(text: &str) -> bool {
+    let norm = normal(text);
+    const FIELD_HINTS: &[&str] = &[
+        "search box",
+        "search bar",
+        "search field",
+        "search input",
+        "address bar",
+        "address and search bar",
+        "location bar",
+        "url bar",
+        "omnibox",
+        "text field",
+        "text input",
+        "text box",
+        "textbox",
+        "input field",
+        "input box",
+        "edit field",
+        "edit box",
+        "text area",
+        "textarea",
+        "message box",
+        "comment box",
+        "field",
+        "input",
+        "search",
+    ];
+    FIELD_HINTS.iter().any(|hint| {
+        norm == *hint
+            || norm.ends_with(&format!(" {hint}"))
+            || norm.starts_with(&format!("{hint} "))
+            || norm.contains(&format!(" {hint} "))
+    })
+}
+
 impl Listing {
     pub(super) fn new(
         target: Target,
@@ -92,11 +200,6 @@ impl Listing {
             })
             .collect::<Vec<_>>();
         if positions.is_empty() && !exact && !query.is_empty() {
-            let role = if fields {
-                deep_use::ControlRole::TextField
-            } else {
-                deep_use::ControlRole::Button
-            };
             let snapshots: Vec<deep_use::ControlSnapshot> = labels
                 .iter()
                 .enumerate()
@@ -108,9 +211,10 @@ impl Listing {
                     if trimmed.is_empty() {
                         return None;
                     }
+                    let role = infer_control_role(trimmed, fields);
                     Some(
                         deep_use::ControlSnapshot::new(i.to_string(), i + 1, trimmed, role)
-                            .with_editable(fields),
+                            .with_editable(fields || role.is_editable()),
                     )
                 })
                 .collect();
@@ -296,9 +400,21 @@ impl Desktop {
             return Ok(None);
         }
         let listing = if fields {
-            Listing::fields(target.clone(), labels.clone(), query, exact)
+            Listing::fields(target.clone(), labels.clone(), query, exact).or_else(|err| {
+                if exact && !query.trim().is_empty() {
+                    Listing::fields(target.clone(), labels.clone(), query, false)
+                } else {
+                    Err(err)
+                }
+            })
         } else {
-            Listing::new(target.clone(), labels.clone(), query, exact)
+            Listing::new(target.clone(), labels.clone(), query, exact).or_else(|err| {
+                if exact && !query.trim().is_empty() {
+                    Listing::new(target.clone(), labels.clone(), query, false)
+                } else {
+                    Err(err)
+                }
+            })
         }
         .ok();
         let page = listing.as_ref().map(Listing::page);
@@ -423,6 +539,8 @@ impl Desktop {
         }
         self.invalidate_list();
         let target = self.available()?;
+        let mut command = command;
+        let mut selected = None;
         let mut observed_labels = None;
         match &command {
             Command::Point(_) => return Err("Say show grid first.".into()),
@@ -443,11 +561,20 @@ impl Desktop {
                 if self.available()? != target {
                     return Err(STALE.into());
                 }
-                let listing = Listing::fields(target.clone(), labels, text, true)?;
+                let (listing, used_fallback) =
+                    match Listing::fields(target.clone(), labels.clone(), text, true) {
+                        Ok(exact_list) => (exact_list, false),
+                        Err(_) => (Listing::fields(target.clone(), labels, text, false)?, true),
+                    };
                 if listing.positions.len() > 1 {
                     let page = listing.page();
                     self.listing = Some(listing);
                     return Ok(Resolution::Choose(page));
+                }
+                if used_fallback {
+                    let chosen = listing.select("1")?;
+                    command = Command::FocusField(normal(&chosen.label));
+                    selected = Some(chosen);
                 }
                 // Observation compares button labels. Field names stay local
                 // to the focus request and are not a baseline for buttons.
@@ -457,11 +584,51 @@ impl Desktop {
                     return Err("Name a control to click.".into());
                 }
                 let labels = self.backend.labels(&target)?;
-                let listing = Listing::new(target.clone(), labels, text, true)?;
+                let (listing, used_fallback) =
+                    match Listing::new(target.clone(), labels.clone(), text, true) {
+                        Ok(exact_list) => (exact_list, false),
+                        Err(_) => match Listing::new(target.clone(), labels, text, false) {
+                            Ok(sem_list) => (sem_list, true),
+                            Err(click_err) => {
+                                if click_hints_field(text)
+                                    && let Ok(field_labels) = self.backend.fields(&target)
+                                {
+                                    if self.available()? != target {
+                                        return Err(STALE.into());
+                                    }
+                                    if let Ok(field_listing) =
+                                        Listing::fields(target.clone(), field_labels, text, false)
+                                    {
+                                        if field_listing.positions.len() > 1 {
+                                            let page = field_listing.page();
+                                            self.listing = Some(field_listing);
+                                            return Ok(Resolution::Choose(page));
+                                        }
+                                        let chosen = field_listing.select("1")?;
+                                        command = Command::FocusField(normal(&chosen.label));
+                                        selected = Some(chosen);
+                                        return Ok(Resolution::Action(Proposal {
+                                            target,
+                                            command,
+                                            selected,
+                                            observed_labels: None,
+                                            generation: self.generation,
+                                        }));
+                                    }
+                                }
+                                return Err(click_err);
+                            }
+                        },
+                    };
                 if listing.positions.len() > 1 {
                     let page = listing.page();
                     self.listing = Some(listing);
                     return Ok(Resolution::Choose(page));
+                }
+                if used_fallback {
+                    let chosen = listing.select("1")?;
+                    command = Command::Click(normal(&chosen.label));
+                    selected = Some(chosen);
                 }
                 observed_labels = Some(listing.labels);
             }
@@ -470,7 +637,7 @@ impl Desktop {
         Ok(Resolution::Action(Proposal {
             target,
             command,
-            selected: None,
+            selected,
             observed_labels,
             generation: self.generation,
         }))
@@ -531,5 +698,116 @@ mod tests {
         assert_eq!(second.occurrence, 2);
         assert_eq!(second.count, 2);
         assert!(filtered.select("two then exit").is_err());
+    }
+
+    struct SemanticMockBackend {
+        target: Target,
+        labels: Vec<String>,
+        fields: Vec<String>,
+        dispatched: Vec<(Command, Option<usize>)>,
+        chords: Vec<String>,
+    }
+
+    impl Backend for SemanticMockBackend {
+        fn focus(&mut self) -> Result<Target> {
+            Ok(self.target.clone())
+        }
+        fn labels(&mut self, _: &Target) -> Result<Vec<String>> {
+            Ok(self.labels.clone())
+        }
+        fn fields(&mut self, _: &Target) -> Result<Vec<String>> {
+            Ok(self.fields.clone())
+        }
+        fn dispatch(&mut self, proposal: &Proposal) -> Result<String> {
+            self.dispatched
+                .push((proposal.command.clone(), proposal.selected_index()));
+            Ok("Dispatched.".into())
+        }
+        fn press_key_chord(
+            &mut self,
+            chord: &deep_use::KeyChord,
+        ) -> std::result::Result<(), String> {
+            self.chords.push(chord.display_label());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn resolve_uses_semantic_fallback_rewrites_command_and_falls_back_to_fields() -> Result<()> {
+        let backend = SemanticMockBackend {
+            target: Target {
+                pid: 88,
+                window: "Mail".into(),
+                focus: "Main".into(),
+                editable: false,
+                secure: false,
+            },
+            labels: vec!["Back".into(), "Compose".into(), "Close Tab".into()],
+            fields: vec![
+                "Smart Search Field".into(),
+                "To".into(),
+                "Subject".into(),
+            ],
+            dispatched: Vec::new(),
+            chords: Vec::new(),
+        };
+        let mut desktop = Desktop::new(backend, false);
+
+        // "click compose button" -> exact fails -> semantic fallback matches "Compose" (index 1)
+        // with rewritten Command::Click("compose") and selected_index == Some(1).
+        let prop = desktop.propose(Command::Click("compose button".into()))?;
+        assert_eq!(prop.command, Command::Click("compose".into()));
+        assert_eq!(prop.selected_index(), Some(1));
+        assert_eq!(desktop.perform(&prop)?, "Dispatched.");
+
+        // "click the search box" -> not in labels -> falls back to backend.fields()
+        // -> matches "Smart Search Field" (index 0) as FocusField("smart search field").
+        let search_prop = desktop.propose(Command::Click("the search box".into()))?;
+        assert_eq!(
+            search_prop.command,
+            Command::FocusField("smart search field".into())
+        );
+        assert_eq!(search_prop.selected_index(), Some(0));
+        assert_eq!(desktop.perform(&search_prop)?, "Dispatched.");
+
+        // "focus the search box" -> FocusField semantic fallback matches "Smart Search Field".
+        let focus_search = desktop.propose(Command::FocusField("the search box".into()))?;
+        assert_eq!(
+            focus_search.command,
+            Command::FocusField("smart search field".into())
+        );
+        assert_eq!(focus_search.selected_index(), Some(0));
+
+        // Direct key chord dispatch enforces preview_only and delegates to Backend::press_key_chord.
+        let chord = deep_use::parse_key_chord("press command shift p", deep_use::Platform::MacOs)
+            .expect("valid chord");
+        desktop.press_key_chord(&chord).unwrap();
+        desktop.preview_only = true;
+        assert!(desktop.press_key_chord(&chord).is_err());
+
+        // Detached backend returns default fallback error.
+        let mut detached = Desktop::new(Detached, false);
+        assert!(detached.press_key_chord(&chord).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn listing_build_infers_search_field_role_for_non_field_search_controls() -> Result<()> {
+        let target = Target {
+            pid: 99,
+            window: "Browser".into(),
+            focus: "Toolbar".into(),
+            editable: false,
+            secure: false,
+        };
+        let labels = vec![
+            "Back".into(),
+            "Smart Search Field".into(),
+            "Reload".into(),
+        ];
+        let listing = Listing::new(target, labels, "the search box", false)?;
+        assert_eq!(listing.positions, vec![1]);
+        assert_eq!(listing.select("1")?.label, "Smart Search Field");
+        Ok(())
     }
 }

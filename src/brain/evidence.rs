@@ -142,13 +142,11 @@ impl Ledger {
                     );
                 }
             }
-            Tool::Terminal { command, .. } => {
-                if tools::Program::parse(command.trim()).is_err() {
-                    return Err(
-                        "That command is not an allowed project tool. Use close_app to close apps, open_app to open apps, settings for preferences, or list/read/find/write/patch for files."
-                            .into(),
-                    );
-                }
+            Tool::Terminal { command, .. } if tools::Program::parse(command.trim()).is_err() => {
+                return Err(
+                    "That command is not an allowed project tool. Use close_app to close apps, open_app to open apps, settings for preferences, or list/read/find/write/patch for files."
+                        .into(),
+                );
             }
             _ => {}
         }

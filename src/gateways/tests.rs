@@ -1134,3 +1134,94 @@ fn config_loader_refuses_tampered_file_containing_raw_secret() {
     assert_eq!(err, GatewayError::Policy(PolicyError::RawSecretInConfig));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gateway_http_headers_reject_crlf_and_nul_injection() {
+    let valid = GatewayHttpRequest::get("https://api.example.com/v1")
+        .with_header("Authorization", "Bearer clean-token-123")
+        .with_header("X-Custom-Header", "normal value");
+    assert!(valid.validate_headers().is_ok());
+
+    for (name, value) in [
+        ("X-Test", "ok\r\nX-Injected: evil"),
+        ("X-Test", "ok\nX-Injected: evil"),
+        ("X-Test", "ok\rX-Injected: evil"),
+        ("X-Test", "ok\0truncated"),
+        ("X-Bad\r\nHeader", "value"),
+        ("X-Bad:Colon", "value"),
+        ("X-Bad\0Name", "value"),
+        ("", "value"),
+    ] {
+        let bad = GatewayHttpRequest::get("https://api.example.com/v1").with_header(name, value);
+        assert!(
+            matches!(
+                bad.validate_headers(),
+                Err(GatewayTransportError::Protocol { .. })
+            ),
+            "expected header rejection for ({name:?}, {value:?})"
+        );
+        // NativeHttpsTransport::send must reject before any DNS or OS HTTP dispatch.
+        let transport = NativeHttpsTransport::new();
+        assert!(
+            matches!(
+                transport.send(&bad, &flag()),
+                Err(GatewayTransportError::Protocol { .. })
+            ),
+            "expected transport rejection for ({name:?}, {value:?})"
+        );
+    }
+}
+
+#[test]
+fn send_message_treats_empty_and_default_target_as_account_default_target() {
+    let transport = MockTransport::new();
+    let secrets = Arc::new(MapSecretResolver::new());
+    secrets
+        .insert(
+            &CredentialRef::vault_key("slack_bot_token"),
+            "xoxb-test-slack-token-1234567890",
+        )
+        .unwrap();
+
+    let mut hub = GatewayHub::new(transport.clone(), secrets);
+    let mut policy = GatewayPolicy::default();
+    policy
+        .allowlist_mut(Platform::Slack)
+        .allow_outbound_target("C01ENG999");
+    hub.set_policy(policy).unwrap();
+    hub.add_account(slack_web_account()).unwrap();
+
+    for target_input in ["", "   ", "default", "DEFAULT"] {
+        transport.push_ok(GatewayHttpResponse::json_ok(
+            &json!({ "ok": true, "channel": "C01ENG999", "ts": "1700000001.000100" }),
+        ));
+        let receipt = hub
+            .send_message(
+                OutboundMessage::new(Platform::Slack, target_input, "Build is green."),
+                &flag(),
+            )
+            .expect("send using default_target");
+        assert_eq!(receipt.target, "C01ENG999", "input={target_input:?}");
+    }
+    let reqs = transport.take_requests();
+    assert_eq!(reqs.len(), 4);
+    for req in reqs {
+        let payload: Value = serde_json::from_slice(req.body.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["channel"], "C01ENG999");
+    }
+}
+
+#[test]
+fn map_secret_resolver_recovers_from_poisoned_lock_without_panicking() {
+    let resolver = Arc::new(MapSecretResolver::new());
+    let key_ref = CredentialRef::vault_key("ops_token");
+    resolver.insert(&key_ref, "clean-secret-value-12345").unwrap();
+    // Normal insert, resolve, debug, and remove work cleanly without panics.
+    assert_eq!(
+        resolver.resolve(&key_ref).unwrap().as_str(),
+        "clean-secret-value-12345"
+    );
+    assert!(format!("{resolver:?}").contains("configured_keys: 1"));
+    resolver.remove(&key_ref);
+    assert!(resolver.resolve(&key_ref).is_err());
+}

@@ -494,7 +494,10 @@ fn updater_is_strictly_offline_first_until_opted_in_or_explicitly_requested() ->
         updater.check_background(&transport)?,
         CheckOutcome::OfflineSkipped
     );
-    assert!(updater.check_now(&transport).is_err());
+    assert_eq!(
+        updater.check_now(&transport)?,
+        CheckOutcome::OfflineSkipped
+    );
     assert_eq!(transport.manifest_calls(), 0);
     assert_eq!(transport.download_calls(), 0);
 
@@ -1315,6 +1318,159 @@ fn interrupted_backed_up_plan_recovers_cleanly_via_rollback() -> Result<()> {
     assert_eq!(receipt.restored_version, "2.0.0");
     assert_eq!(plan.state, SwapState::RolledBack);
     assert_eq!(fs::read(&target_bin)?, v1_bytes);
+
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn validate_server_base_url_restricts_plaintext_http_to_loopback() {
+    for allowed in [
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:8080/v1",
+        "http://[::1]:8000/v1",
+        "https://llm.example.com/v1",
+        "https://10.0.0.5:8443/v1",
+    ] {
+        assert!(
+            validate_server_base_url(allowed).is_ok(),
+            "expected valid URL: {allowed}"
+        );
+    }
+    for rejected in [
+        "http://169.254.169.254/latest/meta-data",
+        "http://10.0.0.5:8080/v1",
+        "http://192.168.1.50:11434/v1",
+        "http://example.com:8080/v1",
+        "http://0.0.0.0:11434/v1",
+        "http://user:pass@127.0.0.1:11434/v1",
+        "ftp://127.0.0.1:11434/v1",
+    ] {
+        assert!(
+            validate_server_base_url(rejected).is_err(),
+            "expected rejection for non-loopback/unsafe URL: {rejected}"
+        );
+    }
+}
+
+#[test]
+fn parse_add_server_handles_natural_local_and_custom_model_phrases_with_port_inference() {
+    assert_eq!(
+        parse_voice_command("add a local model called llama3 at http://127.0.0.1:11434/v1"),
+        Some(VoiceCommand::LocalModel(
+            LocalModelVoiceCommand::AddServerModel {
+                server: LocalServerKind::Ollama,
+                model_id: "llama3".into(),
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+                role: None,
+            }
+        ))
+    );
+    assert_eq!(
+        parse_voice_command("add local model called Qwen3-8B at http://127.0.0.1:8080/v1 for chat"),
+        Some(VoiceCommand::LocalModel(
+            LocalModelVoiceCommand::AddServerModel {
+                server: LocalServerKind::LlamaCpp,
+                model_id: "Qwen3-8B".into(),
+                base_url: Some("http://127.0.0.1:8080/v1".into()),
+                role: Some(ModelRole::Chat),
+            }
+        ))
+    );
+    assert_eq!(
+        parse_voice_command("add local model mistral at http://127.0.0.1:1234/v1"),
+        Some(VoiceCommand::LocalModel(
+            LocalModelVoiceCommand::AddServerModel {
+                server: LocalServerKind::LmStudio,
+                model_id: "mistral".into(),
+                base_url: Some("http://127.0.0.1:1234/v1".into()),
+                role: None,
+            }
+        ))
+    );
+    assert_eq!(
+        parse_voice_command("add a custom model called coder at http://127.0.0.1:8000/v1"),
+        Some(VoiceCommand::LocalModel(
+            LocalModelVoiceCommand::AddServerModel {
+                server: LocalServerKind::Vllm,
+                model_id: "coder".into(),
+                base_url: Some("http://127.0.0.1:8000/v1".into()),
+                role: None,
+            }
+        ))
+    );
+    assert_eq!(
+        parse_voice_command("add custom model called private-llm at https://llm.example.com/v1"),
+        Some(VoiceCommand::LocalModel(
+            LocalModelVoiceCommand::AddServerModel {
+                server: LocalServerKind::CustomOpenAi,
+                model_id: "private-llm".into(),
+                base_url: Some("https://llm.example.com/v1".into()),
+                role: None,
+            }
+        ))
+    );
+}
+
+#[test]
+fn updater_persists_policy_and_install_staged_update_executes_atomic_swap() -> Result<()> {
+    let dir = temp_dir()?;
+    let updates_dir = dir.join("updates");
+    let target_bin = dir.join("burnos");
+    let v1_bytes = b"BurnOS-v1-original";
+    let v2_bytes = b"BurnOS-v2-upgraded";
+    fs::write(&target_bin, v1_bytes)?;
+    let local_v2 = dir.join("v2.bin");
+    fs::write(&local_v2, v2_bytes)?;
+
+    let installed = InstalledVersion::from_parts(
+        "2.0.0",
+        Some(&make_build_id(20038, REV_OLD)),
+        Some(TargetPlatform::MacOsArm64),
+    )?;
+
+    // Policy toggles persist to <dir>/policy.json and survive reload.
+    {
+        let mut updater = Updater::new(installed.clone(), updates_dir.clone());
+        assert!(!updater.policy().network_opt_in);
+        assert_eq!(updater.policy().channel, ReleaseChannel::Stable);
+        updater.set_auto_check(true);
+        updater.set_channel(ReleaseChannel::Beta);
+        assert!(updates_dir.join("policy.json").is_file());
+    }
+    let mut reloaded = Updater::new(installed, updates_dir.clone()).with_target_path(target_bin.clone());
+    assert!(reloaded.policy().network_opt_in);
+    assert!(reloaded.policy().auto_check);
+    assert_eq!(reloaded.policy().channel, ReleaseChannel::Beta);
+
+    // Turning auto-check off persists cleanly.
+    reloaded.set_network_opt_in(false);
+    let reloaded2 = Updater::new(reloaded.installed().clone(), updates_dir.clone());
+    assert!(!reloaded2.policy().network_opt_in);
+    assert!(!reloaded2.policy().auto_check);
+    assert_eq!(reloaded2.policy().channel, ReleaseChannel::Beta);
+
+    // install_staged_update fails cleanly when nothing is staged.
+    assert!(reloaded.install_staged_update().is_err());
+
+    // Stage local artifact and swap via install_staged_update().
+    let manifest_bytes = sample_manifest_json(
+        "2.0.1",
+        20040,
+        ReleaseChannel::Beta,
+        v2_bytes,
+        v2_bytes,
+        None,
+    );
+    let manifest = ReleaseManifest::parse_json(&manifest_bytes)?;
+    reloaded.stage_local_artifact(&manifest, &local_v2)?;
+    let receipt = reloaded.install_staged_update()?;
+    assert_eq!(receipt.version, "2.0.1");
+    assert_eq!(receipt.target_path, target_bin);
+    assert_eq!(fs::read(&target_bin)?, v2_bytes);
+    assert!(reloaded.staged().is_none());
+    let persisted_plan = reloaded.load_plan()?.expect("swap plan persisted");
+    assert_eq!(persisted_plan.state, SwapState::Swapped);
 
     fs::remove_dir_all(dir)?;
     Ok(())

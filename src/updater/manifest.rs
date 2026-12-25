@@ -432,15 +432,14 @@ impl ReleaseAsset {
         if !is_safe_filename(&self.filename) {
             return Err("Release asset filename is unsafe or malformed.".into());
         }
-        if let Some(sig) = &self.signature {
-            if sig.is_empty()
+        if let Some(sig) = &self.signature
+            && (sig.is_empty()
                 || sig.len() > 2048
                 || !sig
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+/=_-:.".contains(&b))
-            {
-                return Err("Release asset signature contains unsupported characters.".into());
-            }
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=_-:.".contains(&b)))
+        {
+            return Err("Release asset signature contains unsupported characters.".into());
         }
         Ok(())
     }
@@ -498,10 +497,10 @@ impl ReleaseManifest {
         if self.published_at == 0 {
             return Err("Release manifest published_at timestamp must be non-zero.".into());
         }
-        if let Some(min_build) = self.min_supported_build {
-            if min_build == 0 || min_build > parsed_build.number {
-                return Err("Release manifest min_supported_build is invalid.".into());
-            }
+        if let Some(min_build) = self.min_supported_build
+            && (min_build == 0 || min_build > parsed_build.number)
+        {
+            return Err("Release manifest min_supported_build is invalid.".into());
         }
         if self.release_notes.len() > MAX_RELEASE_NOTES_BYTES {
             return Err("Release notes exceed the 16 KiB limit.".into());
@@ -579,13 +578,12 @@ impl ReleaseManifest {
         let target_build = self.build_number()?;
         if let (Some(current_build), Some(min_build)) =
             (installed.build_number, self.min_supported_build)
+            && current_build < min_build
         {
-            if current_build < min_build {
-                return Ok(UpdateComparison::BuildTooOld {
-                    current_build,
-                    min_supported_build: min_build,
-                });
-            }
+            return Ok(UpdateComparison::BuildTooOld {
+                current_build,
+                min_supported_build: min_build,
+            });
         }
         let platform = match installed.platform {
             Some(p) => p,
@@ -596,15 +594,15 @@ impl ReleaseManifest {
         }
 
         // Prevent build-ID rollback even if SemVer claims to be newer.
-        if let Some(current_build) = installed.build_number {
-            if target_build < current_build {
-                return Ok(UpdateComparison::DowngradeBlocked {
-                    current_version: installed.version.clone(),
-                    target_version,
-                    current_build: Some(current_build),
-                    target_build,
-                });
-            }
+        if let Some(current_build) = installed.build_number
+            && target_build < current_build
+        {
+            return Ok(UpdateComparison::DowngradeBlocked {
+                current_version: installed.version.clone(),
+                target_version,
+                current_build: Some(current_build),
+                target_build,
+            });
         }
 
         match target_version.cmp(&installed.version) {
@@ -817,13 +815,13 @@ pub fn verify_file_sha256(
     if actual_size == 0 || actual_size > MAX_ASSET_BYTES {
         return Err("Artifact file size is outside allowed bounds.".into());
     }
-    if let Some(expected) = expected_size {
-        if actual_size != expected {
-            return Err(format!(
-                "Artifact size mismatch (expected {expected} bytes, got {actual_size} bytes)."
-            )
-            .into());
-        }
+    if let Some(expected) = expected_size
+        && actual_size != expected
+    {
+        return Err(format!(
+            "Artifact size mismatch (expected {expected} bytes, got {actual_size} bytes)."
+        )
+        .into());
     }
     let actual_hash = sha256_file(file_path)?;
     if !digests_equal(&actual_hash, expected_hex) {

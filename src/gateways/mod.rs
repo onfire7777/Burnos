@@ -627,7 +627,10 @@ impl GatewayHub {
             .policy
             .check_not_paused(account.platform, Some(&account.id))?;
 
-        let raw_target = if request.target.trim().is_empty() {
+        let trimmed_target = request.target.trim();
+        let raw_target = if trimmed_target.is_empty()
+            || (trimmed_target.eq_ignore_ascii_case("default") && account.default_target.is_some())
+        {
             account
                 .default_target
                 .clone()
@@ -1421,12 +1424,12 @@ fn normalize_command_phrase(s: &str) -> String {
 fn parse_pause_or_resume(norm: &str) -> Option<GatewayCommand> {
     let (is_pause, rest) = if let Some(r) = norm.strip_prefix("pause ") {
         (true, r)
-    } else if let Some(r) = norm.strip_prefix("resume ") {
-        (false, r)
-    } else if let Some(r) = norm.strip_prefix("unpause ") {
-        (false, r)
     } else {
-        return None;
+        (
+            false,
+            norm.strip_prefix("resume ")
+                .or_else(|| norm.strip_prefix("unpause "))?,
+        )
     };
 
     let rest = rest

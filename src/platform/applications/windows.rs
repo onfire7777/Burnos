@@ -154,33 +154,63 @@ pub(super) fn run(request: Request, stop: &AtomicBool) -> Result<Outcome> {
 
 const MAX_WINDOWS: usize = 512;
 
+fn query_process_image_path(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError},
+        System::Threading::QueryFullProcessImageNameW,
+    };
+    let mut stack = [0u16; 1024];
+    let mut size = stack.len() as u32;
+    // SAFETY: Query-only handle with a live writable stack UTF-16 buffer.
+    if unsafe { QueryFullProcessImageNameW(handle, 0, stack.as_mut_ptr(), &mut size) } != 0 {
+        return stack
+            .get(..size as usize)
+            .and_then(|units| String::from_utf16(units).ok());
+    }
+    // SAFETY: Reads thread-local last Win32 error code immediately after failed call.
+    if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return None;
+    }
+    let mut heap = vec![0u16; 4096];
+    loop {
+        size = heap.len() as u32;
+        // SAFETY: Query-only handle with a live writable heap UTF-16 buffer.
+        if unsafe { QueryFullProcessImageNameW(handle, 0, heap.as_mut_ptr(), &mut size) } != 0 {
+            return heap
+                .get(..size as usize)
+                .and_then(|units| String::from_utf16(units).ok());
+        }
+        // SAFETY: Reads thread-local last Win32 error code immediately after failed call.
+        if unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || heap.len() >= 32768 {
+            return None;
+        }
+        heap.resize((heap.len() * 2).min(32768), 0);
+    }
+}
+
 fn process_info(pid: u32) -> Result<(String, u64)> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, FILETIME},
-        System::Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
-        },
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     };
     let missing = "I couldn't verify the application process.";
     let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
-    let mut path = vec![0u16; 32768];
-    let mut size = path.len() as u32;
-    // SAFETY: Query-only handle, live UTF-16 output buffer, closed on every path.
-    let ok = unsafe {
+    // SAFETY: Query-only handle, closed on every path.
+    let (image, ok) = unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
             return Err(missing.into());
         }
-        let ok = QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut size) != 0
+        let image = query_process_image_path(handle);
+        let ok = image.is_some()
             && GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) != 0;
         CloseHandle(handle);
-        ok
+        (image, ok)
     };
     if !ok {
         return Err(missing.into());
     }
-    let image = String::from_utf16(path.get(..size as usize).ok_or(missing)?)?;
+    let image = image.ok_or(missing)?;
     let born = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
     Ok((image, born))
 }
@@ -384,19 +414,34 @@ fn prepare_close(
     }
 }
 
+fn window_state_is_closed(is_window: bool, is_visible: bool, cloaked: bool) -> bool {
+    !is_window || !is_visible || cloaked
+}
+
+fn is_window_closed(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+    if hwnd.is_null() {
+        return true;
+    }
+    // SAFETY: Read-only existence and visibility queries on a borrowed HWND.
+    let (exists, visible) = unsafe { (IsWindow(hwnd) != 0, IsWindowVisible(hwnd) != 0) };
+    window_state_is_closed(exists, visible, is_cloaked(hwnd))
+}
+
 fn close(expected: &Running, stop: &AtomicBool) -> Result<Outcome> {
     use windows_sys::Win32::{
         Foundation::HWND,
-        UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_CLOSE},
+        UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
     };
     let hwnd = expected.window as HWND;
-    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+    if is_window_closed(hwnd) {
         return Err(format!("{} is already closed.", expected.label).into());
     }
     let actual = snapshot_window(hwnd)?;
     // SAFETY: Only post the ordinary close request to the reviewed HWND
     // (foreground, background, or minimized), with full identity revalidation
-    // inside guarded_close. Check disappearance independently of delivery.
+    // inside guarded_close. Treat destroyed, hidden (minimize-to-tray), and
+    // DWM-cloaked (UWP suspended/closed) windows as closed.
     running::guarded_close(
         expected,
         &actual,
@@ -408,11 +453,29 @@ fn close(expected: &Running, stop: &AtomicBool) -> Result<Outcome> {
             Ok(())
         },
         || {
-            if unsafe { IsWindow(hwnd) == 0 } {
+            if is_window_closed(hwnd) {
                 true
             } else {
                 snapshot_window(hwnd).ok().as_ref() != Some(expected)
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimize_to_tray_and_cloaked_uwp_windows_count_as_closed() {
+        // Destroyed window -> closed
+        assert!(window_state_is_closed(false, false, false));
+        assert!(window_state_is_closed(false, true, false));
+        // Minimize-to-tray app hides HWND (IsWindow != 0, IsWindowVisible == 0) -> closed
+        assert!(window_state_is_closed(true, false, false));
+        // Cloaked UWP app (DWMWA_CLOAKED != 0) -> closed
+        assert!(window_state_is_closed(true, true, true));
+        // Visible, uncloaked live window -> still open
+        assert!(!window_state_is_closed(true, true, false));
+    }
 }

@@ -414,10 +414,10 @@ impl LocalModelConfig {
         match &self.source {
             ModelSource::GgufFile { path: gguf_path, sha256 } => {
                 validate_gguf_path(gguf_path)?;
-                if let Some(digest) = sha256 {
-                    if !is_valid_sha256_hex(digest) {
-                        return Err("Pinned GGUF sha256 must be 64 lowercase hex characters.".into());
-                    }
+                if let Some(digest) = sha256
+                    && !is_valid_sha256_hex(digest)
+                {
+                    return Err("Pinned GGUF sha256 must be 64 lowercase hex characters.".into());
                 }
             }
             ModelSource::OpenAiServer {
@@ -864,10 +864,10 @@ impl LocalModelRegistry {
         role: ModelRole,
         choice: ActiveModelChoice,
     ) -> Result<SelectionChange> {
-        if let ActiveModelChoice::Custom(ref id) = choice {
-            if !self.models.contains_key(id) {
-                return Err(format!("Cannot select unknown custom model '{id}'.").into());
-            }
+        if let ActiveModelChoice::Custom(ref id) = choice
+            && !self.models.contains_key(id)
+        {
+            return Err(format!("Cannot select unknown custom model '{id}'.").into());
         }
         let previous_chat = self.chat.clone();
         let previous_agent = self.agent.clone();
@@ -990,12 +990,11 @@ impl LocalModelRegistry {
         }
         // 3. 1-based spoken number index into deterministic list order
         let ordinal_word = query.strip_prefix("number ").unwrap_or(&query);
-        if let Some(n) = number(ordinal_word).and_then(|v| usize::try_from(v).ok()) {
-            if n >= 1 {
-                if let Some(found) = self.models.values().nth(n - 1) {
-                    return SpokenModelMatch::Exact(found);
-                }
-            }
+        if let Some(n) = number(ordinal_word).and_then(|v| usize::try_from(v).ok())
+            && n >= 1
+            && let Some(found) = self.models.values().nth(n - 1)
+        {
+            return SpokenModelMatch::Exact(found);
         }
         // 4. Compact alphanumeric substring match across ID, label, model_id, server name, tags
         let compact_query = compact_spoken(&query);
@@ -1083,13 +1082,13 @@ impl LocalModelRegistry {
             }
         }
         for (role_name, choice) in [("chat", &doc.active.chat), ("agent", &doc.active.agent)] {
-            if let ActiveModelChoice::Custom(id) = choice {
-                if !models.contains_key(id) {
-                    return Err(format!(
-                        "Active {role_name} model '{id}' is not defined in the imported configuration."
-                    )
-                    .into());
-                }
+            if let ActiveModelChoice::Custom(id) = choice
+                && !models.contains_key(id)
+            {
+                return Err(format!(
+                    "Active {role_name} model '{id}' is not defined in the imported configuration."
+                )
+                .into());
             }
         }
         Ok(Self {
@@ -1251,10 +1250,10 @@ impl LocalModelRegistry {
             ConfigFormat::Toml => self.export_toml()?,
             ConfigFormat::Json => self.export_json()?,
         };
-        if let Some(parent) = file_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = file_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
         atomic_write(file_path, content.as_bytes())
     }
@@ -1396,7 +1395,8 @@ fn validate_gguf_path(gguf_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Validate an OpenAI-compatible server base URL (`http://` or `https://`, no userinfo/secrets).
+/// Validate an OpenAI-compatible server base URL (`https://`, or loopback-only `http://`,
+/// with no userinfo or credentials).
 pub fn validate_server_base_url(raw: &str) -> Result<()> {
     if raw.is_empty() || raw.len() > 1024 || raw.chars().any(char::is_control) {
         return Err("Server base URL is empty, too long, or contains control characters.".into());
@@ -1414,6 +1414,12 @@ pub fn validate_server_base_url(raw: &str) -> Result<()> {
         .ok_or("Server base URL must specify a host.")?;
     if authority.is_empty() || authority.contains('@') {
         return Err("Server base URL must not contain embedded user credentials.".into());
+    }
+    if scheme.eq_ignore_ascii_case("http") && !is_loopback_base_url(raw) {
+        return Err(
+            "Plaintext http:// server URLs are only permitted on loopback (localhost, 127.0.0.1, or [::1]). Use https:// for remote hosts."
+                .into(),
+        );
     }
     Ok(())
 }

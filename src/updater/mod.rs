@@ -40,6 +40,7 @@ use std::{
 };
 
 const PLAN_FILENAME: &str = "plan.json";
+const POLICY_FILENAME: &str = "policy.json";
 
 /// Injectable transport boundary for fetching manifests and downloading update
 /// artifacts. Production builds stay strictly offline unless opted-in; tests
@@ -114,7 +115,7 @@ pub enum CheckOutcome {
     OfflineSkipped,
     /// Manifest fetched (or supplied offline), strictly validated, and compared against the running build.
     Checked {
-        manifest: ReleaseManifest,
+        manifest: Box<ReleaseManifest>,
         comparison: UpdateComparison,
     },
 }
@@ -214,18 +215,26 @@ pub struct RollbackReceipt {
 pub struct Updater {
     installed: InstalledVersion,
     staging_root: PathBuf,
+    target_path: Option<PathBuf>,
     policy: UpdatePolicy,
     latest_manifest: Option<ReleaseManifest>,
     staged: Option<StagedUpdate>,
 }
 
 impl Updater {
-    /// Create a new updater pinned to `installed` and `staging_root` with offline-first defaults.
+    /// Create a new updater pinned to `installed` and `staging_root`.
+    /// Loads persisted policy from `<staging_root>/policy.json` if present,
+    /// otherwise uses strictly offline-first defaults.
     pub fn new(installed: InstalledVersion, staging_root: PathBuf) -> Self {
+        let policy = load_policy_from_dir(&staging_root)
+            .ok()
+            .flatten()
+            .unwrap_or_else(UpdatePolicy::offline_default);
         Self {
             installed,
             staging_root,
-            policy: UpdatePolicy::offline_default(),
+            target_path: None,
+            policy,
             latest_manifest: None,
             staged: None,
         }
@@ -234,6 +243,17 @@ impl Updater {
     /// Create an updater bound to the currently compiled BurnOS binary identity.
     pub fn for_current_build(staging_root: PathBuf) -> Self {
         Self::new(InstalledVersion::current(), staging_root)
+    }
+
+    /// Configure an explicit binary target path for [`Self::install_staged_update`].
+    pub fn with_target_path(mut self, target_path: PathBuf) -> Self {
+        self.target_path = Some(target_path);
+        self
+    }
+
+    /// Update the binary target path used by [`Self::install_staged_update`].
+    pub fn set_target_path(&mut self, target_path: PathBuf) {
+        self.target_path = Some(target_path);
     }
 
     pub fn installed(&self) -> &InstalledVersion {
@@ -252,6 +272,24 @@ impl Updater {
         &mut self.policy
     }
 
+    /// Load the persisted [`UpdatePolicy`] from `<staging_root>/policy.json`, if present.
+    pub fn load_policy(&self) -> Result<Option<UpdatePolicy>> {
+        load_policy_from_dir(&self.staging_root)
+    }
+
+    /// Atomically persist the active [`UpdatePolicy`] to `<staging_root>/policy.json`.
+    pub fn save_policy(&self) -> Result<()> {
+        if let Some(url) = &self.policy.manifest_url {
+            validate_https_url(url)?;
+        }
+        fs::create_dir_all(&self.staging_root)?;
+        let policy_file = self.staging_root.join(POLICY_FILENAME);
+        ensure_not_symlink(&policy_file)?;
+        let bytes = serde_json::to_vec_pretty(&self.policy)
+            .map_err(|err| format!("Failed to serialize update policy: {err}"))?;
+        atomic_write(&policy_file, &bytes)
+    }
+
     pub fn latest_manifest(&self) -> Option<&ReleaseManifest> {
         self.latest_manifest.as_ref()
     }
@@ -260,15 +298,17 @@ impl Updater {
         self.staged.as_ref()
     }
 
-    /// Opt in or out of network update checks. Disabling also disables `auto_check`.
+    /// Opt in or out of network update checks and persist the policy.
+    /// Disabling also disables `auto_check`.
     pub fn set_network_opt_in(&mut self, enabled: bool) {
         self.policy.network_opt_in = enabled;
         if !enabled {
             self.policy.auto_check = false;
         }
+        let _ = self.save_policy();
     }
 
-    /// Enable or disable background automatic checks (requires `network_opt_in` to take effect).
+    /// Enable or disable background automatic checks and persist the policy.
     pub fn set_auto_check(&mut self, enabled: bool) {
         if enabled {
             self.policy.network_opt_in = true;
@@ -276,10 +316,12 @@ impl Updater {
         } else {
             self.policy.auto_check = false;
         }
+        let _ = self.save_policy();
     }
 
     pub fn set_channel(&mut self, channel: ReleaseChannel) {
         self.policy.channel = channel;
+        let _ = self.save_policy();
     }
 
     /// Background check entry point. Strictly a no-op returning [`CheckOutcome::OfflineSkipped`]
@@ -291,13 +333,11 @@ impl Updater {
         self.fetch_and_compare(transport)
     }
 
-    /// Policy-gated update check. Refuses without invoking `transport` if `network_opt_in` is false.
+    /// Policy-gated update check. Returns [`CheckOutcome::OfflineSkipped`] without
+    /// invoking `transport` when `network_opt_in` is false.
     pub fn check_now(&mut self, transport: &dyn UpdateTransport) -> Result<CheckOutcome> {
         if !self.policy.network_opt_in {
-            return Err(
-                "Update checks are offline by default. Opt in to updates or invoke an explicit check."
-                    .into(),
-            );
+            return Ok(CheckOutcome::OfflineSkipped);
         }
         self.fetch_and_compare(transport)
     }
@@ -314,7 +354,7 @@ impl Updater {
         let comparison = manifest.compare_against(&self.installed, self.policy.channel)?;
         self.latest_manifest = Some(manifest.clone());
         Ok(CheckOutcome::Checked {
-            manifest,
+            manifest: Box::new(manifest),
             comparison,
         })
     }
@@ -611,6 +651,34 @@ impl Updater {
         })
     }
 
+    /// Prepare and execute an atomic swap for the currently staged update into
+    /// `target_path`, clearing the staged handle once swapped.
+    pub fn install_staged_update_at(&mut self, target_path: &Path) -> Result<SwapReceipt> {
+        let staged = self
+            .staged
+            .clone()
+            .ok_or("No update is staged yet. Check for or stage an update first.")?;
+        let mut plan = self.prepare_swap_plan(&staged, target_path)?;
+        let receipt = self.apply_swap(&mut plan)?;
+        self.staged = None;
+        Ok(receipt)
+    }
+
+    /// Prepare and execute an atomic swap for the currently staged update into
+    /// the configured target path (or the running executable path if none was
+    /// explicitly set via [`Self::with_target_path`]).
+    pub fn install_staged_update(&mut self) -> Result<SwapReceipt> {
+        if self.staged.is_none() {
+            return Err("No update is staged yet. Check for or stage an update first.".into());
+        }
+        let target_path = match &self.target_path {
+            Some(path) => path.clone(),
+            None => std::env::current_exe()
+                .map_err(|err| format!("Unable to locate current BurnOS executable: {err}"))?,
+        };
+        self.install_staged_update_at(&target_path)
+    }
+
     /// Explicitly roll back a swapped (or interrupted BackedUp) plan to the verified backup file.
     pub fn rollback(&mut self, plan: &mut SwapPlan) -> Result<RollbackReceipt> {
         if !matches!(plan.state, SwapState::Swapped | SwapState::BackedUp) {
@@ -738,6 +806,24 @@ impl Updater {
             }
         }
     }
+}
+
+fn load_policy_from_dir(staging_root: &Path) -> Result<Option<UpdatePolicy>> {
+    let policy_file = staging_root.join(POLICY_FILENAME);
+    if !policy_file.exists() {
+        return Ok(None);
+    }
+    let meta = fs::symlink_metadata(&policy_file)?;
+    if meta.is_symlink() || !meta.is_file() {
+        return Err("Persisted update policy must be a regular non-symlink file.".into());
+    }
+    let raw = fs::read(&policy_file)?;
+    let policy: UpdatePolicy = serde_json::from_slice(&raw)
+        .map_err(|err| format!("Invalid persisted update policy JSON: {err}"))?;
+    if let Some(url) = &policy.manifest_url {
+        validate_https_url(url)?;
+    }
+    Ok(Some(policy))
 }
 
 fn ensure_not_symlink(target: &Path) -> Result<()> {
@@ -1030,10 +1116,9 @@ fn parse_update_command(clean: &str) -> Option<UpdateVoiceCommand> {
             clean
                 .contains("update channel")
                 .then_some(rest.strip_prefix("the ").unwrap_or(rest))
-        }) {
-            if let Some(channel) = ReleaseChannel::parse(ch_str) {
-                return Some(UpdateVoiceCommand::SetChannel { channel });
-            }
+        }) && let Some(channel) = ReleaseChannel::parse(ch_str)
+        {
+            return Some(UpdateVoiceCommand::SetChannel { channel });
         }
     }
 
@@ -1303,29 +1388,92 @@ fn parse_add_gguf(clean: &str, raw_original: &str) -> Option<LocalModelVoiceComm
     })
 }
 
+fn infer_server_kind_from_url(base_url: Option<&str>, fallback: LocalServerKind) -> LocalServerKind {
+    if fallback != LocalServerKind::CustomOpenAi {
+        return fallback;
+    }
+    let Some(url) = base_url else {
+        return fallback;
+    };
+    let Ok(uri) = iri_string::types::UriAbsoluteStr::new(url) else {
+        return fallback;
+    };
+    let Some(authority) = uri.authority_str() else {
+        return fallback;
+    };
+    let port_str = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once("]:").map(|(_, p)| p)
+    } else {
+        authority.rsplit_once(':').map(|(_, p)| p)
+    };
+    match port_str {
+        Some("11434") => LocalServerKind::Ollama,
+        Some("8080") => LocalServerKind::LlamaCpp,
+        Some("1234") => LocalServerKind::LmStudio,
+        Some("8000") => LocalServerKind::Vllm,
+        _ => fallback,
+    }
+}
+
 fn parse_add_server(clean: &str, raw_original: &str) -> Option<LocalModelVoiceCommand> {
     let verbs = ["add ", "register ", "connect ", "configure ", "set up "];
     let verb = verbs.iter().copied().find(|v| clean.starts_with(v))?;
     let after_verb = clean.strip_prefix(verb)?;
 
     let server_prefixes = [
+        ("an ollama model called ", LocalServerKind::Ollama),
+        ("ollama model called ", LocalServerKind::Ollama),
+        ("an ollama model ", LocalServerKind::Ollama),
         ("ollama model ", LocalServerKind::Ollama),
         ("ollama ", LocalServerKind::Ollama),
+        ("a llama.cpp model called ", LocalServerKind::LlamaCpp),
+        ("llama.cpp model called ", LocalServerKind::LlamaCpp),
         ("llama.cpp model ", LocalServerKind::LlamaCpp),
+        ("a llama cpp model called ", LocalServerKind::LlamaCpp),
+        ("llama cpp model called ", LocalServerKind::LlamaCpp),
         ("llama cpp model ", LocalServerKind::LlamaCpp),
+        ("llamacpp model called ", LocalServerKind::LlamaCpp),
         ("llamacpp model ", LocalServerKind::LlamaCpp),
+        ("llama-cpp model called ", LocalServerKind::LlamaCpp),
         ("llama-cpp model ", LocalServerKind::LlamaCpp),
+        ("an lm studio model called ", LocalServerKind::LmStudio),
+        ("lm studio model called ", LocalServerKind::LmStudio),
         ("lm studio model ", LocalServerKind::LmStudio),
+        ("lmstudio model called ", LocalServerKind::LmStudio),
         ("lmstudio model ", LocalServerKind::LmStudio),
+        ("lm-studio model called ", LocalServerKind::LmStudio),
         ("lm-studio model ", LocalServerKind::LmStudio),
+        ("a vllm model called ", LocalServerKind::Vllm),
+        ("vllm model called ", LocalServerKind::Vllm),
         ("vllm model ", LocalServerKind::Vllm),
+        ("v l l m model called ", LocalServerKind::Vllm),
         ("v l l m model ", LocalServerKind::Vllm),
+        ("a custom server model called ", LocalServerKind::CustomOpenAi),
+        ("custom server model called ", LocalServerKind::CustomOpenAi),
         ("custom server model ", LocalServerKind::CustomOpenAi),
+        ("a local server model called ", LocalServerKind::CustomOpenAi),
+        ("local server model called ", LocalServerKind::CustomOpenAi),
         ("local server model ", LocalServerKind::CustomOpenAi),
+        (
+            "an openai compatible model called ",
+            LocalServerKind::CustomOpenAi,
+        ),
+        (
+            "openai compatible model called ",
+            LocalServerKind::CustomOpenAi,
+        ),
         ("openai compatible model ", LocalServerKind::CustomOpenAi),
+        ("a local model called ", LocalServerKind::CustomOpenAi),
+        ("local model called ", LocalServerKind::CustomOpenAi),
+        ("a local model ", LocalServerKind::CustomOpenAi),
+        ("local model ", LocalServerKind::CustomOpenAi),
+        ("a custom model called ", LocalServerKind::CustomOpenAi),
+        ("custom model called ", LocalServerKind::CustomOpenAi),
+        ("a custom model ", LocalServerKind::CustomOpenAi),
+        ("custom model ", LocalServerKind::CustomOpenAi),
     ];
 
-    let (server_prefix, server) = server_prefixes
+    let (server_prefix, raw_server) = server_prefixes
         .iter()
         .copied()
         .find(|(p, _)| after_verb.starts_with(p))?;
@@ -1353,6 +1501,7 @@ fn parse_add_server(clean: &str, raw_original: &str) -> Option<LocalModelVoiceCo
     if model_id.is_empty() {
         return None;
     }
+    let server = infer_server_kind_from_url(base_url.as_deref(), raw_server);
     Some(LocalModelVoiceCommand::AddServerModel {
         server,
         model_id: model_id.to_owned(),

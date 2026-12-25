@@ -64,7 +64,11 @@ impl<P: AxProvider, C: AxClock> Native<P, C> {
         for n in v.items {
             let s = n.state;
             let wanted = if fields {
-                s.editable && matches!(s.role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox")
+                s.editable
+                    && matches!(
+                        s.role.as_str(),
+                        "AXTextField" | "AXSearchField" | "AXTextArea" | "AXComboBox"
+                    )
             } else {
                 s.enabled != Some(false)
                     && matches!(
@@ -308,6 +312,11 @@ impl<P: AxProvider, C: AxClock> Backend for Native<P, C> {
                             "down" => 125,
                             "up" => 126,
                             "backspace" => 51,
+                            "delete" => 117,
+                            "home" => 115,
+                            "end" => 119,
+                            "page up" => 116,
+                            "page down" => 121,
                             _ => return Err("Unknown key".into()),
                         },
                         0,
@@ -337,5 +346,210 @@ impl<P: AxProvider, C: AxClock> Backend for Native<P, C> {
                 Ok("Sent keyboard shortcut.".into())
             }
         }
+    }
+
+    fn press_key_chord(
+        &mut self,
+        chord: &crate::desktop::deep_use::KeyChord,
+    ) -> std::result::Result<(), String> {
+        let target = self.focus().map_err(|e| e.to_string())?;
+        if target.secure {
+            return Err("Protected field. No input sent.".into());
+        }
+        let event = chord
+            .macos_cg_event()
+            .ok_or_else(|| format!("Unsupported key chord: {}", chord.display_label()))?;
+        self.provider()
+            .post_key(target.pid, event.keycode, event.flags)
+            .map_err(|s| E::read("keyboard", s).to_string())?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::deep_use::{self, Platform};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Default)]
+    struct MockProvider {
+        secure: bool,
+        posted_keys: Rc<RefCell<Vec<(i32, u16, u64)>>>,
+    }
+
+    impl AxProvider for MockProvider {
+        type Element = u32;
+        fn is_trusted(&self) -> bool {
+            true
+        }
+        fn own_pid(&self) -> i32 {
+            1
+        }
+        fn system_wide(&self) -> std::result::Result<Self::Element, AxStatus> {
+            Ok(0)
+        }
+        fn application(&self, _pid: i32) -> std::result::Result<Self::Element, AxStatus> {
+            Ok(1)
+        }
+        fn pid(&self, _element: &Self::Element) -> std::result::Result<i32, AxStatus> {
+            Ok(42)
+        }
+        fn set_messaging_timeout(
+            &self,
+            _element: &Self::Element,
+            _timeout: Duration,
+        ) -> std::result::Result<(), AxStatus> {
+            Ok(())
+        }
+        fn copy_attribute(
+            &self,
+            element: &Self::Element,
+            attr: AxAttr,
+        ) -> std::result::Result<AxAttrValue<Self::Element>, AxStatus> {
+            match (*element, attr) {
+                (0, AxAttr::FocusedApplication) => Ok(AxAttrValue::Element(1)),
+                (1, AxAttr::FocusedWindow) => Ok(AxAttrValue::Element(2)),
+                (1, AxAttr::FocusedUiElement) => Ok(AxAttrValue::Element(3)),
+                (1, AxAttr::Title) => Ok(AxAttrValue::String("Browser".into())),
+                (2, AxAttr::Role) => Ok(AxAttrValue::String("AXWindow".into())),
+                (2, AxAttr::Title) => Ok(AxAttrValue::String("Browser".into())),
+                (2, AxAttr::Children) => Ok(AxAttrValue::Elements(vec![3])),
+                (2, AxAttr::Enabled) => Ok(AxAttrValue::Bool(true)),
+                (3, AxAttr::Role) => Ok(AxAttrValue::String(
+                    if self.secure {
+                        "AXSecureTextField"
+                    } else {
+                        "AXSearchField"
+                    }
+                    .into(),
+                )),
+                (3, AxAttr::Window) => Ok(AxAttrValue::Element(2)),
+                (3, AxAttr::Parent) => Ok(AxAttrValue::Element(2)),
+                (3, AxAttr::PlaceholderValue) => {
+                    Ok(AxAttrValue::String("Smart Search Field".into()))
+                }
+                (3, AxAttr::Enabled) => Ok(AxAttrValue::Bool(true)),
+                (3, AxAttr::SelectedTextRange) => {
+                    Ok(AxAttrValue::RawRange {
+                        location: 0,
+                        length: 0,
+                    })
+                }
+                _ => Err(AxStatus::AttributeUnsupported),
+            }
+        }
+        fn is_attribute_settable(
+            &self,
+            element: &Self::Element,
+            attr: AxAttr,
+        ) -> std::result::Result<bool, AxStatus> {
+            Ok(*element == 3 && matches!(attr, AxAttr::Focused | AxAttr::SelectedText))
+        }
+        fn set_attribute(
+            &self,
+            _element: &Self::Element,
+            _attr: AxAttr,
+            _value: AxWriteValue,
+        ) -> std::result::Result<(), AxStatus> {
+            Ok(())
+        }
+        fn copy_action_names(
+            &self,
+            _element: &Self::Element,
+        ) -> std::result::Result<Vec<String>, AxStatus> {
+            Ok(vec![])
+        }
+        fn perform_action(
+            &self,
+            _element: &Self::Element,
+            _action: &str,
+        ) -> std::result::Result<(), AxStatus> {
+            Ok(())
+        }
+        fn element_at_position(
+            &self,
+            _root: &Self::Element,
+            _x: f32,
+            _y: f32,
+        ) -> std::result::Result<Self::Element, AxStatus> {
+            Ok(3)
+        }
+        fn post_scroll(&self, _pid: i32, _delta: i32) -> std::result::Result<(), AxStatus> {
+            Ok(())
+        }
+        fn post_key(
+            &self,
+            pid: i32,
+            key_code: u16,
+            flags: u64,
+        ) -> std::result::Result<(), AxStatus> {
+            self.posted_keys.borrow_mut().push((pid, key_code, flags));
+            Ok(())
+        }
+        fn post_mouse_click(
+            &self,
+            _pid: i32,
+            _x: i32,
+            _y: i32,
+            _button: crate::desktop::Button,
+        ) -> std::result::Result<(), AxStatus> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ax_backend_exposes_search_field_dispatches_extended_keys_and_key_chords() -> Result<()> {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut backend = Native::with_provider_and_clock(
+            MockProvider {
+                secure: false,
+                posted_keys: Rc::clone(&log),
+            },
+            SystemClock::default(),
+        );
+        let target = backend.focus()?;
+        assert!(!target.secure);
+        let fields = backend.fields(&target)?;
+        assert_eq!(fields, vec!["Smart Search Field"]);
+
+        // Test newly supported bare keys via Desktop propose + perform and verify exact keycodes.
+        let mut desktop = crate::desktop::Desktop::new(backend, false);
+        for (key, expected_code) in [
+            ("delete", 117u16),
+            ("home", 115),
+            ("end", 119),
+            ("page up", 116),
+            ("page down", 121),
+        ] {
+            let prop = desktop.propose(Command::Press(key.into()))?;
+            assert_eq!(desktop.perform(&prop)?, "Sent keyboard shortcut.");
+            assert_eq!(log.borrow().last().copied(), Some((42, expected_code, 0)));
+        }
+
+        // Test Backend::press_key_chord with multi-modifier Cmd+Shift+P and protected block.
+        let mut backend2 = Native::with_provider_and_clock(
+            MockProvider::default(),
+            SystemClock::default(),
+        );
+        let chord = deep_use::parse_key_chord("press command shift p", Platform::MacOs)
+            .expect("valid chord");
+        backend2.press_key_chord(&chord).unwrap();
+        assert_eq!(
+            *backend2.provider().posted_keys.borrow(),
+            vec![(42, 35, (1 << 20) | (1 << 17))]
+        );
+
+        let mut secure_backend = Native::with_provider_and_clock(
+            MockProvider {
+                secure: true,
+                posted_keys: Rc::new(RefCell::new(Vec::new())),
+            },
+            SystemClock::default(),
+        );
+        assert!(secure_backend.press_key_chord(&chord).is_err());
+        assert!(secure_backend.provider().posted_keys.borrow().is_empty());
+        Ok(())
     }
 }

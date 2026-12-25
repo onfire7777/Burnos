@@ -374,7 +374,7 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
 fn editor(role: &str) -> bool {
     matches!(
         role,
-        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXWebArea"
+        "AXTextField" | "AXSearchField" | "AXTextArea" | "AXComboBox" | "AXWebArea"
     )
 }
 impl ElementState {
@@ -703,7 +703,12 @@ impl<P: AxProvider, C: AxClock> MacAxAdapter<P, C> {
             )?;
             if !matches!(
                 state.role.as_str(),
-                "AXTextField" | "AXTextArea" | "AXComboBox" | "AXStaticText" | "AXImage"
+                "AXTextField"
+                    | "AXSearchField"
+                    | "AXTextArea"
+                    | "AXComboBox"
+                    | "AXStaticText"
+                    | "AXImage"
             ) && reason != Some(TruncationReason::MaxNodes)
             {
                 pending = Some((node.clone(), state.role.clone(), Some(id), depth));

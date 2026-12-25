@@ -286,6 +286,35 @@ fn lookup_running(pid: i32) -> Option<Retained<AnyObject>> {
     }
 }
 
+fn process_exited(pid: i32) -> bool {
+    if pid <= 1 {
+        return true;
+    }
+    // SAFETY: Signal 0 performs a kernel existence/permission probe without
+    // delivering any signal to the target process.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+fn app_gone(expected: &Running, retained: &AnyObject) -> bool {
+    if process_exited(expected.pid) {
+        return true;
+    }
+    // SAFETY: Read-only check on the retained NSRunningApplication followed by
+    // a fresh PID lookup inside an autoreleasepool so polling on a worker thread
+    // without a CFRunLoop observes live termination and PID reuse immediately.
+    let ended: Bool = unsafe { msg_send![retained, isTerminated] };
+    if ended.as_bool() {
+        return true;
+    }
+    autoreleasepool(|_| {
+        lookup_running(expected.pid)
+            .and_then(|fresh| snapshot(&fresh).ok())
+            .as_ref()
+            != Some(expected)
+    })
+}
+
 fn close(expected: &Running, stop: &AtomicBool) -> Result<Outcome> {
     let Some(app) = lookup_running(expected.pid) else {
         return Err(format!("{} is already closed.", expected.label).into());
@@ -306,10 +335,7 @@ fn close(expected: &Running, stop: &AtomicBool) -> Result<Outcome> {
             }
             Ok(())
         },
-        || {
-            let ended: Bool = unsafe { msg_send![&*app, isTerminated] };
-            ended.as_bool()
-        },
+        || app_gone(expected, &app),
     )
 }
 
@@ -386,5 +412,18 @@ fn catalog_discovers_depth_two_vendor_apps_and_rejects_symlinks() -> Result<()> 
     assert!(!labels.contains(&"TooDeep"), "{labels:?}");
     assert!(!labels.contains(&"Linked"), "{labels:?}");
     fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn process_exited_detects_terminated_child_without_runloop() -> Result<()> {
+    assert!(process_exited(0));
+    assert!(process_exited(-1));
+    assert!(!process_exited(std::process::id() as i32));
+    let mut child = std::process::Command::new("/usr/bin/true").spawn()?;
+    let pid = child.id() as i32;
+    let status = child.wait()?;
+    assert!(status.success());
+    assert!(process_exited(pid));
     Ok(())
 }

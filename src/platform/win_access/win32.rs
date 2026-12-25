@@ -302,6 +302,11 @@ impl Foreground {
             "down" => VK_DOWN,
             "space" => VK_SPACE,
             "backspace" => VK_BACK,
+            "delete" => VK_DELETE,
+            "home" => VK_HOME,
+            "end" => VK_END,
+            "page up" => VK_PRIOR,
+            "page down" => VK_NEXT,
             _ => return Err("Unknown key.".into()),
         };
         // SAFETY: only a fixed virtual key, no arbitrary key sequences.
@@ -329,6 +334,63 @@ impl Foreground {
             }
         }
         Ok("Sent the key to the focused control.".into())
+    }
+
+    pub fn press_key_chord(
+        &self,
+        chord: &crate::desktop::deep_use::KeyChord,
+        ticket: &Ticket,
+    ) -> Result<()> {
+        let ev = chord
+            .windows_vk()
+            .ok_or_else(|| format!("Unsupported key chord: {}", chord.display_label()))?;
+        let make_input = |vk: u16, key_up: bool| -> INPUT {
+            // SAFETY: MapVirtualKeyW is a read-only layout lookup for a VK code.
+            let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+            let mut flags = if key_up { KEYEVENTF_KEYUP } else { 0 };
+            if scan >> 8 == 0xe0 {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: (scan & 0xff) as u16,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }
+        };
+        let mut inputs = Vec::with_capacity(ev.modifier_vks.len() * 2 + 2);
+        for &m_vk in &ev.modifier_vks {
+            inputs.push(make_input(m_vk, false));
+        }
+        inputs.push(make_input(ev.vk, false));
+        inputs.push(make_input(ev.vk, true));
+        for &m_vk in ev.modifier_vks.iter().rev() {
+            inputs.push(make_input(m_vk, true));
+        }
+        self.check()?;
+        if !ticket.start() {
+            return Err(CHANGED.into());
+        }
+        // SAFETY: `inputs` is a contiguous slice of initialized `INPUT` structs
+        // pairing every modifier/key down with its matching key up in one atomic
+        // `SendInput` batch after foreground, protected-field, and ticket checks.
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            )
+        };
+        if sent as usize != inputs.len() {
+            return Err(UNKNOWN.into());
+        }
+        Ok(())
     }
 
     pub fn wheel(

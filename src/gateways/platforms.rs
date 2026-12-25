@@ -18,7 +18,9 @@ use std::fmt;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 /// HTTP verb supported by messaging gateway adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +74,28 @@ impl GatewayHttpRequest {
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(name.into(), value.into());
         self
+    }
+
+    /// Validate that no header name or value contains CR, LF, or NUL bytes
+    /// (preventing HTTP header injection on WinHTTP and NSURLSession).
+    pub fn validate_headers(&self) -> Result<(), GatewayTransportError> {
+        for (name, value) in &self.headers {
+            if name.is_empty()
+                || name.bytes().any(|b| {
+                    matches!(b, b'\r' | b'\n' | 0 | b':' | b' ' | b'\t') || b < 0x20 || b == 0x7f
+                })
+            {
+                return Err(GatewayTransportError::Protocol {
+                    message: "Invalid HTTP header name.".into(),
+                });
+            }
+            if value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
+                return Err(GatewayTransportError::Protocol {
+                    message: "Invalid HTTP header value.".into(),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// URL with any Telegram bot token or webhook token segment scrubbed for logs.
@@ -215,6 +239,7 @@ impl GatewayTransport for HttpTransportBridge {
         if cancel.load(Ordering::Acquire) {
             return Err(GatewayTransportError::Cancelled);
         }
+        request.validate_headers()?;
         let method = match request.method {
             GatewayHttpMethod::Get => HttpMethod::Get,
             GatewayHttpMethod::Post => HttpMethod::Post,
@@ -563,7 +588,7 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
     let bytes = hex.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).ok()?;
         out.push(u8::from_str_radix(s, 16).ok()?);
     }
@@ -1555,6 +1580,7 @@ impl GatewayTransport for NativeHttpsTransport {
         if cancel.load(Ordering::Acquire) {
             return Err(GatewayTransportError::Cancelled);
         }
+        request.validate_headers()?;
         let endpoint = parse_validated_endpoint(&request.url, self.loopback_allowed())?;
         if endpoint.secure {
             check_public_dns(&endpoint.host, endpoint.port)?;
@@ -1760,6 +1786,7 @@ mod mac_http {
         request: &GatewayHttpRequest,
         cancel: &Cancel,
     ) -> Result<GatewayHttpResponse, GatewayTransportError> {
+        request.validate_headers()?;
         let timeout_secs = request.timeout_secs.clamp(1, 60);
         let until = Instant::now() + Duration::from_secs(timeout_secs);
         let (tx, rx) = mpsc::channel();
@@ -1912,6 +1939,7 @@ mod win_http {
         request: &GatewayHttpRequest,
         cancel: &Cancel,
     ) -> Result<GatewayHttpResponse, GatewayTransportError> {
+        request.validate_headers()?;
         let timeout_ms = (request.timeout_secs.clamp(1, 60) as i32) * 1000;
         let max_bytes = request.max_response_bytes.clamp(1024, 4 * 1024 * 1024);
         let agent = wide("BurnOS/2");

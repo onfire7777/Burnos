@@ -2474,12 +2474,10 @@ impl DesktopPlan {
                         )));
                     }
                 }
-                Step::Scroll { amount, .. } => {
-                    if *amount <= 0 || *amount > max_scroll {
-                        return Err(PlanError::InvalidPlan(format!(
-                            "step {idx}: scroll amount {amount} outside 1..={max_scroll}"
-                        )));
-                    }
+                Step::Scroll { amount, .. } if *amount <= 0 || *amount > max_scroll => {
+                    return Err(PlanError::InvalidPlan(format!(
+                        "step {idx}: scroll amount {amount} outside 1..={max_scroll}"
+                    )));
                 }
                 _ => {}
             }
@@ -2740,7 +2738,7 @@ impl std::error::Error for PlanError {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanExecutionFailure {
     pub error: PlanError,
-    pub partial_report: PlanReport,
+    pub partial_report: Box<PlanReport>,
 }
 
 impl fmt::Display for PlanExecutionFailure {
@@ -2773,7 +2771,7 @@ pub fn execute_plan(
     if let Err(error) = plan.validate() {
         return Err(PlanExecutionFailure {
             error,
-            partial_report: report,
+            partial_report: Box::new(report),
         });
     }
 
@@ -2784,7 +2782,7 @@ pub fn execute_plan(
     let fail = |error: PlanError, report: PlanReport| {
         Err(PlanExecutionFailure {
             error,
-            partial_report: report,
+            partial_report: Box::new(report),
         })
     };
 

@@ -198,4 +198,12 @@ impl Backend for Native {
         let proposal = proposal.clone();
         self.call(move |session, ticket| session.dispatch(ticket, &proposal))
     }
+    fn press_key_chord(
+        &mut self,
+        chord: &crate::desktop::deep_use::KeyChord,
+    ) -> std::result::Result<(), String> {
+        let chord = chord.clone();
+        self.call(move |session, ticket| session.press_key_chord(ticket, &chord))
+            .map_err(|e| e.to_string())
+    }
 }

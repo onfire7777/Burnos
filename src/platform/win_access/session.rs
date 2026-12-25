@@ -678,6 +678,20 @@ impl Session {
         Ok(answer)
     }
 
+    pub fn press_key_chord(
+        &mut self,
+        ticket: &Ticket,
+        chord: &crate::desktop::deep_use::KeyChord,
+    ) -> Result<()> {
+        let b = self.probe(ticket)?;
+        if b.target.secure {
+            return Err("Protected field. No input sent.".into());
+        }
+        b.os.press_key_chord(chord, ticket)?;
+        self.clear();
+        Ok(())
+    }
+
     fn new_tab(&self, b: &Binding, ticket: &Ticket) -> Result<String> {
         if !super::win32::browser(b.os.pid) {
             return Err(CHANGED.into());

@@ -66,6 +66,11 @@ impl Command {
                         | "right"
                         | "space"
                         | "backspace"
+                        | "delete"
+                        | "home"
+                        | "end"
+                        | "page up"
+                        | "page down"
                 ) =>
             {
                 Self::Press(s[6..].into())
@@ -208,6 +213,11 @@ pub trait Backend {
         Err("This app can't verify the field for typing.".into())
     }
     fn dispatch(&mut self, proposal: &Proposal) -> Result<String>;
+    /// Dispatch a platform-normalized key chord (including multi-modifier chords)
+    /// to the active, non-protected foreground window.
+    fn press_key_chord(&mut self, _chord: &deep_use::KeyChord) -> std::result::Result<(), String> {
+        Err("Key chords are not supported by this desktop backend.".into())
+    }
 }
 pub struct Desktop {
     backend: Box<dyn Backend>,
@@ -379,6 +389,19 @@ impl Desktop {
             self.check_shortcut(op, &p.target)?;
         }
         self.backend.dispatch(p)
+    }
+    /// Dispatch a validated key chord through the active desktop backend after
+    /// enforcing preview-only and protected-field checks.
+    pub fn press_key_chord(
+        &mut self,
+        chord: &deep_use::KeyChord,
+    ) -> std::result::Result<(), String> {
+        self.invalidate_list();
+        if self.preview_only {
+            return Err("Preview only. No input sent.".into());
+        }
+        self.available().map_err(|e| e.to_string())?;
+        self.backend.press_key_chord(chord)
     }
     pub(crate) fn fill(&mut self, p: &Proposal, value: String) -> Result<String> {
         if !matches!(p.command, Command::FocusField(_))

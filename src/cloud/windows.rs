@@ -21,10 +21,12 @@ impl Drop for Handle {
 struct CancelState {
     handle: *mut c_void,
     cancelled: bool,
+    active_calls: usize,
 }
-// SAFETY: All reads, writes, and handle ownership transfers on the raw
-// WinHTTP request pointer are serialized through `CancelHandle`'s Mutex so
-// `WinHttpCloseHandle` is invoked at most once.
+// SAFETY: All reads, writes, active-call reference counts, and handle ownership
+// transfers on the raw WinHTTP request pointer are serialized through
+// `CancelHandle`'s Mutex so `WinHttpCloseHandle` is invoked at most once and
+// never while any WinHTTP API call holds or is about to pass the handle.
 unsafe impl Send for CancelState {}
 
 struct CancelHandle(Mutex<CancelState>);
@@ -34,62 +36,130 @@ impl CancelHandle {
         Arc::new(Self(Mutex::new(CancelState {
             handle: null_mut(),
             cancelled: false,
+            active_calls: 0,
         })))
     }
 
-    fn attach(self: &Arc<Self>, raw: *mut c_void) -> Result<Option<RequestHandle>> {
+    fn attach_with(
+        self: &Arc<Self>,
+        raw: *mut c_void,
+        close_fn: impl FnOnce(*mut c_void),
+    ) -> Result<Option<RequestHandle>> {
         if raw.is_null() {
             return Err(UNAVAILABLE.into());
         }
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.cancelled {
             drop(state);
-            // SAFETY: `raw` is a fresh WinHTTP request handle owned exclusively here.
-            unsafe {
-                WinHttpCloseHandle(raw);
-            }
+            close_fn(raw);
             return Ok(None);
         }
         state.handle = raw;
         Ok(Some(RequestHandle {
-            raw,
             shared: Arc::clone(self),
         }))
     }
 
-    fn close(&self) {
+    fn attach(self: &Arc<Self>, raw: *mut c_void) -> Result<Option<RequestHandle>> {
+        self.attach_with(raw, close_winhttp_handle)
+    }
+
+    fn close_with(&self, close_fn: impl FnOnce(*mut c_void)) {
         let raw = {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
             state.cancelled = true;
-            std::mem::replace(&mut state.handle, null_mut())
+            if state.active_calls == 0 {
+                std::mem::replace(&mut state.handle, null_mut())
+            } else {
+                // Defer closing until the last active WinHTTP call completes.
+                null_mut()
+            }
         };
         if !raw.is_null() {
-            // SAFETY: `raw` was transferred out of `state.handle`, so this is
-            // the sole `WinHttpCloseHandle` call for the request handle.
-            unsafe {
-                WinHttpCloseHandle(raw);
+            close_fn(raw);
+        }
+    }
+
+    fn close(&self) {
+        self.close_with(close_winhttp_handle);
+    }
+
+    fn begin_call(&self) -> Option<*mut c_void> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.cancelled || state.handle.is_null() {
+            return None;
+        }
+        state.active_calls += 1;
+        Some(state.handle)
+    }
+
+    fn end_call_with(&self, close_fn: impl FnOnce(*mut c_void)) {
+        let raw = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_calls = state.active_calls.saturating_sub(1);
+            if state.active_calls == 0 && state.cancelled {
+                std::mem::replace(&mut state.handle, null_mut())
+            } else {
+                null_mut()
             }
+        };
+        if !raw.is_null() {
+            close_fn(raw);
         }
     }
 }
 
-struct RequestHandle {
+fn close_winhttp_handle(raw: *mut c_void) {
+    // SAFETY: Caller has extracted exclusive ownership of a valid WinHTTP
+    // HINTERNET with `active_calls == 0`, so this is the sole close call.
+    unsafe {
+        WinHttpCloseHandle(raw);
+    }
+}
+
+struct ActiveCall<'a> {
     raw: *mut c_void,
+    shared: &'a CancelHandle,
+}
+
+impl Drop for ActiveCall<'_> {
+    fn drop(&mut self) {
+        self.shared.end_call_with(close_winhttp_handle);
+    }
+}
+
+struct RequestHandle {
     shared: Arc<CancelHandle>,
+}
+
+impl RequestHandle {
+    fn begin_call(&self) -> Option<ActiveCall<'_>> {
+        let raw = self.shared.begin_call()?;
+        Some(ActiveCall {
+            raw,
+            shared: &self.shared,
+        })
+    }
+
+    fn call<T>(&self, op: impl FnOnce(*mut c_void) -> T) -> Option<T> {
+        let guard = self.begin_call()?;
+        Some(op(guard.raw))
+    }
 }
 
 impl Drop for RequestHandle {
     fn drop(&mut self) {
         let raw = {
             let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::replace(&mut state.handle, null_mut())
+            if state.active_calls == 0 {
+                std::mem::replace(&mut state.handle, null_mut())
+            } else {
+                state.cancelled = true;
+                null_mut()
+            }
         };
         if !raw.is_null() {
-            // SAFETY: `raw` was still owned by `state.handle`, so this is the
-            // sole `WinHttpCloseHandle` call for the request handle.
-            unsafe {
-                WinHttpCloseHandle(raw);
-            }
+            close_winhttp_handle(raw);
         }
     }
 }
@@ -192,18 +262,28 @@ fn perform(
         else {
             return Ok(());
         };
-        check(WinHttpSetOption(
-            r.raw,
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            (&raw const disable).cast(),
-            size_of::<u32>() as u32,
-        ))?;
-        check(WinHttpSetOption(
-            r.raw,
-            WINHTTP_OPTION_DECOMPRESSION,
-            (&raw const decompression).cast(),
-            size_of::<u32>() as u32,
-        ))?;
+        let Some(ok) = r.call(|raw| {
+            WinHttpSetOption(
+                raw,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&raw const disable).cast(),
+                size_of::<u32>() as u32,
+            )
+        }) else {
+            return Ok(());
+        };
+        check(ok)?;
+        let Some(ok) = r.call(|raw| {
+            WinHttpSetOption(
+                raw,
+                WINHTTP_OPTION_DECOMPRESSION,
+                (&raw const decompression).cast(),
+                size_of::<u32>() as u32,
+            )
+        }) else {
+            return Ok(());
+        };
+        check(ok)?;
         if !sink.active() {
             return Ok(());
         }
@@ -226,49 +306,68 @@ fn perform(
                     .encode_utf16(),
             );
         }
-        let ok = WinHttpSendRequest(
-            r.raw,
-            headers.as_ptr(),
-            headers.len() as u32,
-            if post { bytes.as_ptr().cast() } else { null() },
-            len,
-            len,
-            0,
-        );
+        let sent = r.call(|raw| {
+            WinHttpSendRequest(
+                raw,
+                headers.as_ptr(),
+                headers.len() as u32,
+                if post { bytes.as_ptr().cast() } else { null() },
+                len,
+                len,
+                0,
+            )
+        });
         wipe(&mut headers);
+        let Some(ok) = sent else {
+            return Ok(());
+        };
         check(ok)?;
         if !sink.active() {
             return Ok(());
         }
-        check(WinHttpReceiveResponse(r.raw, null_mut()))?;
+        let Some(ok) = r.call(|raw| WinHttpReceiveResponse(raw, null_mut())) else {
+            return Ok(());
+        };
+        check(ok)?;
         let mut code = 0u32;
         let mut size = size_of::<u32>() as u32;
-        check(WinHttpQueryHeaders(
-            r.raw,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&raw mut code).cast(),
-            &mut size,
-            null_mut(),
-        ))?;
+        let Some(ok) = r.call(|raw| {
+            WinHttpQueryHeaders(
+                raw,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&raw mut code).cast(),
+                &mut size,
+                null_mut(),
+            )
+        }) else {
+            return Ok(());
+        };
+        check(ok)?;
         if !sink.status(code) {
             return Ok(());
         }
         if sink.page {
             let mut mime = [0u16; 256];
             let mut n = std::mem::size_of_val(&mime) as u32;
-            let content_type = if WinHttpQueryHeaders(
-                r.raw,
-                WINHTTP_QUERY_CONTENT_TYPE,
-                null(),
-                mime.as_mut_ptr().cast(),
-                &mut n,
-                null_mut(),
-            ) != 0
-            {
+            let Some((ok, last_err)) = r.call(|raw| {
+                let ok = WinHttpQueryHeaders(
+                    raw,
+                    WINHTTP_QUERY_CONTENT_TYPE,
+                    null(),
+                    mime.as_mut_ptr().cast(),
+                    &mut n,
+                    null_mut(),
+                );
+                let err = if ok == 0 { GetLastError() } else { 0 };
+                (ok, err)
+            }) else {
+                return Ok(());
+            };
+            let content_type = if ok != 0 {
                 let count = mime.iter().position(|n| *n == 0).unwrap_or(mime.len());
                 String::from_utf16_lossy(&mime[..count])
-            } else if GetLastError() == ERROR_WINHTTP_HEADER_NOT_FOUND {
+            } else if last_err == ERROR_WINHTTP_HEADER_NOT_FOUND {
                 String::new()
             } else {
                 return Err(UNAVAILABLE.into());
@@ -280,12 +379,17 @@ fn perform(
         let mut buf = [0u8; 8192];
         while sink.active() {
             let mut n = 0;
-            check(WinHttpReadData(
-                r.raw,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                &mut n,
-            ))?;
+            let Some(ok) = r.call(|raw| {
+                WinHttpReadData(
+                    raw,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut n,
+                )
+            }) else {
+                return Ok(());
+            };
+            check(ok)?;
             if n == 0 {
                 sink.finish();
                 break;
@@ -296,4 +400,96 @@ fn perform(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn cancel_handle_defers_close_until_active_call_finishes_and_never_double_closes() {
+        let closed = AtomicUsize::new(0);
+        let dummy = std::ptr::dangling_mut::<c_void>();
+        let cancel = CancelHandle::new();
+
+        // Attach handle under normal conditions.
+        let req = cancel
+            .attach_with(dummy, |_| {
+                closed.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap()
+            .expect("attached request");
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+
+        // Worker starts a WinHTTP call.
+        let ptr = cancel.begin_call().expect("active call acquires handle");
+        assert_eq!(ptr, dummy);
+
+        // Concurrent cancel while call is in flight MUST NOT close the handle yet.
+        cancel.close_with(|_| {
+            closed.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+
+        // Any subsequent call attempt sees cancellation immediately and never gets the handle.
+        assert!(cancel.begin_call().is_none());
+
+        // Ending the in-flight call triggers the single deferred close.
+        cancel.end_call_with(|p| {
+            assert_eq!(p, dummy);
+            closed.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+        // Subsequent close / RequestHandle drop never double-close.
+        cancel.close_with(|_| {
+            closed.fetch_add(1, Ordering::SeqCst);
+        });
+        drop(req);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cancel_before_attach_closes_immediately_and_cancel_between_calls_prevents_reuse() {
+        let closed = AtomicUsize::new(0);
+        let dummy = std::ptr::dangling_mut::<c_void>();
+
+        // Case 1: cancelled before attach -> attach closes handle and returns Ok(None).
+        let pre_cancelled = CancelHandle::new();
+        pre_cancelled.close_with(|_| {
+            closed.fetch_add(1, Ordering::SeqCst);
+        });
+        let attached = pre_cancelled
+            .attach_with(dummy, |p| {
+                assert_eq!(p, dummy);
+                closed.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        assert!(attached.is_none());
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+        // Case 2: cancelled between calls (active_calls == 0) -> closes immediately, next call is None.
+        let cancel = CancelHandle::new();
+        let req = cancel
+            .attach_with(dummy, |_| {
+                closed.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancel.begin_call(), Some(dummy));
+        cancel.end_call_with(|_| {
+            closed.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+
+        cancel.close_with(|p| {
+            assert_eq!(p, dummy);
+            closed.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(closed.load(Ordering::SeqCst), 2);
+        assert!(cancel.begin_call().is_none());
+        drop(req);
+        assert_eq!(closed.load(Ordering::SeqCst), 2);
+    }
 }

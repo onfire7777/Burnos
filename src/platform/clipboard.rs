@@ -129,7 +129,7 @@ mod imp {
     unsafe extern "C" {}
 
     pub(super) const MAC_TYPE_UTF8_TEXT: &str = "public.utf8-plain-text";
-    const MAC_TYPE_LEGACY_TEXT: &str = "NSStringPboardType";
+    pub(super) const MAC_TYPE_LEGACY_TEXT: &str = "NSStringPboardType";
     pub(super) const MAC_TYPE_PNG: &str = "public.png";
 
     #[derive(Default)]
@@ -193,16 +193,18 @@ mod imp {
                     }
                 }
                 if summary.has_text {
-                    let kind = NSString::from_str(MAC_TYPE_UTF8_TEXT);
-                    let data: Option<Retained<NSData>> = msg_send![pb, dataForType: &*kind];
-                    if let Some(data) = data {
-                        if data.len() > MAX_TEXT_BYTES {
-                            return Err("Clipboard text exceeds the size limit.".into());
-                        }
-                        if !data.is_empty() {
-                            let text = String::from_utf8(data.to_vec())
-                                .map_err(|_| "Clipboard text is not valid UTF-8.")?;
-                            return Ok(Snapshot::Text(text));
+                    for uti in [MAC_TYPE_UTF8_TEXT, MAC_TYPE_LEGACY_TEXT] {
+                        let kind = NSString::from_str(uti);
+                        let data: Option<Retained<NSData>> = msg_send![pb, dataForType: &*kind];
+                        if let Some(data) = data {
+                            if data.len() > MAX_TEXT_BYTES {
+                                return Err("Clipboard text exceeds the size limit.".into());
+                            }
+                            if !data.is_empty() {
+                                let text = String::from_utf8(data.to_vec())
+                                    .map_err(|_| "Clipboard text is not valid UTF-8.")?;
+                                return Ok(Snapshot::Text(text));
+                            }
                         }
                     }
                 }
@@ -659,6 +661,26 @@ mod tests {
             assert_eq!(
                 unsafe { imp::read_pasteboard(&pb.0) }.unwrap(),
                 Snapshot::Text("Hello BurnOS 🦀".into())
+            );
+        }
+
+        #[test]
+        fn macos_private_pasteboard_falls_back_to_legacy_nsstring_pboard_type() {
+            let pb = PrivatePasteboard::new();
+            autoreleasepool(|_| {
+                let legacy_type = NSString::from_str(imp::MAC_TYPE_LEGACY_TEXT);
+                let data = NSData::with_bytes(b"Legacy clipboard text");
+                // SAFETY: Valid test-private NSPasteboard with NSStringPboardType data.
+                unsafe {
+                    let _: isize = msg_send![&*pb.0, clearContents];
+                    let _: bool =
+                        msg_send![&*pb.0, setData: &*data, forType: &*legacy_type];
+                }
+            });
+            // SAFETY: `pb.0` is a valid test-private NSPasteboard.
+            assert_eq!(
+                unsafe { imp::read_pasteboard(&pb.0) }.unwrap(),
+                Snapshot::Text("Legacy clipboard text".into())
             );
         }
 

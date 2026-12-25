@@ -2051,11 +2051,10 @@ impl ContextWindow {
             + MESSAGE_OVERHEAD_TOKENS;
 
         let input_limit = self.budget.input_limit();
-        let utilization_pct = if input_limit == 0 {
-            100
-        } else {
-            ((total_input_tokens.saturating_mul(100)) / input_limit).min(100) as u8
-        };
+        let utilization_pct = total_input_tokens
+            .saturating_mul(100)
+            .checked_div(input_limit)
+            .map_or(100, |pct| pct.min(100)) as u8;
 
         TokenBreakdown {
             system_tokens,
@@ -2266,11 +2265,9 @@ impl ContextWindow {
                 report.evicted_turns += 1;
                 let _ = evicted;
             } else {
-                // Even clearing dynamic sections wasn't enough (summary header remains).
-                self.summary = CompactionSummary {
-                    epoch: self.summary.epoch,
-                    ..CompactionSummary::default()
-                };
+                // Shed all dynamic summary state (including empty-content header)
+                // so `render_with_counter` never fails when `pinned_floor <= hard`.
+                self.summary = CompactionSummary::default();
                 break;
             }
         }
@@ -3160,6 +3157,51 @@ mod tests {
         assert_eq!(cw.system_instructions(), "System core.");
         assert_eq!(cw.directives().approval_mode, ApprovalMode::ReadOnlyAuto);
         assert_eq!(cw.directives().active_app.as_deref(), Some("Calculator"));
+        Ok(())
+    }
+
+    #[test]
+    fn stage_d_clears_summary_header_so_render_succeeds_when_pinned_floor_fits_hard_limit()
+    -> Result<()> {
+        // Construct a budget where pinned_floor <= hard, but pinned_floor + summary header > hard.
+        let budget = ContextBudget {
+            label: "stage-d-tight".into(),
+            max_tokens: 1_000,
+            reserved_output_tokens: 0,
+            compaction_trigger_pct: 80,
+            compaction_target_pct: 70,
+            protected_recent_turns: 1,
+            max_memory_tokens: 128,
+            max_observation_tokens: 128,
+            max_summary_tokens: 200,
+            max_memories: 2,
+            max_observations: 2,
+        };
+        let char_counter = FnTokenCounter(str::len);
+        // Pin system prompt close enough to hard (1000) that directives + current_request +
+        // MESSAGE_OVERHEAD_TOKENS fit within 1000, while adding the ~140-byte summary header
+        // would push total_input_tokens over 1000.
+        let mut cw = ContextWindow::new("S".repeat(900), budget.clone())?;
+        let pinned_floor = cw.measure_pinned_floor(Some("hi"), &char_counter);
+        assert!(
+            pinned_floor <= budget.input_limit(),
+            "pinned_floor={pinned_floor} must fit hard={}",
+            budget.input_limit()
+        );
+        assert!(
+            pinned_floor + COMPACTED_SUMMARY_BANNER.len() > budget.input_limit(),
+            "test expects summary header to overflow hard limit if not cleared"
+        );
+
+        assert!(cw.push_dialogue(
+            "Earlier turn that must be shed under hard-limit pressure.",
+            "Earlier answer that triggers Stage D emergency fallback."
+        ));
+
+        let rendered = cw.render_with_counter(Some("hi"), &char_counter)?;
+        assert!(rendered.breakdown.total_input_tokens <= budget.input_limit());
+        assert!(cw.summary().is_empty());
+        assert!(rendered.data_preamble.is_empty());
         Ok(())
     }
 }

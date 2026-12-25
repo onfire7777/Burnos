@@ -355,6 +355,17 @@ impl Drop for Window {
     }
 }
 
+fn provider_key_edit_items() -> [(&'static str, objc2::runtime::Sel, &'static str); 5] {
+    use objc2::sel;
+    [
+        ("Undo", sel!(undo:), "z"),
+        ("Cut", sel!(cut:), "x"),
+        ("Copy", sel!(copy:), "c"),
+        ("Paste", sel!(paste:), "v"),
+        ("Select All", sel!(selectAll:), "a"),
+    ]
+}
+
 impl Window {
     /// Session-only BYOK. No speech or clipboard reads, defaults or field
     /// editor contents are passed to the profile or to the model.
@@ -363,7 +374,6 @@ impl Window {
         provider: crate::cloud::Provider,
         practice: bool,
     ) -> Result<Option<crate::cloud::Secret>> {
-        use objc2::sel;
         if objc2::MainThreadMarker::new().is_none() {
             return Err("Open the private field on the desktop.".into());
         }
@@ -402,15 +412,22 @@ impl Window {
             let _: () = msg_send![&*alert,setAccessoryView:&*field];
             let dialog: Retained<Obj> = msg_send![&*alert, window];
             let _: () = msg_send![&*dialog,setInitialFirstResponder:&*field];
-            // A menu-less accessory application needs a responder-chain
-            // action for Command-V. BurnOS never inspects the pasteboard.
+            // A menu-less accessory application needs responder-chain Edit
+            // actions for standard shortcuts. BurnOS never inspects the pasteboard.
             let prior: Option<Retained<Obj>> = msg_send![&*self.app, mainMenu];
             let menu: Retained<Obj> = msg_send![class!(NSMenu), new];
             let edit: Retained<Obj> = msg_send![class!(NSMenu), new];
             let _: () = msg_send![&*edit,setTitle:&*NSString::from_str("Edit")];
             let item: Retained<Obj> = msg_send![class!(NSMenuItem), new];
             let _: () = msg_send![&*item,setSubmenu:&*edit];
-            let _: Retained<Obj> = msg_send![&*edit,addItemWithTitle:&*NSString::from_str("Paste"), action:sel!(paste:), keyEquivalent:&*NSString::from_str("v")];
+            for (label, action, key) in provider_key_edit_items() {
+                let _: Retained<Obj> = msg_send![
+                    &*edit,
+                    addItemWithTitle:&*NSString::from_str(label),
+                    action:action,
+                    keyEquivalent:&*NSString::from_str(key)
+                ];
+            }
             let _: () = msg_send![&*menu,addItem:&*item];
             let _: () = msg_send![&*self.app,setMainMenu:&*menu];
             if self.displayed {
@@ -477,5 +494,23 @@ mod tests {
         assert!(!point_on_orb(NSPoint::new(560., 205.), drawn, 210.));
         assert!(!point_on_orb(NSPoint::new(880., 205.), drawn, 210.));
         assert!(!point_on_orb(NSPoint::new(720., 360.), drawn, 210.));
+    }
+
+    #[test]
+    fn provider_key_edit_menu_binds_standard_shortcuts() {
+        let items: Vec<(&str, String, &str)> = provider_key_edit_items()
+            .into_iter()
+            .map(|(label, action, key)| (label, action.name().to_string_lossy().into_owned(), key))
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                ("Undo", "undo:".to_string(), "z"),
+                ("Cut", "cut:".to_string(), "x"),
+                ("Copy", "copy:".to_string(), "c"),
+                ("Paste", "paste:".to_string(), "v"),
+                ("Select All", "selectAll:".to_string(), "a"),
+            ]
+        );
     }
 }

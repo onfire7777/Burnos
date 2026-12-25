@@ -9,7 +9,7 @@ use std::{collections::VecDeque, time::Duration};
 
 const OMIT_MARKER: &str = "\n... output omitted ...\n";
 const LONG_LINE_PLACEHOLDER: &str = "[long line of output omitted]";
-const REDACTED_LINE_PLACEHOLDER: &str = "[redacted sensitive line]";
+const REDACTED_LINE_PLACEHOLDER: &str = "[sensitive output hidden]";
 
 /// Returns `true` for Unicode bidirectional formatting/override controls.
 pub(crate) const fn is_bidi(c: char) -> bool {
@@ -17,6 +17,19 @@ pub(crate) const fn is_bidi(c: char) -> bool {
         c,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+const fn is_invisible(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -276,7 +289,17 @@ impl StreamBuffer {
     }
 
     fn should_redact(&mut self, line: &str) -> bool {
-        let upper = line.to_ascii_uppercase();
+        let cleaned;
+        let text = if line.chars().any(is_invisible) {
+            cleaned = line
+                .chars()
+                .filter(|&c| !is_invisible(c))
+                .collect::<String>();
+            cleaned.as_str()
+        } else {
+            line
+        };
+        let upper = text.to_ascii_uppercase();
         if upper.contains("BEGIN") && upper.contains("PRIVATE KEY-----") {
             self.in_private_key_block = true;
             return true;
@@ -290,13 +313,19 @@ impl StreamBuffer {
         if upper.contains("PRIVATE KEY-----") {
             return true;
         }
-        if upper.contains("AUTHORIZATION:") && upper.contains("BEARER ") {
+        if has_credential_header(&upper) {
             return true;
         }
-        if line.contains("://") && has_url_credentials(line) {
+        if has_bearer_or_basic(text) {
             return true;
         }
-        if has_known_token_prefix(line) {
+        if text.contains("://") && has_url_credentials(text) {
+            return true;
+        }
+        if has_known_token_or_jwt(text) {
+            return true;
+        }
+        if has_cli_secret_flag(text) {
             return true;
         }
         has_secret_assignment(&upper)
@@ -404,14 +433,25 @@ fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
 fn has_url_credentials(line: &str) -> bool {
     let mut rest = line;
     while let Some(idx) = rest.find("://") {
+        let scheme_part = &rest[..idx];
+        let scheme_start = scheme_part
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
+            .map_or(0, |p| {
+                p + scheme_part[p..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8)
+            });
+        let scheme = &scheme_part[scheme_start..];
         let after = &rest[idx + 3..];
         let authority = after
             .split(['/', '?', '#', ' ', '\t', '"', '\''])
             .next()
             .unwrap_or_default();
-        if let Some((userinfo, host)) = authority.split_once('@')
+        if !scheme.is_empty()
+            && let Some((userinfo, host)) = authority.split_once('@')
+            && !userinfo.is_empty()
             && !host.is_empty()
-            && userinfo.contains(':')
         {
             return true;
         }
@@ -420,13 +460,217 @@ fn has_url_credentials(line: &str) -> bool {
     false
 }
 
-fn has_known_token_prefix(line: &str) -> bool {
-    for token in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
-        if (token.starts_with("sk-") && token.len() >= 12)
-            || (token.starts_with("ghp_") && token.len() >= 12)
-            || (token.starts_with("gho_") && token.len() >= 12)
-            || (token.starts_with("github_pat_") && token.len() >= 16)
-            || (token.starts_with("AKIA") && token.len() >= 16)
+fn has_credential_header(upper: &str) -> bool {
+    const HEADERS: [&str; 5] = [
+        "AUTHORIZATION",
+        "PROXY-AUTHORIZATION",
+        "COOKIE",
+        "SET-COOKIE",
+        "X-API-KEY",
+    ];
+    for (idx, ch) in upper.char_indices() {
+        if ch != ':' {
+            continue;
+        }
+        let lhs = upper[..idx].trim_end();
+        let start = lhs
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            .map_or(0, |p| p + lhs[p..].chars().next().map_or(1, char::len_utf8));
+        let header = &lhs[start..];
+        if HEADERS.contains(&header) {
+            return true;
+        }
+    }
+    false
+}
+
+fn decode_basic_credentials(payload: &str) -> bool {
+    let bytes = payload.as_bytes();
+    if bytes.len() < 4 {
+        return false;
+    }
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 || (pad > 0 && !bytes.len().is_multiple_of(4)) {
+        return false;
+    }
+    let data = &bytes[..bytes.len() - pad];
+    if data.len() % 4 == 1 {
+        return false;
+    }
+    let mut out = Vec::with_capacity((data.len() * 3) / 4);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for &b in data {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return false,
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    if bits > 0 && (acc & ((1 << bits) - 1)) != 0 {
+        return false;
+    }
+    String::from_utf8(out)
+        .is_ok_and(|pair| pair.contains(':') && !pair.chars().any(char::is_control))
+}
+
+fn has_bearer_or_basic(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut i = 0;
+    while i < bytes.len() {
+        if !is_word(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_word(bytes[i]) {
+            i += 1;
+        }
+        let word = &text[start..i];
+        let is_bearer = word.eq_ignore_ascii_case("bearer");
+        let is_basic = !is_bearer && word.eq_ignore_ascii_case("basic");
+        if !is_bearer && !is_basic {
+            continue;
+        }
+        let mut j = i;
+        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if j == i {
+            continue;
+        }
+        if is_bearer {
+            let mut k = j;
+            while k < bytes.len()
+                && (bytes[k].is_ascii_alphanumeric()
+                    || matches!(bytes[k], b'_' | b'+' | b'/' | b'=' | b'-'))
+            {
+                k += 1;
+            }
+            if k - j >= 8 {
+                return true;
+            }
+        } else {
+            let mut k = j;
+            while k < bytes.len()
+                && (bytes[k].is_ascii_alphanumeric() || matches!(bytes[k], b'+' | b'/'))
+            {
+                k += 1;
+            }
+            let mut eqs = 0;
+            while k < bytes.len() && bytes[k] == b'=' && eqs < 2 {
+                k += 1;
+                eqs += 1;
+            }
+            if decode_basic_credentials(&text[j..k]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    (s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
+        .then(|| &s[prefix.len()..])
+}
+
+fn has_known_token_or_jwt(line: &str) -> bool {
+    for chunk in line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.')) {
+        let trimmed = chunk.trim_matches('.');
+        let mut parts = trimmed.split('.');
+        if let (Some(h), Some(p), Some(s), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && h.len() > 3
+            && h[..3].eq_ignore_ascii_case("eyj")
+            && p.len() > 3
+            && p[..3].eq_ignore_ascii_case("eyj")
+            && !s.is_empty()
+        {
+            return true;
+        }
+    }
+
+    for chunk in line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | ':')) {
+        if let Some((id, secret)) = chunk.split_once(':')
+            && (8..=12).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_digit())
+            && secret.len() >= 30
+            && secret
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return true;
+        }
+    }
+
+    for token in line.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-')) {
+        let matched = strip_prefix_ascii_ci(token, "sk-").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "sk_live_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "sk_test_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "rk_live_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "rk_test_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "github_pat_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "ghp_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "gho_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "ghu_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "ghs_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "ghr_").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "xoxb-").is_some_and(|t| t.len() >= 6)
+            || strip_prefix_ascii_ci(token, "xoxa-").is_some_and(|t| t.len() >= 6)
+            || strip_prefix_ascii_ci(token, "xoxp-").is_some_and(|t| t.len() >= 6)
+            || strip_prefix_ascii_ci(token, "xoxr-").is_some_and(|t| t.len() >= 6)
+            || strip_prefix_ascii_ci(token, "xoxs-").is_some_and(|t| t.len() >= 6)
+            || strip_prefix_ascii_ci(token, "glpat-").is_some_and(|t| t.len() >= 8)
+            || strip_prefix_ascii_ci(token, "akia")
+                .or_else(|| strip_prefix_ascii_ci(token, "asia"))
+                .is_some_and(|t| t.len() == 16 && t.bytes().all(|b| b.is_ascii_alphanumeric()))
+            || strip_prefix_ascii_ci(token, "aiza").is_some_and(|t| t.len() == 35);
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_cli_secret_flag(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    for (i, raw) in words.iter().enumerate() {
+        let w = raw.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']'));
+        if i + 1 < words.len()
+            && [
+                "--password",
+                "--token",
+                "--secret",
+                "--api-key",
+                "--api_key",
+                "--apikey",
+            ]
+            .iter()
+            .any(|flag| w.eq_ignore_ascii_case(flag))
+        {
+            return true;
+        }
+        if i + 2 < words.len()
+            && (w.eq_ignore_ascii_case("password") || w.eq_ignore_ascii_case("passcode"))
+            && words[i + 1].eq_ignore_ascii_case("is")
+        {
+            return true;
+        }
+        if i + 3 < words.len()
+            && w.eq_ignore_ascii_case("api")
+            && words[i + 1].eq_ignore_ascii_case("key")
+            && words[i + 2].eq_ignore_ascii_case("is")
         {
             return true;
         }
@@ -434,20 +678,75 @@ fn has_known_token_prefix(line: &str) -> bool {
     false
 }
 
+fn is_token_key(key_token: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = key_token[start..].find("TOKEN") {
+        let after = &key_token[start + rel + 5..];
+        if after.is_empty()
+            || (after.len() > 1 && matches!(after.as_bytes()[0], b'_' | b'-'))
+            || after == "VALUE"
+            || after == "ID"
+            || after.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+        start += rel + 5;
+    }
+    false
+}
+
 fn has_secret_assignment(upper: &str) -> bool {
-    const MARKERS: [&str; 6] = ["API_KEY", "APIKEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD"];
+    const MARKERS: [&str; 19] = [
+        "SECRET",
+        "API_KEY",
+        "API-KEY",
+        "APIKEY",
+        "PASSWORD",
+        "PASSWD",
+        "PWD",
+        "ACCESS_KEY",
+        "ACCESS-KEY",
+        "ACCESSKEY",
+        "PRIVATE_KEY",
+        "PRIVATE-KEY",
+        "PRIVATEKEY",
+        "CLIENT_SECRET",
+        "CLIENT-SECRET",
+        "CLIENTSECRET",
+        "SESSION_ID",
+        "SESSION-ID",
+        "SESSIONID",
+    ];
     for (idx, ch) in upper.char_indices() {
         if ch != '=' && ch != ':' {
             continue;
         }
-        let lhs = upper[..idx].trim_end();
-        let key_token = lhs
-            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
-            .next()
-            .unwrap_or_default();
         let rhs = upper[idx + 1..].trim();
-        if !rhs.is_empty() && MARKERS.iter().any(|m| key_token.contains(m)) {
+        if rhs.is_empty() {
+            continue;
+        }
+        let lhs = upper[..idx].trim_end().trim_end_matches(['"', '\'']);
+        let key_start = lhs
+            .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .map_or(0, |p| p + lhs[p..].chars().next().map_or(1, char::len_utf8));
+        let key_token = &lhs[key_start..];
+        if MARKERS.iter().any(|m| key_token.contains(m)) || is_token_key(key_token) {
             return true;
+        }
+        if key_start > 0 {
+            let before = lhs[..key_start].trim_end();
+            let prev_start = before
+                .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+                .map_or(0, |p| {
+                    p + before[p..].chars().next().map_or(1, char::len_utf8)
+                });
+            let prev_token = &before[prev_start..];
+            if matches!(
+                (prev_token, key_token),
+                ("API" | "ACCESS" | "PRIVATE", "KEY") | ("CLIENT", "SECRET") | ("SESSION", "ID")
+            ) {
+                return true;
+            }
         }
     }
     false
@@ -689,6 +988,82 @@ mod tests {
         }
         assert!(snap.stdout.text.contains("normal line"));
         assert!(snap.stdout.text.contains("done"));
+        assert!(snap.stdout.text.contains("[sensitive output hidden]"));
+    }
+
+    #[test]
+    fn redacts_extended_secret_families_without_false_positives() {
+        let mut buf = BoundedOutputBuffer::new(OutputLimits::default());
+        let d = Duration::from_millis(1);
+        let secrets = [
+            "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_123456\n",
+            "eyJexample.eyJexample.signature\n",
+            "Basic dGVzdDphYmNk\n",
+            "Basic dGVz\u{200b}dDphYmNk.\n",
+            "Cookie: session=abc123\n",
+            "Set-Cookie: sid=xyz789\n",
+            "X-API-Key: synthetic-key-value\n",
+            "Proxy-Authorization: Basic YWJjOmRlZg==\n",
+            "Bearer standalone_bearer_999\n",
+            "xoxb-1234567890-abcdef\n",
+            "Xoxs-abcdef\n",
+            "glpat-1234567890abcdef\n",
+            "sk_live_1234567890abcdef\n",
+            "rk_test_1234567890abcdef\n",
+            "AIzaSyA0123456789abcdefGHIJKLMNOPQRSTUV\n",
+            "ASIA0123456789ABCDEF\n",
+            "123456789:abcdefghijklmnopqrstuvwxyz123456789\n",
+            "https://token_only_user@example.invalid/repo\n",
+            "tool --token synthetic_cli_token\n",
+            "tool --password synthetic_cli_pass\n",
+            "tool --secret synthetic_cli_secret\n",
+            "AP\u{200b}I_\u{feff}KEY=hidden_zero_width\n",
+        ];
+        for s in secrets {
+            buf.push(OutputStream::Stdout, s.as_bytes(), d);
+        }
+        let safe = [
+            "max_tokens=128\n",
+            "input_tokens: 97, output_tokens: 6\n",
+            "Explain tokenization: give examples\n",
+            "Set up a basic configuration.\n",
+            "How does basic authentication work?\n",
+            "https://example.com/help\n",
+        ];
+        for line in safe {
+            buf.push(OutputStream::Stdout, line.as_bytes(), d);
+        }
+        buf.finish(d);
+
+        let snap = buf.snapshot();
+        assert_eq!(snap.stdout.redacted_lines, secrets.len() as u64);
+        assert!(snap.stdout.text.contains("[sensitive output hidden]"));
+        assert!(!snap.stdout.text.contains("[redacted sensitive line]"));
+        for line in safe {
+            assert!(
+                snap.stdout.text.contains(line.trim()),
+                "falsely redacted safe line: {line}"
+            );
+        }
+        for leaked in [
+            "eyJhbGciOiJIUzI1NiJ9",
+            "dGVzdDphYmNk",
+            "synthetic-key-value",
+            "standalone_bearer_999",
+            "xoxb-1234567890",
+            "glpat-1234567890",
+            "sk_live_1234567890",
+            "rk_test_1234567890",
+            "AIzaSyA0123456789",
+            "ASIA0123456789ABCDEF",
+            "token_only_user",
+            "synthetic_cli_token",
+            "synthetic_cli_pass",
+            "synthetic_cli_secret",
+            "hidden_zero_width",
+        ] {
+            assert!(!snap.stdout.text.contains(leaked), "leaked {leaked}");
+        }
     }
 
     #[test]

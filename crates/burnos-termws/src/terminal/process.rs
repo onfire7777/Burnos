@@ -80,7 +80,15 @@ impl OwnedProcess {
     }
 
     pub(super) fn close_input(&self) {
-        self.stdin.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = self.take_input();
+    }
+
+    fn take_input(&self) -> bool {
+        self.stdin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some()
     }
 
     /// One nonblocking write. The monitor keeps any unwritten suffix.
@@ -364,9 +372,11 @@ mod platform {
         pipe.read(&mut buf[..n])
     }
     pub(super) fn signal(process: &OwnedProcess, force: bool) -> io::Result<()> {
-        // No shared console: EOF is the cooperative request on Windows.
-        if !force {
-            process.close_input();
+        // No shared console: closing an open stdin pipe is the only cooperative
+        // signal on Windows. When stdin is absent or already closed (e.g.
+        // interactive_stdin == false), immediately escalate to forced teardown
+        // rather than stalling through the cooperative grace period.
+        if !force && process.take_input() {
             return Ok(());
         }
         // SAFETY: only our private job or the specific owned process handle.
@@ -420,5 +430,53 @@ mod tests {
         assert!(!outcome.success);
         assert_eq!(proc.try_exit().unwrap(), Some(outcome));
         assert!(proc.signal_forced().is_err());
+    }
+
+    #[test]
+    fn take_input_reflects_whether_interactive_stdin_is_open() {
+        use std::process::Stdio;
+        let mut null_cmd = Command::new("/bin/sleep");
+        null_cmd.arg("20").stdin(Stdio::null());
+        let null_proc = OwnedProcess::spawn(&mut null_cmd, true).unwrap();
+        assert!(!null_proc.take_input());
+        drop(null_proc);
+
+        let mut piped_cmd = Command::new("/bin/sleep");
+        piped_cmd.arg("20").stdin(Stdio::piped());
+        let piped_proc = OwnedProcess::spawn(&mut piped_cmd, true).unwrap();
+        assert!(piped_proc.take_input());
+        assert!(!piped_proc.take_input());
+        drop(piped_proc);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn cooperative_signal_immediately_terminates_without_interactive_stdin() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "ping -n 10 127.0.0.1 >NUL"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut proc = OwnedProcess::spawn(&mut cmd, true).unwrap();
+        assert!(!proc.take_input());
+        proc.signal_cooperative().unwrap();
+        let start = Instant::now();
+        let outcome = loop {
+            if let Some(value) = proc.try_exit().unwrap() {
+                break value;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(!outcome.success);
     }
 }

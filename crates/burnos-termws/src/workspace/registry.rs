@@ -402,7 +402,7 @@ impl WorkspaceResolver for WorkspaceRegistry {
         let start = options.offset.min(total_matched);
         let end = start.saturating_add(options.page_size).min(total_matched);
         let mut items = Vec::with_capacity(end.saturating_sub(start));
-        for (_norm, label, path) in &matched[start..end] {
+        for (idx, (_norm, label, path)) in matched[start..end].iter().enumerate() {
             let Ok(opened) = OpenDirectory::open(path) else {
                 continue;
             };
@@ -412,7 +412,7 @@ impl WorkspaceResolver for WorkspaceRegistry {
             let Ok(metadata) = opened.inspect(&self.containment) else {
                 continue;
             };
-            let ordinal = items.len() + 1;
+            let ordinal = start + idx + 1;
             items.push(DiscoveredFolder {
                 ordinal,
                 label: label.clone(),
@@ -582,6 +582,22 @@ mod tests {
             .unwrap();
         let names2: Vec<&str> = page2.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(names2, vec!["Delta", "Epsilon"]);
+        assert_eq!(page2.items[0].ordinal, 3);
+        assert_eq!(page2.items[1].ordinal, 4);
+
+        let page3 = reg
+            .discover_under(
+                &root,
+                &WorkspaceDiscoveryOptions {
+                    offset: 4,
+                    page_size: 2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page3.items.len(), 1);
+        assert_eq!(page3.items[0].label, "Gamma");
+        assert_eq!(page3.items[0].ordinal, 5);
 
         let filtered = reg
             .discover_under(

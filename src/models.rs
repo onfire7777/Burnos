@@ -13,8 +13,29 @@ use std::{
 
 pub const BUILTIN_SHA256: &str = "7f4030143c1c477224c5434f8272c662a8b042079a0a584f0a27a1684fe2e1fa";
 const MAX_MANIFEST: u64 = 64 * 1024;
-const MAX_WEIGHT: u64 = 10 * 1024 * 1024 * 1024;
+const MAX_WEIGHT: u64 = 32 * 1024 * 1024 * 1024;
 const LAYER: &str = "application/vnd.ollama.image.model";
+
+fn is_gguf(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+}
+
+fn strip_gguf(name: &str) -> &str {
+    if is_gguf(name) && name.len() > 5 {
+        &name[..name.len() - 5]
+    } else {
+        name
+    }
+}
+
+fn join_segments(root: &Path, segments: &[&str]) -> PathBuf {
+    segments
+        .iter()
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Selection {
@@ -34,7 +55,7 @@ impl Selection {
     pub fn label(&self) -> String {
         match self {
             Self::BuiltIn => "Built-in Qwen3 0.6B".into(),
-            Self::File { name, .. } if safe_name(name) => name.trim_end_matches(".gguf").into(),
+            Self::File { name, .. } if safe_name(name) => strip_gguf(name).into(),
             Self::Installed { tag, .. } if safe_name(tag) => {
                 format!("Qwen3 {}", tag.to_ascii_uppercase())
             }
@@ -151,7 +172,7 @@ impl Library {
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                    .map(|s| PathBuf::from(s).join(".ollama/models"))
+                    .map(|s| PathBuf::from(s).join(".ollama").join("models"))
             })
             .filter(|p| p.is_absolute());
         Self {
@@ -225,11 +246,14 @@ impl Library {
         }];
         if let Some(root) = self.installed.as_ref().and_then(|p| p.canonicalize().ok()) {
             let mut tags = BTreeMap::new();
-            for (relative, v2) in [
-                ("manifests-v2/ollama.com/library/qwen3", true),
-                ("manifests/registry.ollama.ai/library/qwen3", false),
+            for (segments, v2) in [
+                (&["manifests-v2", "ollama.com", "library", "qwen3"][..], true),
+                (
+                    &["manifests", "registry.ollama.ai", "library", "qwen3"][..],
+                    false,
+                ),
             ] {
-                let dir = root.join(relative);
+                let dir = join_segments(&root, segments);
                 if dir.canonicalize().ok().as_ref() != Some(&dir) {
                     continue;
                 }
@@ -252,10 +276,7 @@ impl Library {
             }
         }
         if fs::symlink_metadata(&self.files).is_ok_and(|m| m.is_dir()) {
-            for name in names(&self.files)
-                .into_iter()
-                .filter(|s| s.ends_with(".gguf"))
-            {
+            for name in names(&self.files).into_iter().filter(|s| is_gguf(s)) {
                 if let Ok(bytes) = local_file(&self.files, &name).and_then(|p| check_header(&p)) {
                     records.push(Candidate {
                         model: Selection::File {
@@ -287,7 +308,7 @@ impl Library {
         let (path, expected) = match model {
             Selection::BuiltIn => return Ok((model.clone(), self.bundled.clone())),
             Selection::File { name, sha256 }
-                if name.ends_with(".gguf")
+                if is_gguf(name)
                     && fs::symlink_metadata(&self.files).is_ok_and(|m| m.is_dir()) =>
             {
                 (local_file(&self.files, name)?, sha256)
@@ -470,6 +491,55 @@ mod tests {
         cancel.store(false, Ordering::Release);
         fs::write(path, b"GGUF\x03\0\0\0Abcdefghijklmnopqrst")?;
         assert!(library.resolve(&selection, None, &cancel).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn case_insensitive_gguf_segment_joins_and_32_gib_weight_limit() -> Result<()> {
+        assert_eq!(MAX_WEIGHT, 32 * 1024 * 1024 * 1024);
+        assert!(is_gguf("Qwen3-32B-Q4.GGUF"));
+        assert!(is_gguf("model.GgUf"));
+        assert!(!is_gguf("model.gguf.bak"));
+        assert_eq!(
+            Selection::File {
+                name: "Qwen3-32B-Q4.GGUF".into(),
+                sha256: String::new(),
+            }
+            .label(),
+            "Qwen3-32B-Q4"
+        );
+        let joined = join_segments(
+            Path::new("root"),
+            &["manifests-v2", "ollama.com", "library", "qwen3"],
+        );
+        let expected = Path::new("root")
+            .join("manifests-v2")
+            .join("ollama.com")
+            .join("library")
+            .join("qwen3");
+        assert_eq!(joined, expected);
+
+        let dir = fixture();
+        let library = Library {
+            bundled: dir.join("builtin"),
+            files: dir.join("models"),
+            installed: None,
+        };
+        fs::create_dir_all(&library.files)?;
+        let upper = library.files.join("Qwen3-Upper.GGUF");
+        fs::write(&upper, DATA)?;
+        let choices = library.list();
+        assert_eq!(choices.len(), 2, "{choices:?}");
+        assert_eq!(choices[1].model.label(), "Qwen3-Upper");
+        let cancel = AtomicBool::new(false);
+        let (selection, resolved) =
+            library.resolve(&choices[1].model, Some(choices[1].bytes), &cancel)?;
+        assert_eq!(resolved, upper.canonicalize()?);
+        assert_eq!(
+            library.resolve(&selection, None, &cancel)?.1,
+            upper.canonicalize()?
+        );
         fs::remove_dir_all(dir)?;
         Ok(())
     }

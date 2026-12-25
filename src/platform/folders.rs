@@ -36,16 +36,28 @@ impl OpenFolder {
         if path.parent().is_none() || !path.is_absolute() || path.to_str().is_none() {
             return Err("Choose a named project folder.".into());
         }
-        check_location(path)?;
-        let info = fs::symlink_metadata(path)?;
+        // Strip trailing separators and `.` before inspecting the final entry;
+        // otherwise POSIX lstat follows a symlink ending in `/`.
+        let inspected: PathBuf = path.components().collect();
+        if inspected.parent().is_none() || !inspected.is_absolute() {
+            return Err("Choose a named project folder.".into());
+        }
+        check_location(&inspected)?;
+        let info = fs::symlink_metadata(&inspected)?;
         if !ordinary_dir(&info) {
             return Err("Choose a local folder without links.".into());
         }
-        let path = path.canonicalize()?;
-        check_location(&path)?;
-        let (handle, volume, file) = identity(&path)?;
+        let (handle, volume, file) = identity(&inspected)?;
         if !ordinary_dir(&handle.metadata()?) {
             return Err(CHANGED.into());
+        }
+        let path = inspected.canonicalize()?;
+        if path != inspected {
+            check_location(&path)?;
+            let (_, canonical_volume, canonical_file) = identity(&path)?;
+            if canonical_volume != volume || canonical_file != file {
+                return Err(CHANGED.into());
+            }
         }
         Ok(Self {
             folder: Folder { path, volume, file },
@@ -270,6 +282,30 @@ mod tests {
             let path = known(place)?;
             assert!(path.is_absolute() && path.file_name().is_some());
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_folder_rejects_symlink_even_with_trailing_slash() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = crate::store::fixture();
+        let real = dir.join("real");
+        let link = dir.join("link");
+        fs::create_dir_all(&real)?;
+        symlink(&real, &link)?;
+
+        assert!(OpenFolder::open(&link).is_err());
+        let with_slash = PathBuf::from(format!("{}/", link.display()));
+        assert!(OpenFolder::open(&with_slash).is_err());
+        let with_dot = PathBuf::from(format!("{}/.", link.display()));
+        assert!(OpenFolder::open(&with_dot).is_err());
+
+        // Real directory with trailing slash still opens cleanly.
+        let real_with_slash = PathBuf::from(format!("{}/", real.display()));
+        let opened = OpenFolder::open(&real_with_slash)?;
+        assert_eq!(opened.folder.path, real.canonicalize()?);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

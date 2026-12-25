@@ -19,6 +19,22 @@ struct Check {
     cancel: Cancel,
 }
 
+const UNDO_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UndoScope {
+    Chat,
+    Agents,
+    Both,
+}
+
+struct ProviderUndo {
+    chat: Option<Route>,
+    agents: Option<Route>,
+    changed_role: UndoScope,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Providers {
     prompt: Option<Provider>,
@@ -31,9 +47,9 @@ pub(super) struct Providers {
     pub(super) chat: Option<Route>,
     agents: Option<Route>,
     generation: u64,
-    /// Routes from before the last provider change. Some((None, None)) means
-    /// the previous state was local. None means there is nothing to undo.
-    undo_routes: Option<(Option<Route>, Option<Route>)>,
+    // Previous routes for the most recent role change, scoped by changed role
+    // and timestamp. Disconnecting a provider purges matching routes.
+    undo_routes: Option<ProviderUndo>,
 }
 
 pub(super) fn local_read(task: &str) -> bool {
@@ -83,6 +99,22 @@ impl Providers {
         self.catalogs
             .iter()
             .any(|c| c.connection.contains_key(text))
+            || self
+                .chat
+                .as_ref()
+                .is_some_and(|r| r.connection.contains_key(text))
+            || self
+                .agents
+                .as_ref()
+                .is_some_and(|r| r.connection.contains_key(text))
+            || self.undo_routes.as_ref().is_some_and(|u| {
+                u.chat
+                    .as_ref()
+                    .is_some_and(|r| r.connection.contains_key(text))
+                    || u.agents
+                        .as_ref()
+                        .is_some_and(|r| r.connection.contains_key(text))
+            })
     }
     pub(super) fn cancel_prompt(&mut self) {
         self.prompt = None;
@@ -179,16 +211,25 @@ impl Providers {
             Card::Cloud,
             format!("{name} · {count} choices\n{}\n{hint}", rows.join("\n")),
         );
-        if self.offset == 0 && rows.iter().all(|r| r.len() <= 32) {
-            let mut fields = vec![("Provider", format!("{name} · {count} choices"))];
+        let mut fields = vec![(
+            "Provider",
+            if self.offset == 0 {
+                format!("{name} · {count} choices")
+            } else {
+                format!("{name} · {}–{end} of {count}", self.offset + 1)
+            },
+        )];
+        if self.offset == 0 {
             fields.extend(
-                self.choices[..end]
+                self.choices[self.offset..end]
                     .iter()
                     .enumerate()
                     .map(|(i, m)| (labels[i], m.clone())),
             );
-            r.view = View::Facts { rows: fields, hint };
+        } else {
+            fields.extend(rows.into_iter().map(|row| ("Model", row)));
         }
+        r.view = View::Facts { rows: fields, hint };
         self.shown = Some(Instant::now());
         Ok(r)
     }
@@ -281,12 +322,10 @@ impl Harness {
             Card::Cloud,
             format!("Connected · {names}\nChat · {chat}\nAgents · {agents}\n{hint}"),
         );
-        if chat.len() <= 32 && agents.len() <= 32 {
-            r.view = View::Facts {
-                rows: vec![("Connected", names), ("Chat", chat), ("Agents", agents)],
-                hint,
-            };
-        }
+        r.view = View::Facts {
+            rows: vec![("Connected", names), ("Chat", chat), ("Agents", agents)],
+            hint,
+        };
         r
     }
 
@@ -297,34 +336,161 @@ impl Harness {
             .unwrap_or_else(|| "local".into())
     }
 
-    fn remember_provider_change(&mut self, before: (Option<Route>, Option<Route>)) {
-        let same = |a: &Option<Route>, b: &Option<Route>| match (a, b) {
+    fn same_route(a: &Option<Route>, b: &Option<Route>) -> bool {
+        match (a, b) {
             (None, None) => true,
             (Some(a), Some(b)) => {
                 a.connection.provider == b.connection.provider && a.model == b.model
             }
             _ => false,
-        };
-        if !same(&before.0, &self.providers.chat) || !same(&before.1, &self.providers.agents) {
-            self.providers.undo_routes = Some(before);
         }
     }
 
+    fn remember_provider_change(&mut self, before: (Option<Route>, Option<Route>)) {
+        let chat_changed = !Self::same_route(&before.0, &self.providers.chat);
+        let agents_changed = !Self::same_route(&before.1, &self.providers.agents);
+        let changed_role = match (chat_changed, agents_changed) {
+            (true, true) => UndoScope::Both,
+            (true, false) => UndoScope::Chat,
+            (false, true) => UndoScope::Agents,
+            (false, false) => return,
+        };
+        self.providers.undo_routes = Some(ProviderUndo {
+            chat: if chat_changed { before.0 } else { None },
+            agents: if agents_changed { before.1 } else { None },
+            changed_role,
+            at: Instant::now(),
+        });
+    }
+
+    fn purge_undo(&mut self, provider: Option<Provider>) {
+        let Some(p) = provider else {
+            self.providers.undo_routes = None;
+            return;
+        };
+        let Some(mut undo) = self.providers.undo_routes.take() else {
+            return;
+        };
+        let matches_p = |r: &Option<Route>| r.as_ref().is_some_and(|r| r.connection.provider == p);
+        let connected = |r: &Option<Route>| {
+            r.as_ref()
+                .is_none_or(|r| self.providers.catalog(r.connection.provider).is_some())
+        };
+        let keep_chat = matches!(undo.changed_role, UndoScope::Chat | UndoScope::Both)
+            && !matches_p(&undo.chat)
+            && connected(&undo.chat)
+            && !Self::same_route(&undo.chat, &self.providers.chat);
+        let keep_agents = matches!(undo.changed_role, UndoScope::Agents | UndoScope::Both)
+            && !matches_p(&undo.agents)
+            && connected(&undo.agents)
+            && !Self::same_route(&undo.agents, &self.providers.agents);
+        if !keep_chat {
+            undo.chat = None;
+        }
+        if !keep_agents {
+            undo.agents = None;
+        }
+        undo.changed_role = match (keep_chat, keep_agents) {
+            (true, true) => UndoScope::Both,
+            (true, false) => UndoScope::Chat,
+            (false, true) => UndoScope::Agents,
+            (false, false) => return,
+        };
+        self.providers.undo_routes = Some(undo);
+    }
+
     fn undo_provider_change(&mut self) -> Result<Reply> {
-        let Some((chat, agents)) = self.providers.undo_routes.take() else {
-            return Ok(Reply::new(Card::Cloud, "There is no provider change to undo."));
+        let Some(undo) = self.providers.undo_routes.take() else {
+            return Ok(Reply::new(
+                Card::Cloud,
+                "There is no provider change to undo.",
+            ));
         };
-        let previous = if chat.is_some() {
-            Self::route_name(&chat)
+        let restore_chat = matches!(undo.changed_role, UndoScope::Chat | UndoScope::Both);
+        let restore_agents = matches!(undo.changed_role, UndoScope::Agents | UndoScope::Both);
+        let valid = |r: &Option<Route>| {
+            r.as_ref()
+                .is_none_or(|r| self.providers.catalog(r.connection.provider).is_some())
+        };
+        if (restore_chat && !valid(&undo.chat)) || (restore_agents && !valid(&undo.agents)) {
+            return Ok(Reply::new(
+                Card::Cloud,
+                "There is no provider change to undo.",
+            ));
+        }
+        let mut next_grant = self.providers.generation;
+        let mut regrant = |route: Option<Route>| -> Result<Option<Route>> {
+            match route {
+                Some(mut r) => {
+                    next_grant = next_grant
+                        .checked_add(1)
+                        .ok_or("Restart BurnOS to start another cloud session.")?;
+                    r.grant = next_grant;
+                    Ok(Some(r))
+                }
+                None => Ok(None),
+            }
+        };
+        let restored_chat = if restore_chat {
+            regrant(undo.chat)?
         } else {
-            Self::route_name(&agents)
+            None
         };
-        self.providers.chat = chat;
-        self.providers.agents = agents;
-        Ok(Reply::new(Card::Cloud, format!("Back to {previous}.")))
+        let restored_agents = if restore_agents {
+            regrant(undo.agents)?
+        } else {
+            None
+        };
+        let mut cancel_result = Ok(());
+        if restore_chat {
+            cancel_result = cancel_result.and(self.stop_chat());
+        }
+        if restore_agents {
+            cancel_result = cancel_result.and(self.deactivate_roles_inner(false, true, false));
+        }
+        self.providers.generation = next_grant;
+        if restore_chat {
+            self.providers.chat = restored_chat;
+            self.session.clear();
+            self.memory.sources.clear();
+            self.data().new_conversation()?;
+            self.store.save()?;
+        }
+        if restore_agents {
+            self.providers.agents = restored_agents;
+        }
+        cancel_result?;
+        let text = match undo.changed_role {
+            UndoScope::Chat => format!("Back to {}.", Self::route_name(&self.providers.chat)),
+            UndoScope::Agents => {
+                format!(
+                    "Back to {} for agents.",
+                    Self::route_name(&self.providers.agents)
+                )
+            }
+            UndoScope::Both => {
+                let chat_name = Self::route_name(&self.providers.chat);
+                let agents_name = Self::route_name(&self.providers.agents);
+                if chat_name == agents_name {
+                    format!("Back to {chat_name}.")
+                } else {
+                    format!("Back to {chat_name} for chat and {agents_name} for agents.")
+                }
+            }
+        };
+        Ok(Reply::new(Card::Cloud, text))
     }
 
     pub(super) fn deactivate_roles(&mut self, chat: bool, agents: bool) -> Result<()> {
+        self.deactivate_roles_inner(chat, agents, true)
+    }
+
+    fn deactivate_roles_inner(
+        &mut self,
+        chat: bool,
+        agents: bool,
+        record_undo: bool,
+    ) -> Result<()> {
         let before = (self.providers.chat.clone(), self.providers.agents.clone());
         let reset = chat && self.providers.chat.take().is_some();
         if agents {
@@ -347,7 +513,9 @@ impl Harness {
         for id in running {
             result = result.and(self.cancel(id, false));
         }
-        self.remember_provider_change(before);
+        if record_undo {
+            self.remember_provider_change(before);
+        }
         if reset {
             self.session.clear();
             self.memory.sources.clear();
@@ -357,7 +525,6 @@ impl Harness {
         result
     }
     fn disconnect_provider(&mut self, provider: Option<Provider>) -> Result<Reply> {
-        let before = (self.providers.chat.clone(), self.providers.agents.clone());
         self.providers.cancel_prompt();
         let affected = |r: &Route| provider.is_none_or(|p| p == r.connection.provider);
         let chat = self.providers.chat.as_ref().is_some_and(affected);
@@ -374,8 +541,9 @@ impl Harness {
                 .first()
                 .map(|c| c.connection.provider);
         }
-        self.deactivate_roles(chat, agents)?;
-        self.remember_provider_change(before);
+        let result = self.deactivate_roles_inner(chat, agents, false);
+        self.purge_undo(provider);
+        result?;
         if self.providers.catalogs.is_empty() {
             Ok(Reply::new(
                 Card::Privacy,
@@ -415,7 +583,7 @@ impl Harness {
                 ("new chats", "I started a fresh conversation.")
             }
             Role::Agent => {
-                self.deactivate_roles(false, true)?;
+                self.deactivate_roles_inner(false, true, false)?;
                 self.providers.agents = Some(route);
                 (
                     "new agent requests",
@@ -480,10 +648,15 @@ impl Harness {
         {
             return self.providers.list(p, "").map(Some);
         }
-        if matches!(
-            line,
-            "undo" | "undo that" | "undo the provider change" | "undo provider change"
-        ) && self.providers.undo_routes.is_some()
+        if matches!(line, "undo provider change" | "undo the provider change") {
+            return self.undo_provider_change().map(Some);
+        }
+        if matches!(line, "undo" | "undo that")
+            && self
+                .providers
+                .undo_routes
+                .as_ref()
+                .is_some_and(|u| u.at.elapsed() <= UNDO_WINDOW)
         {
             return self.undo_provider_change().map(Some);
         }
@@ -1120,20 +1293,222 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    fn seed_with_key(h: &mut Harness, provider: Provider, model: &str, key: &str) {
+        let connection = Connection::new(provider, Secret::parse(key.as_bytes().to_vec()).unwrap());
+        h.providers.catalogs.push(Catalog {
+            connection,
+            models: vec![model.into()],
+        });
+    }
+
+    fn use_agents(h: &mut Harness, provider: Provider) -> Reply {
+        h.providers.list(provider, "").unwrap();
+        assert_eq!(h.hear("Use cloud agent model one").card, Card::Approval);
+        approve(h)
+    }
+
     #[test]
     fn spoken_undo_restores_local_after_a_cloud_provider() {
         let dir = store::fixture();
         let mut h = open(&dir);
         seed(&mut h, Provider::OpenAI, "gpt-nano");
         use_chat(&mut h, Provider::OpenAI);
-        let local = h.hear("use local");
+        assert!(h.providers.chat.is_some());
+        let back = h.hear("undo");
+        assert_eq!(back.text, "Back to local.", "{back:?}");
+        assert!(h.providers.chat.is_none());
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn spoken_undo_restores_cloud_chat_with_new_generation_and_fresh_conversation() {
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        seed(&mut h, Provider::OpenAI, "gpt-nano");
+        use_chat(&mut h, Provider::OpenAI);
+        let first_grant = h.providers.chat.as_ref().unwrap().grant;
+        let local = h.hear("use local chat");
         assert!(h.providers.chat.is_none(), "{local:?}");
+        // Record a local turn while off cloud; undo must open a fresh
+        // conversation and bump grant so hosted inference is never wedged.
+        h.data().remember_turn(Dialogue {
+            request: "local question".into(),
+            answer: "local answer".into(),
+            ..Default::default()
+        });
+        assert_eq!(h.profile().recent_chat().len(), 1);
         let back = h.hear("undo");
         assert!(back.text.starts_with("Back to OpenAI"), "{back:?}");
+        let restored = h.providers.chat.as_ref().unwrap();
+        assert_eq!(restored.connection.provider, Provider::OpenAI);
+        assert!(restored.grant > first_grant);
+        assert!(h.profile().recent_chat().is_empty());
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disconnect_sign_out_and_go_offline_purge_undo_routes_and_keys() {
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        let openai_key = "sk-openai-synthetic-test-key-1234";
+        let router_key = "sk-router-synthetic-test-key-5678";
+        seed_with_key(&mut h, Provider::OpenAI, "gpt-nano", openai_key);
+        seed_with_key(&mut h, Provider::OpenRouter, "router-example", router_key);
+        use_chat(&mut h, Provider::OpenAI);
+        use_chat(&mut h, Provider::OpenRouter);
+        // OpenAI sits inside undo_routes while OpenRouter is active.
+        assert!(h.providers.contains_key(openai_key));
+        assert!(h.providers.contains_key(router_key));
+        // Signing out of OpenAI must purge it from catalogs AND undo_routes.
+        h.hear("sign out of openai");
+        assert!(!h.providers.contains_key(openai_key));
+        assert!(h.providers.contains_key(router_key));
+        let none = h.hear("undo provider change");
+        assert_eq!(none.card, Card::Cloud);
+        assert_eq!(none.text, "There is no provider change to undo.");
+        assert_eq!(
+            h.providers.chat.as_ref().unwrap().connection.provider,
+            Provider::OpenRouter
+        );
+        // Going offline must purge remaining keys and disallow undo resurrection.
+        assert_eq!(h.hear("go offline").card, Card::Privacy);
+        assert!(!h.providers.contains_key(router_key));
+        assert!(h.providers.undo_routes.is_none());
+        let none = h.hear("undo the provider change");
+        assert_eq!(none.text, "There is no provider change to undo.");
+        assert!(h.providers.chat.is_none());
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn contains_key_scans_undo_routes_and_agent_undo_reports_agent_role() {
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        let openai_key = "sk-openai-synthetic-key-aaaa";
+        let router_key = "sk-router-synthetic-key-bbbb";
+        seed_with_key(&mut h, Provider::OpenAI, "gpt-nano", openai_key);
+        seed_with_key(
+            &mut h,
+            Provider::OpenRouter,
+            "anthropic/claude-3.7-sonnet:thinking-very-long-model-id",
+            router_key,
+        );
+        use_chat(&mut h, Provider::OpenAI);
+        use_agents(&mut h, Provider::OpenRouter);
+        h.hear("use local agents");
+        let back = h.hear("undo that");
+        assert!(
+            back.text.starts_with("Back to OpenRouter") && back.text.contains("for agents"),
+            "{back:?}"
+        );
         assert_eq!(
             h.providers.chat.as_ref().unwrap().connection.provider,
             Provider::OpenAI
         );
+        assert_eq!(
+            h.providers.agents.as_ref().unwrap().connection.provider,
+            Provider::OpenRouter
+        );
+        // Verify contains_key() scans undo_routes directly even if catalogs/active are empty.
+        h.hear("use local agents");
+        h.providers.catalogs.clear();
+        h.providers.chat = None;
+        h.providers.agents = None;
+        assert!(h.providers.contains_key(router_key));
+        assert!(!h.providers.contains_key(openai_key));
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_cancels_inflight_cloud_chat_job_and_bumps_generation() {
+        let (tx, rx) = mpsc::channel();
+        let (finish, release) = mpsc::channel();
+        let mut first = true;
+        let (c, t) = fixture(
+            Provider::OpenAI,
+            move |mut s| {
+                if first {
+                    first = false;
+                    catalog(&mut s)
+                } else {
+                    let _ = read(&mut s);
+                    tx.send(()).unwrap();
+                    let _ = release.recv_timeout(Duration::from_secs(4));
+                }
+            },
+            2,
+        );
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        connect(&mut h, c);
+        h.hear("Use cloud chat model one");
+        approve(&mut h);
+        let grant_before = h.providers.chat.as_ref().unwrap().grant;
+        h.hear("What is tomorrow?");
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let back = h.hear("undo");
+        assert_eq!(back.text, "Back to local.", "{back:?}");
+        assert!(h.providers.chat.is_none());
+        assert_eq!(h.profile().jobs[0].status, Status::Cancelled);
+        assert!(h.providers.generation >= grant_before);
+        finish.send(()).unwrap();
+        t.join().unwrap();
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bare_undo_expires_after_window_while_explicit_provider_undo_stays_handled() {
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        // Explicit command returns message even when there is nothing to undo.
+        let empty = h.provider_command("undo provider change").unwrap().unwrap();
+        assert_eq!(empty.text, "There is no provider change to undo.");
+        assert!(h.provider_command("undo").unwrap().is_none());
+        assert!(h.provider_command("undo that").unwrap().is_none());
+
+        seed(&mut h, Provider::OpenAI, "gpt-nano");
+        use_chat(&mut h, Provider::OpenAI);
+        // Expire the 60-second bare-undo window.
+        h.providers.undo_routes.as_mut().unwrap().at = Instant::now() - Duration::from_secs(61);
+        assert!(h.provider_command("undo").unwrap().is_none());
+        assert!(h.provider_command("undo that").unwrap().is_none());
+        // Explicit "undo provider change" still works.
+        let explicit = h.provider_command("undo provider change").unwrap().unwrap();
+        assert_eq!(explicit.text, "Back to local.");
+        assert!(h.providers.chat.is_none());
+        drop(h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn openrouter_long_model_names_and_later_pages_keep_facts_view() {
+        let dir = store::fixture();
+        let mut h = open(&dir);
+        let connection = Connection::new(
+            Provider::OpenRouter,
+            Secret::parse(FAKE.as_bytes().to_vec()).unwrap(),
+        );
+        let models: Vec<String> = (1..=6)
+            .map(|i| format!("anthropic/claude-3.7-sonnet-extended-model-name-{i}"))
+            .collect();
+        h.providers.catalogs.push(Catalog { connection, models });
+
+        let page1 = h.hear("show openrouter models");
+        assert!(matches!(page1.view, View::Facts { ref rows, .. } if rows.len() == 5), "{page1:?}");
+        let page2 = h.hear("next cloud models");
+        assert!(
+            matches!(page2.view, View::Facts { ref rows, .. } if rows.len() == 3 && rows[1].1.starts_with("5. ")),
+            "{page2:?}"
+        );
+        assert_eq!(h.hear("use cloud chat model five").card, Card::Approval);
+        approve(&mut h);
+        let status = h.hear("provider status");
+        assert!(matches!(status.view, View::Facts { .. }), "{status:?}");
         drop(h);
         fs::remove_dir_all(dir).unwrap();
     }

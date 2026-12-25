@@ -183,15 +183,36 @@ pub(crate) fn unspecified_goal(line: &str) -> bool {
 }
 
 pub fn polite(line: &str) -> &str {
-    let s = lead(line);
-    s.strip_suffix(" please")
-        .or_else(|| s.strip_suffix(" now"))
-        .unwrap_or(s)
+    let mut s = lead(line);
+    for _ in 0..4 {
+        let next = s
+            .strip_suffix(" please")
+            .or_else(|| s.strip_suffix(" right now"))
+            .or_else(|| s.strip_suffix(" now"))
+            .or_else(|| s.strip_suffix(" for me"));
+        match next {
+            Some(trimmed) if !trimmed.is_empty() => s = trimmed,
+            _ => break,
+        }
+    }
+    s
 }
 /// Preserve trailing words inside a literal payload such as terminal input.
 pub(crate) fn lead(line: &str) -> &str {
     let mut s = line;
     for options in [
+        &[
+            "hey burnos ",
+            "hey burn os ",
+            "hey burn-os ",
+            "hey ",
+            "okay ",
+            "ok ",
+            "um ",
+            "uh ",
+            "uhm ",
+        ][..],
+        &["please "],
         &[
             "could you ",
             "can you ",
@@ -199,11 +220,15 @@ pub(crate) fn lead(line: &str) -> &str {
             "would you ",
             "lets ",
             "i want to ",
+            "i want you to ",
+            "i need you to ",
             "id like to ",
+            "id like you to ",
             "i would like to ",
-        ][..],
-        &["please "],
-        &["go ahead and "],
+            "i would like you to ",
+        ],
+        &["please ", "just "],
+        &["go ahead and ", "just "],
     ] {
         if let Some(rest) = options.iter().find_map(|p| s.strip_prefix(p)) {
             s = rest;
@@ -498,5 +523,27 @@ mod tests {
         ] {
             assert!(ambiguous_stop(s, "silver comet").is_none(), "{s}")
         }
+    }
+    #[test]
+    fn polite_and_lead_strip_conversational_fillers_without_dropping_negations() {
+        for (input, expected) in [
+            ("hey can you close safari for me", "close safari"),
+            ("please quit notes right now", "quit notes"),
+            ("hey burnos can you please go ahead and open safari for me please", "open safari"),
+            ("okay could you just scroll down right now", "scroll down"),
+            ("um can you pull up youtube.com for me", "pull up youtube.com"),
+            ("i want you to open calculator now", "open calculator"),
+            ("dont close safari", "dont close safari"),
+            ("do not stop typing", "do not stop typing"),
+            ("never open terminal", "never open terminal"),
+            ("please", "please"),
+            ("hey", "hey"),
+        ] {
+            assert_eq!(polite(input), expected, "{input}");
+        }
+        assert_eq!(
+            lead("hey please type hello right now"),
+            "type hello right now"
+        );
     }
 }

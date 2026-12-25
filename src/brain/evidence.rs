@@ -43,32 +43,161 @@ pub(super) struct Ledger {
     consecutive_errors: u8,
     watch: super::reformed::refill_watch::RefillWatch,
 }
+fn is_generic_placeholder(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || (trimmed.starts_with('<') && trimmed.ends_with('>') && trimmed.len() <= 32)
+        || matches!(trimmed, "..." | "…" | "<name>")
+    {
+        return true;
+    }
+    matches!(
+        tools::normal(trimmed).as_str(),
+        "the note"
+            | "the task"
+            | "placeholder"
+            | "example"
+            | "sample text"
+            | "a preference"
+            | "exact match"
+            | "replacement"
+            | "read release notes"
+            | "what would you like me to focus on"
+    )
+}
+
 impl Ledger {
+    fn has_source(&self, job: &super::Job, needle: &str) -> bool {
+        let needle = tools::normal(needle);
+        if needle.is_empty() {
+            return false;
+        }
+        let check = |text: &str| tools::normal(text).contains(&needle);
+        check(&job.goal)
+            || job.answers.iter().any(|(_, a)| check(a))
+            || self.entries.iter().any(|(_, ok, text)| *ok && check(text))
+    }
+
+    /// Validates a parsed tool call against placeholder echo and local
+    /// workspace/program constraints before exiting the agent loop, allowing
+    /// bounded self-correction via observations.
+    pub(crate) fn validate_tool_call(
+        &self,
+        req: &Request,
+        tool: &Tool,
+    ) -> std::result::Result<(), String> {
+        let job = &req.job;
+        match tool {
+            Tool::Write { path, content } => {
+                if is_generic_placeholder(content) && !self.has_source(job, content) {
+                    return Err(
+                        "Write real content requested by the user instead of placeholder text."
+                            .into(),
+                    );
+                }
+                if (is_generic_placeholder(path)
+                    || (tools::normal(path) == "notes md" && !self.has_source(job, "note")))
+                    && !self.has_source(job, path)
+                {
+                    return Err(
+                        "Use the exact file path requested by the user, or call list first."
+                            .into(),
+                    );
+                }
+                if let Ok(true) = req.in_workspace(|root| {
+                    let target = tools::resolve(root, &job.cwd.join(path));
+                    Ok(target.is_ok_and(|p| p.is_file()))
+                }) {
+                    return Err(format!(
+                        "{path} already exists. Read it first with read and use patch or office_edit instead of write."
+                    ));
+                }
+            }
+            Tool::Find { text } => {
+                if (is_generic_placeholder(text) || tools::normal(text) == "query")
+                    && !self.has_source(job, text)
+                {
+                    return Err(
+                        "Pass the exact search term from the user's request to find.".into(),
+                    );
+                }
+            }
+            Tool::OpenApp { app } | Tool::CloseApp { app } => {
+                if (is_generic_placeholder(app) || tools::normal(app) == "app")
+                    && !self.has_source(job, app)
+                {
+                    return Err("Name the specific application from the user's request.".into());
+                }
+            }
+            Tool::Remember { text } => {
+                if is_generic_placeholder(text) && !self.has_source(job, text) {
+                    return Err("Save the exact fact the user asked to remember.".into());
+                }
+            }
+            Tool::Todo(crate::store::plan::Todo::Create { title, .. }) => {
+                if is_generic_placeholder(title) && !self.has_source(job, title) {
+                    return Err(
+                        "Use the task title from the user's request, or use find/list/read if the user asked to inspect files instead of creating a todo."
+                            .into(),
+                    );
+                }
+            }
+            Tool::Terminal { command, .. } => {
+                if tools::Program::parse(command.trim()).is_err() {
+                    return Err(
+                        "That command is not an allowed project tool. Use close_app to close apps, open_app to open apps, settings for preferences, or list/read/find/write/patch for files."
+                            .into(),
+                    );
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_validation_hint(
+        &mut self,
+        label: &str,
+        hint: String,
+        trace: &mut Vec<String>,
+    ) -> Result<()> {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        trace.push(format!("{label} rejected: {hint}"));
+        self.entries.push((label.to_owned(), false, hint));
+        Ok(())
+    }
+
     /// Preserve the model's numbering only when every proposed choice
     /// has a source in this attempt. A prompt example is not a source.
     pub fn grounded(&self, job: &super::Job, mut tool: Tool) -> Tool {
         if let Tool::Todo(crate::store::plan::Todo::Create { title, .. }) = &tool {
-            // Prevent the small local model from echoing the literal AGENT
-            // prompt example when the user did not ask about release notes.
-            if tools::normal(title) == "read release notes" {
-                let mentions = |text: &str| {
-                    let lower = tools::normal(text);
-                    lower.contains("release") || lower.contains("notes")
+            // Prevent the small local model from echoing prompt placeholders
+            // when the user did not ask about them.
+            if is_generic_placeholder(title) && !self.has_source(job, title) {
+                return Tool::Clarify {
+                    question: "What would you like to add to the plan?".into(),
+                    choices: vec![],
                 };
-                let sourced = mentions(&job.goal)
-                    || job.answers.iter().any(|(_, a)| mentions(a))
-                    || self
-                        .entries
-                        .iter()
-                        .any(|(_, ok, text)| *ok && mentions(text));
-                if !sourced {
-                    return Tool::Clarify {
-                        question: "What would you like to add to the plan?".into(),
-                        choices: vec![],
-                    };
-                }
             }
             return tool;
+        }
+        if let Tool::Write { content, .. } = &tool
+            && is_generic_placeholder(content)
+            && !self.has_source(job, content)
+        {
+            return Tool::Clarify {
+                question: "What text would you like me to write in that file?".into(),
+                choices: vec![],
+            };
+        }
+        if let Tool::Remember { text } = &tool
+            && is_generic_placeholder(text)
+            && !self.has_source(job, text)
+        {
+            return Tool::Clarify {
+                question: "What would you like me to remember?".into(),
+                choices: vec![],
+            };
         }
         let Tool::Clarify { question, choices } = &mut tool else {
             return tool;
@@ -645,5 +774,63 @@ mod tests {
             ledger.grounded(&real_job, legit),
             Tool::Todo(crate::store::plan::Todo::Create { .. })
         ));
+    }
+
+    #[test]
+    fn validate_tool_call_rejects_placeholders_existing_writes_and_disallowed_terminal() {
+        let dir = crate::store::fixture();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("notes.md"), "existing content").unwrap();
+        let (mut req, _rx) = workspace_request(&dir);
+        req.job.goal = "Create ideas.md with three startup ideas".into();
+        let ledger = Ledger::default();
+
+        // Placeholder content rejected on Write.
+        let placeholder_write = Tool::Write {
+            path: "ideas.md".into(),
+            content: "the note".into(),
+        };
+        assert!(ledger.validate_tool_call(&req, &placeholder_write).is_err());
+        assert!(matches!(
+            ledger.grounded(&req.job, placeholder_write),
+            Tool::Clarify { .. }
+        ));
+
+        // Real content on new file passes.
+        let real_write = Tool::Write {
+            path: "ideas.md".into(),
+            content: "1. Voice notes\n2. Local search\n3. Smart home".into(),
+        };
+        assert!(ledger.validate_tool_call(&req, &real_write).is_ok());
+
+        // Write targeting an existing file prompts patch/office_edit retry.
+        req.job.goal = "Replace budget with forecast in notes.md".into();
+        let existing_write = Tool::Write {
+            path: "notes.md".into(),
+            content: "forecast".into(),
+        };
+        let err = ledger.validate_tool_call(&req, &existing_write).unwrap_err();
+        assert!(err.contains("already exists") && err.contains("patch"), "{err}");
+
+        // Disallowed terminal command prompts close_app / workspace tool retry.
+        req.job.goal = "Kill Calculator".into();
+        let bad_term = Tool::Terminal {
+            command: "killall Calculator".into(),
+            workdir: None,
+            timeout: None,
+            background: false,
+            pty: false,
+            follow_up: None,
+        };
+        let err = ledger.validate_tool_call(&req, &bad_term).unwrap_err();
+        assert!(err.contains("close_app"), "{err}");
+
+        // Placeholder find query rejected unless user asked for "query".
+        let bad_find = Tool::Find {
+            text: "query".into(),
+        };
+        assert!(ledger.validate_tool_call(&req, &bad_find).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

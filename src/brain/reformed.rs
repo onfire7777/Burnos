@@ -111,6 +111,25 @@ pub(super) fn parse(raw: &str) -> Result<Tool> {
             "tool_catalog"
         }
         "open_application" | "launch_app" => "open_app",
+        "close_application" | "quit_app" | "kill_app" => "close_app",
+        "approval_status" => {
+            body.entry("action")
+                .or_insert_with(|| Value::String("approval_status".into()));
+            "settings"
+        }
+        "set_approval" => {
+            body.entry("action")
+                .or_insert_with(|| Value::String("set_approval".into()));
+            "settings"
+        }
+        "search_x" | "twitter_search" => "x_search",
+        "video_summary" | "analyze_video" | "watch_video" => "video",
+        "send_message" | "channel_gateway" | "messaging" => "gateway",
+        "scheduler" | "reminder_schedule" | "recurring_task" => "schedule",
+        "board_of_directors" | "convene_board" | "directors" => "board",
+        "agent_team" | "voice_team" | "teams" => "team",
+        "coordinator" | "paperclip_coord" => "paperclip",
+        "update_check" | "self_update" | "updates" => "updater",
         "read_document" => "office_read",
         "search_documents" => "office_search",
         "edit_document" => "office_edit",
@@ -197,6 +216,89 @@ mod tests {
             Tool::OpenApp {
                 app: "Calculator".into(),
             }
+        );
+        for alias in ["close_application", "quit_app", "kill_app"] {
+            assert_eq!(
+                parse(&format!(r#"{{"name":"{alias}","arguments":{{"app":"Safari"}}}}"#))?,
+                Tool::CloseApp {
+                    app: "Safari".into(),
+                }
+            );
+        }
+        assert_eq!(
+            parse(r#"{"name":"approval_status","arguments":{}}"#)?,
+            Tool::Settings {
+                action: "approval_status".into(),
+                value: None,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"set_approval","arguments":{"value":"auto"}}"#)?,
+            Tool::Settings {
+                action: "set_approval".into(),
+                value: Some("auto".into()),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"search_x","arguments":{"query":"burnos"}}"#)?,
+            Tool::XSearch {
+                query: "burnos".into(),
+                mode: None,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"video_summary","arguments":{"action":"summarize","target":"clip.mp4"}}"#)?,
+            Tool::Video {
+                action: "summarize".into(),
+                target: Some("clip.mp4".into()),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"send_message","arguments":{"action":"send","channel":"slack","message":"hi"}}"#)?,
+            Tool::Gateway {
+                action: "send".into(),
+                channel: Some("slack".into()),
+                message: Some("hi".into()),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"scheduler","arguments":{"action":"list"}}"#)?,
+            Tool::Schedule {
+                action: "list".into(),
+                spec: None,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"board_of_directors","arguments":{"action":"convene","topic":"hiring"}}"#)?,
+            Tool::Board {
+                action: "convene".into(),
+                topic: Some("hiring".into()),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"agent_team","arguments":{"action":"create","name":"qa","goal":"verify"}}"#)?,
+            Tool::Team {
+                action: "create".into(),
+                name: Some("qa".into()),
+                goal: Some("verify".into()),
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"paperclip_coord","arguments":{"action":"status"}}"#)?,
+            Tool::Paperclip {
+                action: "status".into(),
+                goal: None,
+            }
+        );
+        assert_eq!(
+            parse(r#"{"name":"update_check","arguments":{"action":"check"}}"#)?,
+            Tool::Updater {
+                action: "check".into(),
+            }
+        );
+        // Repaired non-read-only JSON stays rejected for new tools too.
+        assert!(
+            parse(r#"{"name":"quit_app","arguments":"{\"app\":\"Safari\",}"}"#).is_err()
         );
         assert_eq!(
             parse(r#"{"name":"web_search","arguments":{"query":"rust audio","engine":"google"}}"#)?,

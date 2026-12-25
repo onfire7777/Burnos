@@ -15,6 +15,9 @@ pub enum Computer {
         #[serde(default)]
         capture_after: bool,
     },
+    CloseApp {
+        app: String,
+    },
     Click {
         element: usize,
         #[serde(default)]
@@ -63,8 +66,19 @@ mod tests {
                 capture_after: true
             })
         );
+        let close = Tool::parse(
+            r#"{"name":"computer_use","arguments":{"action":"close_app","app":"Safari"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            close,
+            Tool::ComputerUse(Computer::CloseApp {
+                app: "Safari".into(),
+            })
+        );
         for denied in [
             r#"{"action":"call_tool","tool":"launch_app"}"#,
+            r#"{"action":"close_app","app":"Safari","force":true}"#,
             r#"{"action":"click","coordinate":[34,42]}"#,
             r#"{"action":"click","element":1,"coordinate":[34,42]}"#,
             r#"{"action":"capture","mode":"raw"}"#,

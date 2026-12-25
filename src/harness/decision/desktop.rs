@@ -96,7 +96,7 @@ impl Harness {
                     return Ok(None);
                 };
                 let site = if p.intent == I::SearchWeb {
-                    if normal(target) == line {
+                    if normal(target) == line || normal(target) == normal(raw) {
                         return Ok(None);
                     }
                     // A guessed search is reviewed even when the speaker has
@@ -161,7 +161,15 @@ impl Harness {
                 if explicit && let Some(r) = self.control_command(line, raw)? {
                     return Ok(Some(r));
                 }
-                if p.score < 0.40 || p.margin < 0.12 {
+                let min_margin = if p.intent == I::Click
+                    && p.score >= 0.42
+                    && p.conversation + 0.15 < p.score
+                {
+                    0.09
+                } else {
+                    0.12
+                };
+                if p.score < 0.40 || p.margin < min_margin {
                     return Ok(None);
                 }
                 let mut insert = None;

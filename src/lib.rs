@@ -48,6 +48,7 @@ pub mod ocr;
 pub mod office;
 pub mod orb;
 pub mod orchestration;
+pub mod paperclip;
 pub mod phonemes;
 pub mod platform;
 mod privacy;

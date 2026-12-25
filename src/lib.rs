@@ -38,6 +38,7 @@ mod cloud;
 pub mod commands;
 pub mod continuity;
 pub mod desktop;
+pub mod gateways;
 pub mod harness;
 #[doc(hidden)]
 pub mod intent;

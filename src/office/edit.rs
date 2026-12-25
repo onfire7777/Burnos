@@ -738,13 +738,9 @@ pub(super) fn atomic_write_file(
         if replace {
             fs::rename(&tmp, path)?;
         } else {
-            match fs::hard_link(&tmp, path) {
-                Ok(()) => fs::remove_file(&tmp)?,
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return Err(OfficeError::output_exists(Path::new(leaf)));
-                }
-                Err(err) => return Err(err.into()),
-            }
+            publish_no_clobber(&tmp, path, leaf, content, |src, dst| {
+                fs::hard_link(src, dst)
+            })?;
         }
         #[cfg(unix)]
         if let Ok(dir) = fs::File::open(parent) {
@@ -757,4 +753,116 @@ pub(super) fn atomic_write_file(
         let _ = fs::remove_file(&tmp);
     }
     write_res
+}
+
+fn publish_no_clobber(
+    tmp: &Path,
+    path: &Path,
+    leaf: &str,
+    content: &[u8],
+    link_fn: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> OfficeResult<()> {
+    match link_fn(tmp, path) {
+        Ok(()) => {
+            fs::remove_file(tmp)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(OfficeError::output_exists(Path::new(leaf)))
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            // Fallback for filesystems without hard-link support (e.g. FAT32/exFAT/SMB).
+            let mut dest_open = OpenOptions::new();
+            dest_open.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                dest_open.mode(0o600);
+            }
+            let mut dest = match dest_open.open(path) {
+                Ok(f) => f,
+                Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(OfficeError::output_exists(Path::new(leaf)));
+                }
+                Err(open_err) => return Err(open_err.into()),
+            };
+            if let Err(io_err) = dest.write_all(content).and_then(|()| dest.sync_all()) {
+                drop(dest);
+                let _ = fs::remove_file(path);
+                return Err(io_err.into());
+            }
+            drop(dest);
+            fs::remove_file(tmp)?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::office::error::ErrorCode;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "burnos-office-edit-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn publish_no_clobber_falls_back_on_unsupported_and_permission_denied() {
+        let dir = temp_dir("fallback");
+        for (name, kind) in [
+            ("unsupported.txt", std::io::ErrorKind::Unsupported),
+            ("denied.txt", std::io::ErrorKind::PermissionDenied),
+        ] {
+            let tmp = dir.join(format!(".{name}.partial"));
+            let dest = dir.join(name);
+            fs::write(&tmp, b"payload").unwrap();
+
+            publish_no_clobber(&tmp, &dest, name, b"payload", |_, _| {
+                Err(std::io::Error::new(kind, "hard_link unsupported"))
+            })
+            .unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), b"payload");
+            assert!(!tmp.exists(), "temp file must be removed after fallback");
+
+            // Existing destination must never be clobbered by fallback.
+            fs::write(&tmp, b"overwrite").unwrap();
+            let err = publish_no_clobber(&tmp, &dest, name, b"overwrite", |_, _| {
+                Err(std::io::Error::new(kind, "hard_link unsupported"))
+            })
+            .unwrap_err();
+            assert_eq!(err.code, ErrorCode::OutputExists);
+            assert_eq!(fs::read(&dest).unwrap(), b"payload");
+            let _ = fs::remove_file(&tmp);
+        }
+
+        // Direct AlreadyExists from hard_link maps to OutputExists.
+        let tmp = dir.join(".exists.partial");
+        let dest = dir.join("exists.txt");
+        fs::write(&tmp, b"new").unwrap();
+        fs::write(&dest, b"orig").unwrap();
+        let err = publish_no_clobber(&tmp, &dest, "exists.txt", b"new", |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "already exists",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::OutputExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"orig");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -265,11 +265,7 @@ impl Browser {
         if self.fixture.as_deref() == Some(url) {
             return Ok(self.address.clone());
         }
-        let page = PageUrl::parse(url.split('#').next().ok_or(STALE)?).map_err(|_| STALE)?;
-        if page.host() != self.address.host() {
-            return Err("The page left the reviewed website. I closed the live session.".into());
-        }
-        Ok(page)
+        parse_live_location(url, self.address.host())
     }
     fn snapshot(&mut self, review: Option<Review>) -> Result<Page> {
         let location = self.location()?;
@@ -413,5 +409,97 @@ impl Review {
         } else {
             Effect::Unknown
         }
+    }
+}
+
+fn same_reviewed_host(actual: &str, reviewed: &str) -> bool {
+    if actual == reviewed {
+        return true;
+    }
+    fn bare(host: &str) -> &str {
+        host.strip_prefix("www.")
+            .filter(|rest| rest.contains('.'))
+            .unwrap_or(host)
+    }
+    bare(actual) == bare(reviewed)
+}
+
+fn parse_live_location(raw_url: &str, reviewed_host: &str) -> Result<PageUrl> {
+    let without_fragment = raw_url.split('#').next().ok_or(STALE)?;
+    if without_fragment.is_empty()
+        || without_fragment.len() > 4096
+        || without_fragment.chars().any(char::is_control)
+    {
+        return Err(STALE.into());
+    }
+    let (base, query) = without_fragment
+        .split_once('?')
+        .map_or((without_fragment, None), |(base, query)| (base, Some(query)));
+    if query.is_some_and(|q| q.chars().any(|c| c.is_control() || c.is_whitespace())) {
+        return Err(STALE.into());
+    }
+    let page = PageUrl::parse(base).map_err(|_| STALE)?;
+    if !same_reviewed_host(page.host(), reviewed_host) {
+        return Err("The page left the reviewed website. I closed the live session.".into());
+    }
+    Ok(page)
+}
+
+#[cfg(test)]
+mod live_location_tests {
+    use super::*;
+
+    #[test]
+    fn live_location_permits_same_host_queries_and_www_canonicalization_while_stripping_query()
+    -> Result<()> {
+        let submitted = parse_live_location(
+            "https://selenium.dev/selenium/web/submitted-form.html?my-text=hello+world&my-select=2#top",
+            "selenium.dev",
+        )?;
+        assert_eq!(
+            submitted.url(),
+            "https://selenium.dev/selenium/web/submitted-form.html"
+        );
+        assert!(!submitted.url().contains('?'));
+
+        // Brackets/pipes in real browser query strings are tolerated and stripped.
+        let filtered = parse_live_location(
+            "https://example.org/search?filter[0]=a|b&page=1",
+            "example.org",
+        )?;
+        assert_eq!(filtered.url(), "https://example.org/search");
+
+        // www. canonicalization works in both directions.
+        let to_www = parse_live_location("https://www.example.org/welcome?ref=home", "example.org")?;
+        assert_eq!(to_www.url(), "https://www.example.org/welcome");
+        let from_www = parse_live_location("https://example.org/welcome?ref=home", "www.example.org")?;
+        assert_eq!(from_www.url(), "https://example.org/welcome");
+
+        // Different hosts or unrelated subdomains are rejected.
+        for bad_host in [
+            "https://evil.org/search?q=1",
+            "https://sub.example.org/page?q=1",
+            "https://api.example.org/page",
+            "https://www.www.example.org/",
+        ] {
+            let err = parse_live_location(bad_host, "example.org")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("left the reviewed website"), "{bad_host}: {err}");
+        }
+
+        // Non-HTTPS, ports, userinfo, local hosts, path traversal, and invalid queries fail.
+        for invalid in [
+            "http://example.org/search?q=1",
+            "https://example.org:8443/search?q=1",
+            "https://user@example.org/search?q=1",
+            "https://localhost/search?q=1",
+            "https://example.org/a/../b?q=1",
+            "https://example.org/search?q=bad value",
+            "https://example.org/search?q=bad\nvalue",
+        ] {
+            assert!(parse_live_location(invalid, "example.org").is_err(), "{invalid}");
+        }
+        Ok(())
     }
 }

@@ -817,32 +817,195 @@ fn tokenize_content_stream(data: &[u8]) -> Vec<ContentToken> {
 
 /// Skip inline image dictionary and binary data from `BI` through `EI`.
 fn skip_inline_image(cur: &mut Cursor<'_>) {
-    // Advance until whitespace-delimited `ID`, then scan for whitespace + `EI` + whitespace/EOF.
+    let mut ascii_filter = false;
+    let mut found_id = false;
     while cur.pos < cur.data.len() {
         cur.skip_ws_and_comments();
-        if cur.starts_with(b"ID") && cur.peek_at(2).is_some_and(is_pdf_ws) {
-            cur.advance(3);
-            break;
-        }
-        cur.advance(1);
-    }
-    while cur.pos + 2 <= cur.data.len() {
-        if cur.starts_with(b"EI")
-            && (cur.pos == 0 || is_pdf_ws(cur.data[cur.pos - 1]))
-            && cur
-                .peek_at(2)
-                .is_none_or(|b| is_pdf_ws(b) || is_pdf_delimiter(b))
-        {
-            cur.advance(2);
+        let Some(b) = cur.peek() else {
             return;
+        };
+        match b {
+            b'/' => {
+                if let Ok(name) = parse_name(cur) {
+                    if matches!(
+                        name.as_str(),
+                        "AHx" | "ASCIIHexDecode" | "A85" | "ASCII85Decode"
+                    ) {
+                        ascii_filter = true;
+                    }
+                } else {
+                    cur.advance(1);
+                }
+            }
+            b'(' => {
+                if parse_literal_string(cur).is_err() {
+                    cur.advance(1);
+                }
+            }
+            b'<' => {
+                if cur.peek_at(1) == Some(b'<') {
+                    if crate::office::pdf::parser::parse_object(cur, 0).is_err() {
+                        cur.advance(2);
+                    }
+                } else if parse_hex_string(cur).is_err() {
+                    cur.advance(1);
+                }
+            }
+            b'[' => {
+                if let Ok(PdfObj::Array(items)) =
+                    crate::office::pdf::parser::parse_object(cur, 0)
+                {
+                    for item in items {
+                        if matches!(
+                            item.as_name(),
+                            Some("AHx" | "ASCIIHexDecode" | "A85" | "ASCII85Decode")
+                        ) {
+                            ascii_filter = true;
+                        }
+                    }
+                } else {
+                    cur.advance(1);
+                }
+            }
+            _ => {
+                let start = cur.pos;
+                while let Some(c) = cur.peek() {
+                    if is_pdf_ws(c) || is_pdf_delimiter(c) {
+                        break;
+                    }
+                    cur.advance(1);
+                }
+                if cur.pos == start {
+                    cur.advance(1);
+                    continue;
+                }
+                if &cur.data[start..cur.pos] == b"ID" {
+                    // ISO 32000-1 §8.9.7: ID is followed by a single whitespace byte
+                    // before raw inline image bytes.
+                    if cur.peek().is_some_and(is_pdf_ws) {
+                        cur.advance(1);
+                    }
+                    found_id = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !found_id {
+        cur.pos = cur.data.len();
+        return;
+    }
+
+    let mut fallback_end: Option<usize> = None;
+    while cur.pos + 2 <= cur.data.len() {
+        let prev_ok = cur.pos == 0
+            || is_pdf_ws(cur.data[cur.pos - 1])
+            || (ascii_filter && cur.data[cur.pos - 1] == b'>');
+        let next_ok = cur
+            .peek_at(2)
+            .is_none_or(|b| is_pdf_ws(b) || is_pdf_delimiter(b));
+        if cur.starts_with(b"EI") && prev_ok && next_ok {
+            let after = cur.pos + 2;
+            if looks_like_post_ei_stream(cur.data, after) {
+                cur.pos = after;
+                return;
+            }
+            fallback_end = Some(after);
         }
         cur.advance(1);
     }
-    cur.pos = cur.data.len();
+    cur.pos = fallback_end.unwrap_or(cur.data.len());
+}
+
+fn looks_like_post_ei_stream(data: &[u8], start: usize) -> bool {
+    let mut i = start;
+    let mut checked = 0usize;
+    while i < data.len() && checked < 24 {
+        let b = data[i];
+        if b == b'%' {
+            while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            let end = data.len().min(i + 1024);
+            let mut sub = Cursor::new(&data[i..end], 0);
+            return parse_literal_string(&mut sub).is_ok();
+        }
+        if b == b'<' && data.get(i + 1) != Some(&b'<') {
+            let end = data.len().min(i + 1024);
+            let mut sub = Cursor::new(&data[i..end], 0);
+            return parse_hex_string(&mut sub).is_ok();
+        }
+        if !is_pdf_ws(b) && !(0x21..=0x7E).contains(&b) {
+            return false;
+        }
+        i += 1;
+        checked += 1;
+    }
+    true
 }
 
 fn push_unique(vec: &mut Vec<String>, item: String) {
     if !vec.contains(&item) {
         vec.push(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extract_tokens_strings(stream: &[u8]) -> (bool, Vec<String>) {
+        let tokens = tokenize_content_stream(stream);
+        let mut saw_bi = false;
+        let mut texts = Vec::new();
+        let mut last_str: Option<Vec<u8>> = None;
+        for tok in tokens {
+            match tok {
+                ContentToken::Operand(PdfObj::Str(s)) => last_str = Some(s),
+                ContentToken::Operator(op) if op == "BI" => saw_bi = true,
+                ContentToken::Operator(op) if op == "Tj" => {
+                    if let Some(s) = last_str.take() {
+                        texts.push(String::from_utf8_lossy(&s).into_owned());
+                    }
+                }
+                ContentToken::Operator(_) => last_str = None,
+                _ => {}
+            }
+        }
+        (saw_bi, texts)
+    }
+
+    #[test]
+    fn inline_image_with_stray_delimiters_and_false_ei_preserves_following_text() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"BT /F1 12 Tf (Before image) Tj ET\n");
+        stream.extend_from_slice(b"q BI /W 2 /H 2 /BPC 8 /CS /RGB ID ");
+        // Raw binary payload containing unclosed '(', '<', NUL, high bytes, and false " EI ".
+        stream.extend_from_slice(b"\x28\x3c\x00\xff EI \x01\xfe\x80(broken EI<ZZZ\nEI\nQ\n");
+        stream.extend_from_slice(b"BT /F1 12 Tf (After image) Tj ET\n");
+
+        let (saw_bi, texts) = extract_tokens_strings(&stream);
+        assert!(saw_bi);
+        assert_eq!(texts, vec!["Before image", "After image"]);
+    }
+
+    #[test]
+    fn inline_image_dict_names_ending_in_id_and_ascii_hex_ei_parse_cleanly() {
+        // Dictionary contains `/CID` and `(ID )` before actual `ID`, and `/AHx` ends with `>EI`.
+        let stream = b"BT (Start) Tj ET\nBI /W 1 /H 1 /BPC 8 /CS /CID /Title (ID ) /F /AHx ID FF>EI\nBT (End) Tj ET";
+        let (saw_bi, texts) = extract_tokens_strings(stream);
+        assert!(saw_bi);
+        assert_eq!(texts, vec!["Start", "End"]);
+    }
+
+    #[test]
+    fn truncated_inline_image_terminates_cleanly() {
+        let stream = b"BT (Only before) Tj ET\nBI /W 1 /H 1 ID \x28\x3c\xff";
+        let (saw_bi, texts) = extract_tokens_strings(stream);
+        assert!(saw_bi);
+        assert_eq!(texts, vec!["Only before"]);
     }
 }

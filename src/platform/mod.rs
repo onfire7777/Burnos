@@ -2,6 +2,7 @@
 pub(crate) mod applications;
 pub mod audio;
 pub mod build;
+pub mod clipboard;
 pub(crate) mod folders;
 pub(crate) mod microphone;
 pub(crate) mod process;

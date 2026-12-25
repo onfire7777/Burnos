@@ -323,7 +323,8 @@ impl History {
 
     /// Attach derived text to one still-live image without refreshing its TTL.
     /// Fail closed: if the result cannot be screened and retained within budget,
-    /// forget the source image too. The handle must belong to this same session.
+    /// forget the source image too. Evicts oldest other entries under `max_total_bytes`
+    /// just like `store()`. The handle must belong to this same session.
     pub fn attach_image_text(
         &mut self,
         now_ms: u64,
@@ -332,15 +333,16 @@ impl History {
     ) -> Result<(), Error> {
         self.prune(now_ms);
         let budget = self.budget();
-        let entry = self
-            .items
-            .iter_mut()
-            .find(|e| e.id == id && e.image().is_some())
-            .ok_or(Error::MissingImage)?;
-        let base = entry.bytes - entry.image_text().map_or(0, |s| 5 + s.len());
-        let others = self.used - entry.bytes;
-        let room = budget.min(self.limits.max_total_bytes - others);
-        if text.len() > room.saturating_sub(base + 5) {
+        let (base, old_bytes) = {
+            let entry = self
+                .items
+                .iter()
+                .find(|e| e.id == id && e.image().is_some())
+                .ok_or(Error::MissingImage)?;
+            let base = entry.bytes - entry.image_text().map_or(0, |s| 5 + s.len());
+            (base, entry.bytes)
+        };
+        if text.len() > budget.saturating_sub(base + 5) {
             self.remove(id);
             return Err(Error::TooLarge);
         }
@@ -352,9 +354,22 @@ impl History {
             self.remove(id);
             return Err(e);
         }
-        entry.bytes = base + 5 + text.len();
+        let new_bytes = base + 5 + text.len();
+        let mut others = self.used - old_bytes;
+        while others > self.limits.max_total_bytes - new_bytes {
+            let victim = self
+                .items
+                .iter()
+                .rposition(|e| e.id != id)
+                .expect("new_bytes fits within max_total_bytes");
+            let old = self.items.remove(victim).unwrap();
+            self.used -= old.bytes;
+            others -= old.bytes;
+        }
+        let entry = self.items.iter_mut().find(|e| e.id == id).unwrap();
+        entry.bytes = new_bytes;
         entry.image_text = Some(text);
-        self.used = others + entry.bytes;
+        self.used = others + new_bytes;
         Ok(())
     }
 
@@ -368,6 +383,17 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_png() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(png::ColorType::Grayscale);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[0, 255]).unwrap();
+        }
+        bytes
+    }
 
     #[test]
     fn v1_fingerprint_matches_independent_fixture() -> Result<(), Error> {
@@ -396,5 +422,126 @@ mod tests {
             );
         }
         assert_eq!(history.entries(0).count(), 0);
+    }
+
+    #[test]
+    fn attach_image_text_evicts_older_entries_instead_of_deleting_live_image() {
+        let png = test_png();
+        let img_base = 10 + png.len();
+        let old_text = "x".repeat(40);
+        let old_size = 10 + old_text.len();
+        let limits = Limits {
+            max_entry_bytes: img_base + 30,
+            max_total_bytes: img_base + old_size + 5,
+            ..Limits::default()
+        };
+        let mut h = History::new(limits).unwrap();
+        let Recorded::Inserted(old_id) = h
+            .capture(1, Policy::LocalOnly, || vec![Format::Text(old_text.clone())])
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+        let Recorded::Inserted(img_id) = h
+            .capture(2, Policy::LocalOnly, || vec![Format::Png(png.clone())])
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+        assert_eq!(h.entries(2).count(), 2);
+
+        // Derived text fits within `max_entry_bytes` (+20 bytes), but total would exceed
+        // `max_total_bytes` unless the older text entry is evicted.
+        h.attach_image_text(3, img_id, "recognized text".into())
+            .unwrap();
+        let ids: Vec<Id> = h.entries(3).map(Entry::id).collect();
+        assert_eq!(ids, vec![img_id]);
+        assert!(!ids.contains(&old_id));
+        assert_eq!(
+            h.entries(3).next().unwrap().image_text(),
+            Some("recognized text")
+        );
+        assert_eq!(h.used, img_base + 5 + "recognized text".len());
+    }
+
+    #[test]
+    fn attach_image_text_evicts_other_entries_when_image_is_oldest() {
+        let png = test_png();
+        let img_base = 10 + png.len();
+        let newer_text = "y".repeat(40);
+        let newer_size = 10 + newer_text.len();
+        let limits = Limits {
+            max_entry_bytes: img_base + 30,
+            max_total_bytes: img_base + newer_size + 5,
+            ..Limits::default()
+        };
+        let mut h = History::new(limits).unwrap();
+        let Recorded::Inserted(img_id) = h
+            .capture(1, Policy::LocalOnly, || vec![Format::Png(png.clone())])
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+        let Recorded::Inserted(newer_id) = h
+            .capture(2, Policy::LocalOnly, || vec![Format::Text(newer_text)])
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+
+        // Even though the image is at the back (oldest), attaching OCR text must keep the
+        // live image alive and evict the other entry rather than popping itself.
+        h.attach_image_text(3, img_id, "late ocr result".into())
+            .unwrap();
+        let ids: Vec<Id> = h.entries(3).map(Entry::id).collect();
+        assert_eq!(ids, vec![img_id]);
+        assert!(!ids.contains(&newer_id));
+        assert_eq!(
+            h.entries(3).next().unwrap().image_text(),
+            Some("late ocr result")
+        );
+    }
+
+    #[test]
+    fn attach_image_text_fails_closed_without_evicting_others_on_budget_or_secret_failure() {
+        let png = test_png();
+        let img_base = 10 + png.len();
+        let limits = Limits {
+            max_entry_bytes: img_base + 15,
+            max_total_bytes: img_base + 100,
+            ..Limits::default()
+        };
+        let mut h = History::new(limits).unwrap();
+        let Recorded::Inserted(keep_id) = h
+            .capture(1, Policy::LocalOnly, || vec![Format::Text("keep me".into())])
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+        let Recorded::Inserted(img_id) = h
+            .capture(2, Policy::LocalOnly, || vec![Format::Png(png.clone())])
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+        // Exceeds single-entry budget -> drops live image, keeps unrelated entry intact.
+        assert_eq!(
+            h.attach_image_text(3, img_id, "0123456789abcdef".into()),
+            Err(Error::TooLarge)
+        );
+        assert_eq!(h.entries(3).map(Entry::id).collect::<Vec<_>>(), vec![keep_id]);
+
+        // Sensitive derived text -> drops live image, keeps unrelated entry intact.
+        let Recorded::Inserted(img_id2) = h
+            .capture(4, Policy::LocalOnly, || vec![Format::Png(png)])
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+        assert_eq!(
+            h.attach_image_text(5, img_id2, "pwd=1234".into()),
+            Err(Error::Sensitive)
+        );
+        assert_eq!(h.entries(5).map(Entry::id).collect::<Vec<_>>(), vec![keep_id]);
     }
 }

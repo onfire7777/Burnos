@@ -239,6 +239,10 @@ impl OfficeRegistry {
         cancel: &Cancel,
     ) -> OfficeResult<WorkspaceSearchReport> {
         query.validate()?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(OfficeError::invalid_operation("Workspace search cancelled"));
+        }
+        let _ = resolve_workspace_path(workspace_root, dir)?;
         let mut todo = vec![dir.to_owned()];
         let mut hits = Vec::new();
         let mut errors = Vec::new();
@@ -251,10 +255,33 @@ impl OfficeRegistry {
             if cancel.load(Ordering::Relaxed) {
                 return Err(OfficeError::invalid_operation("Workspace search cancelled"));
             }
-            let abs_dir = resolve_workspace_path(workspace_root, &rel_dir)?;
-            let mut entries: Vec<_> = fs::read_dir(&abs_dir)?
-                .take(2_001 - visited_entries)
-                .collect::<std::io::Result<_>>()?;
+            let abs_dir = match resolve_workspace_path(workspace_root, &rel_dir) {
+                Ok(p) => p,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
+            let read_dir = match fs::read_dir(&abs_dir) {
+                Ok(rd) => rd,
+                Err(err) => {
+                    errors.push(OfficeError::io(format!(
+                        "Could not read folder '{}': {err}",
+                        rel_dir.display()
+                    )));
+                    continue;
+                }
+            };
+            let mut entries = Vec::new();
+            for res in read_dir.take(2_001 - visited_entries) {
+                match res {
+                    Ok(entry) => entries.push(entry),
+                    Err(err) => errors.push(OfficeError::io(format!(
+                        "Could not inspect entry in '{}': {err}",
+                        rel_dir.display()
+                    ))),
+                }
+            }
             entries.sort_by_key(|e| e.file_name());
 
             for entry in entries {
@@ -276,7 +303,7 @@ impl OfficeRegistry {
                 let Ok(ft) = entry.file_type() else {
                     continue;
                 };
-                if ft.is_symlink() {
+                if ft.is_symlink() || is_windows_reparse_point(&entry) {
                     continue;
                 }
                 let rel_path = rel_dir.join(&name);
@@ -626,6 +653,26 @@ fn resolve_writable_target(root: &Path, rel: &Path) -> OfficeResult<PathBuf> {
     Ok(dest)
 }
 
+#[cfg(any(windows, test))]
+fn has_reparse_point_attr(file_attributes: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn is_windows_reparse_point(entry: &fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let meta = fs::symlink_metadata(entry.path()).or_else(|_| entry.metadata());
+        return meta.is_ok_and(|m| has_reparse_point_attr(m.file_attributes()));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        false
+    }
+}
+
 fn map_resolve_error(rel: &Path, err: Box<dyn std::error::Error + Send + Sync>) -> OfficeError {
     if let Some(io_err) = err.downcast_ref::<std::io::Error>()
         && io_err.kind() == std::io::ErrorKind::NotFound
@@ -633,4 +680,87 @@ fn map_resolve_error(rel: &Path, err: Box<dyn std::error::Error + Send + Sync>) 
         return OfficeError::file_not_found(rel);
     }
     OfficeError::outside_workspace(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::office::error::ErrorCode;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "burnos-office-reg-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn reparse_point_attribute_bit_matches_windows_junction_flag() {
+        assert!(has_reparse_point_attr(0x400));
+        assert!(has_reparse_point_attr(0x410));
+        assert!(!has_reparse_point_attr(0x10));
+        assert!(!has_reparse_point_attr(0));
+    }
+
+    #[test]
+    fn search_workspace_records_per_dir_errors_without_aborting_walk() {
+        let root = temp_dir("walk");
+        let good = root.join("good");
+        let blocked = root.join("blocked");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(good.join("notes.md"), "# Roadmap\n\nNeedle value\n").unwrap();
+        fs::write(blocked.join("hidden.md"), "Needle hidden\n").unwrap();
+
+        let reg = OfficeRegistry::with_builtins();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Invalid root dir still fails upfront.
+        let err = reg
+            .search_workspace(
+                &root,
+                Path::new("../outside"),
+                &SearchQuery::substring("Needle"),
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::OutsideWorkspace);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+            let restricted = fs::read_dir(&blocked).is_err();
+            let report = reg
+                .search_workspace(
+                    &root,
+                    Path::new(""),
+                    &SearchQuery::substring("Needle"),
+                    &cancel,
+                )
+                .unwrap();
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(
+                report
+                    .hits
+                    .iter()
+                    .any(|h| h.path == Path::new("good/notes.md")),
+                "good subdir hits should survive unreadable sibling: {report:?}"
+            );
+            if restricted {
+                assert!(
+                    !report.errors.is_empty(),
+                    "unreadable subdir error must be recorded in report.errors"
+                );
+            }
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

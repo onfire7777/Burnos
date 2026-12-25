@@ -101,7 +101,12 @@ pub(super) fn direct_agent(raw: &str) -> Option<brain::Tool> {
 }
 pub(super) fn agent_visit(goal: &str, url: &str, mode: Mode) -> Result<(Action, String)> {
     let page = PageUrl::spoken(url)?;
-    let name = goal.replace(" dot ", ".").replace(" dash ", "-");
+    let mut name = goal.to_owned();
+    for (spoken, symbol) in [(" dot ", "."), (" dash ", "-")] {
+        for (start, _) in name.to_ascii_lowercase().rmatch_indices(spoken) {
+            name.replace_range(start..start + spoken.len(), symbol);
+        }
+    }
     let named = name.split_whitespace().any(|part| {
         let part = part.trim_matches(['“', '”', '"', '(', ')', ',', '!', '?']);
         part.contains('.') && PageUrl::spoken(part).is_ok_and(|p| p == page)
@@ -362,6 +367,9 @@ impl Reader {
                 return Err("That's the last page of results.".into());
             }
             Some(true) => menu.first += COUNT,
+            Some(false) if menu.first == 0 => {
+                return Err("That's the first page.".into());
+            }
             Some(false) => menu.first = menu.first.saturating_sub(COUNT),
             None => {}
         }
@@ -511,6 +519,7 @@ impl Reader {
         match dir {
             Some(true) if m.index + 1 >= count => return Err("That was the last match.".into()),
             Some(true) => m.index += 1,
+            Some(false) if m.index == 0 => return Err("That's the first match.".into()),
             Some(false) => m.index = m.index.saturating_sub(1),
             None => {}
         }
@@ -764,8 +773,12 @@ impl Harness {
             ],
         )
         .or_else(|| {
-            line.strip_prefix("read ")
-                .filter(|s| s.contains(" dot ") || (!s.contains(' ') && s.contains('.')))
+            line.strip_prefix("read ").filter(|s| {
+                let normalized = s.replace(" dot ", ".").replace(" dash ", "-");
+                !normalized.contains(' ')
+                    && normalized.contains('.')
+                    && !crate::web::looks_like_local_file(s)
+            })
         }) {
             let url = PageUrl::spoken(&recall::spoken_tail(raw, site))?;
             return Ok(Some(self.request_page(url)));
@@ -786,7 +799,11 @@ impl Harness {
         }
         let r = match line {
             "close page" | "close this page" | "close the page" | "close reader"
-            | "close web reader" | "close the reader" | "clear web pages" => {
+            | "close web reader" | "close the reader" | "clear web pages" | "close website"
+            | "close this website" | "close the website" | "close web page"
+            | "close this web page" | "close the web page" | "close webpage"
+            | "close this webpage" | "close the webpage" | "close live website"
+            | "close the live website" => {
                 self.close_reader();
                 Reply::new(Card::Browser, "Reader closed.")
             }
@@ -843,13 +860,17 @@ impl Harness {
                         "open page link ",
                     ],
                 ) {
-                    let i = self.reader.select(Items::Links, s)?;
+                    let i = self
+                        .reader
+                        .select(Items::Links, s.trim_start_matches("number "))?;
                     let url = self.reader.current()?.links[i].target.clone();
                     self.request_page(url)
                 } else if let Some(s) =
                     suffix(line, &["read section ", "read heading ", "go to section "])
                 {
-                    let i = self.reader.select(Items::Headings, s)?;
+                    let i = self
+                        .reader
+                        .select(Items::Headings, s.trim_start_matches("number "))?;
                     self.reader.read(Some(i))?
                 } else if let Some(q) = suffix(
                     line,
@@ -1018,6 +1039,107 @@ mod tests {
         h.hear("close reader");
         assert_eq!(h.hear("read this page").card, Card::Error);
         assert!(h.profile().history.is_empty() && h.profile().jobs.is_empty() && !h.busy());
+        drop(h);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reader_rejects_local_files_and_supports_number_first_bounds_close_and_case_dot() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false),
+        )?;
+
+        // Bare "Read <file>" must never be hijacked as an HTTPS website.
+        for raw in [
+            "Read notes.md",
+            "Read Cargo.toml",
+            "Read readme dot md",
+            "Read readme dot md out loud",
+            "Read src/lib.rs",
+            "Read ./notes.com",
+            "Read docs/report.pdf",
+            "Read main.c",
+        ] {
+            let norm = normal(raw);
+            let line = commands::polite(&norm);
+            assert!(
+                h.reader_command(line, raw)?.is_none(),
+                "reader_command must not hijack local file: {raw}"
+            );
+        }
+        // Legitimate domains and explicit web prefixes still propose a review.
+        let r = h.reader_command("read example.org", "Read example.org")?;
+        assert!(matches!(r, Some(ref rep) if rep.card == Card::Approval && rep.text.contains("https://example.org/")));
+        h.hear("cancel");
+        let r = h.reader_command("read website notes.md", "Read website notes.md")?;
+        assert!(matches!(r, Some(ref rep) if rep.card == Card::Approval && rep.text.contains("https://notes.md/")));
+        h.hear("cancel");
+
+        // Case-insensitive " dot " / " dash " in agent_visit preserves path casing.
+        assert!(
+            agent_visit(
+                "Read website My Dash Docs Dot Example DOT ORG/Guide",
+                "https://my-docs.example.org/Guide",
+                Mode::Overview
+            )
+            .is_ok()
+        );
+
+        let page = Page::parse(
+            PageUrl::spoken("example.org/News")?,
+            r#"<title>Test</title><h1>Start</h1><p>Alpha one.</p><h2>Second</h2><p>Alpha two.</p>
+            <a href="https://other.org/One">First</a><a href="/Two">Second</a>"#,
+        )?;
+        h.reader.visit(page)?;
+
+        // "number " prefix on read section / follow link.
+        assert!(matches!(h.hear("Show page headings").view, View::Website(_)));
+        let err = h.hear("Previous headings");
+        assert_eq!(err.card, Card::Error);
+        assert_eq!(err.text, "That's the first page.");
+        let sec = h.hear("Read section number 1");
+        assert!(sec.text.contains("Alpha one") && !sec.text.contains("Alpha two"), "{}", sec.text);
+
+        assert!(matches!(h.hear("Show page links").view, View::Website(_)));
+        let err = h.hear("Previous links");
+        assert_eq!(err.card, Card::Error);
+        assert_eq!(err.text, "That's the first page.");
+        let link = h.hear("Follow link number 1");
+        assert_eq!(link.card, Card::Approval, "{}", link.text);
+        assert!(link.text.contains("https://other.org/One"));
+        h.hear("cancel");
+
+        // Offset-0 previous match message.
+        assert!(h.hear("Find on page alpha").text.contains("1 of 2"));
+        let first_match = h.hear("Previous match");
+        assert_eq!(first_match.card, Card::Error);
+        assert_eq!(first_match.text, "That's the first match.");
+
+        // Website close aliases close the reader cleanly.
+        for alias in [
+            "Close website",
+            "Close this website",
+            "Close web page",
+            "Close live website",
+        ] {
+            h.reader.visit(Page::parse(
+                PageUrl::spoken("example.org")?,
+                "<p>Hello world</p>",
+            )?)?;
+            let norm = normal(alias);
+            let line = commands::polite(&norm);
+            let closed = h
+                .reader_command(line, alias)?
+                .expect("reader_command should handle close alias");
+            assert_eq!(closed.card, Card::Browser, "{alias}: {closed:?}");
+            assert!(h.reader.current().is_err(), "{alias} should close reader");
+        }
+
         drop(h);
         std::fs::remove_dir_all(dir)?;
         Ok(())

@@ -89,6 +89,42 @@ pub(crate) fn encode(query: &str) -> String {
     out
 }
 
+const LOCAL_FILE_EXTENSIONS: &[&str] = &[
+    "md", "txt", "rs", "toml", "json", "yaml", "yml", "py", "js", "ts", "css", "html", "xml",
+    "csv", "log", "sh", "c", "h", "cpp", "go", "java", "docx", "xlsx", "pptx", "pdf", "png",
+    "jpg", "wav", "mp3", "zip",
+];
+
+pub(crate) fn looks_like_local_file(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return false;
+    }
+    let without_trailing_slash = lower.strip_suffix('/').unwrap_or(&lower);
+    if lower.starts_with("./")
+        || lower.starts_with("../")
+        || lower.starts_with('/')
+        || lower.contains('\\')
+        || lower.contains(" slash ")
+        || without_trailing_slash.contains('/')
+    {
+        return true;
+    }
+    let normalized = without_trailing_slash
+        .replace(" dot ", ".")
+        .replace(" dash ", "-");
+    if let Some((_, ext)) = normalized.rsplit_once('.')
+        && LOCAL_FILE_EXTENSIONS.contains(&ext)
+    {
+        return true;
+    }
+    false
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) struct Site {
     url: String,
@@ -155,8 +191,19 @@ impl Site {
                 review: None,
             }));
         }
-        if !explicit_web && !s.contains('.') && !s.contains(" dot ") {
-            return Ok(None);
+        if !explicit_web {
+            let lower = s.to_ascii_lowercase();
+            if (!lower.contains('.') && !lower.contains(" dot ")) || looks_like_local_file(s) {
+                return Ok(None);
+            }
+            let probe = lower
+                .strip_prefix("https://")
+                .unwrap_or(&lower)
+                .replace(" dot ", ".")
+                .replace(" dash ", "-");
+            if probe.contains(' ') {
+                return Ok(None);
+            }
         }
         let name = s
             .strip_prefix("https://")
@@ -198,5 +245,55 @@ impl Site {
             label: name.to_owned(),
             review: Some(format!("Open https://{name}/ in your browser?")),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_explicit_site_home_never_hijacks_local_files_or_relative_paths() -> Result<()> {
+        for ext in LOCAL_FILE_EXTENSIONS {
+            let file = format!("notes.{ext}");
+            assert_eq!(Site::home(&file, false)?, None, "{file}");
+            let spoken = format!("notes dot {ext}");
+            assert_eq!(Site::home(&spoken, false)?, None, "{spoken}");
+        }
+        for local in [
+            "notes.md",
+            "Cargo.toml",
+            "README.MD",
+            "readme dot md",
+            "src/lib.rs",
+            "./notes.com",
+            "../notes.org",
+            "docs/guide.pdf",
+            "docs/example.com",
+            "src\\lib.rs",
+            "src slash lib dot rs",
+            "the readme.md file",
+        ] {
+            assert_eq!(Site::home(local, false)?, None, "{local}");
+        }
+        // Explicit web requests still allow ccTLDs like .rs or .md.
+        assert_eq!(
+            Site::home("docs.rs", true)?.unwrap().url(),
+            "https://docs.rs/"
+        );
+        assert_eq!(
+            Site::home("news.md", true)?.unwrap().url(),
+            "https://news.md/"
+        );
+        // Legitimate domains still work without explicit_web.
+        assert_eq!(
+            Site::home("example.com", false)?.unwrap().url(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            Site::home("example dot org", false)?.unwrap().url(),
+            "https://example.org/"
+        );
+        Ok(())
     }
 }

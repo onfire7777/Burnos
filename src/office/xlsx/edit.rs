@@ -1026,6 +1026,12 @@ fn patch_worksheet_xml(
     Ok(out)
 }
 
+fn xml_ns_prefix(raw_name: &str) -> String {
+    raw_name
+        .rsplit_once(':')
+        .map_or_else(String::new, |(p, _)| format!("{p}:"))
+}
+
 fn rebuild_sheet_data(
     xml: &str,
     sheet_data: &XmlNode,
@@ -1033,16 +1039,23 @@ fn rebuild_sheet_data(
     part_name: &str,
     styles: &StyleTable,
 ) -> OfficeResult<String> {
-    // Handle self-closing `<sheetData/>`.
+    let prefix = xml_ns_prefix(&sheet_data.raw_name);
+    // Handle self-closing `<sheetData/>` / `<x:sheetData/>`.
     let Some((inner_start, inner_end)) = sheet_data.inner_span else {
-        let mut out = String::from("<sheetData>");
+        let self_close = &xml[sheet_data.span.0..sheet_data.span.1];
+        let open_prefix = self_close
+            .strip_suffix("/>")
+            .unwrap_or(self_close)
+            .trim_end();
+        let mut out = String::from(open_prefix);
+        out.push('>');
         for (&row_num, row_writes) in writes_by_row {
-            let row_xml = render_new_row(row_num, row_writes);
+            let row_xml = render_new_row(&prefix, row_num, row_writes);
             if !row_xml.is_empty() {
                 out.push_str(&row_xml);
             }
         }
-        out.push_str("</sheetData>");
+        out.push_str(&format!("</{}>", sheet_data.raw_name));
         return Ok(out);
     };
 
@@ -1083,14 +1096,15 @@ fn rebuild_sheet_data(
             let (new_r, new_writes) = pending_rows[pending_idx];
             out.push_str(&xml[cursor..row_node.span.0]);
             cursor = row_node.span.0;
-            out.push_str(&render_new_row(new_r, new_writes));
+            out.push_str(&render_new_row(&prefix, new_r, new_writes));
             pending_idx += 1;
         }
 
         if pending_idx < pending_rows.len() && pending_rows[pending_idx].0 == *row_num {
             let (_, row_writes) = pending_rows[pending_idx];
             out.push_str(&xml[cursor..row_node.span.0]);
-            let patched_row = patch_existing_row(xml, *row_num, row_node, row_writes, styles)?;
+            let patched_row =
+                patch_existing_row(xml, &prefix, *row_num, row_node, row_writes, styles)?;
             out.push_str(&patched_row);
             cursor = row_node.span.1;
             pending_idx += 1;
@@ -1102,7 +1116,7 @@ fn rebuild_sheet_data(
     out.push_str(&xml[cursor..inner_end]);
     while pending_idx < pending_rows.len() {
         let (new_r, new_writes) = pending_rows[pending_idx];
-        out.push_str(&render_new_row(new_r, new_writes));
+        out.push_str(&render_new_row(&prefix, new_r, new_writes));
         pending_idx += 1;
     }
 
@@ -1112,6 +1126,7 @@ fn rebuild_sheet_data(
 
 fn patch_existing_row(
     xml: &str,
+    prefix: &str,
     row_num: u32,
     row_node: &XmlNode,
     writes: &[&PlannedCellWrite],
@@ -1127,7 +1142,7 @@ fn patch_existing_row(
         let mut out = String::from(open_prefix);
         out.push('>');
         for w in &sorted_writes {
-            if let Some(cell_xml) = render_cell_xml(w, None) {
+            if let Some(cell_xml) = render_cell_xml(prefix, w, None, false) {
                 out.push_str(&cell_xml);
             }
         }
@@ -1157,11 +1172,11 @@ fn patch_existing_row(
     out.push_str(open_tag);
     let mut cursor = inner_start;
 
-    for (col, cell_node) in &existing_cells {
+    for (idx, (col, cell_node)) in existing_cells.iter().enumerate() {
         while w_idx < sorted_writes.len() && sorted_writes[w_idx].coord.col < *col {
             out.push_str(&xml[cursor..cell_node.span.0]);
             cursor = cell_node.span.0;
-            if let Some(cell_xml) = render_cell_xml(sorted_writes[w_idx], None) {
+            if let Some(cell_xml) = render_cell_xml(prefix, sorted_writes[w_idx], None, false) {
                 out.push_str(&cell_xml);
             }
             w_idx += 1;
@@ -1177,7 +1192,17 @@ fn patch_existing_row(
                 }
                 true
             });
-            if let Some(cell_xml) = render_cell_xml(sorted_writes[w_idx], preserved_style) {
+            // Keep an explicit `<c r="..."/>` placeholder when any following sibling
+            // lacks `r="..."` so clearing this cell never shifts later columns left.
+            let following_implicit = existing_cells[idx + 1..]
+                .iter()
+                .any(|(_, sibling)| sibling.attr("r").is_none());
+            if let Some(cell_xml) = render_cell_xml(
+                prefix,
+                sorted_writes[w_idx],
+                preserved_style,
+                following_implicit,
+            ) {
                 out.push_str(&cell_xml);
             }
             cursor = cell_node.span.1;
@@ -1187,7 +1212,7 @@ fn patch_existing_row(
 
     out.push_str(&xml[cursor..inner_end]);
     while w_idx < sorted_writes.len() {
-        if let Some(cell_xml) = render_cell_xml(sorted_writes[w_idx], None) {
+        if let Some(cell_xml) = render_cell_xml(prefix, sorted_writes[w_idx], None, false) {
             out.push_str(&cell_xml);
         }
         w_idx += 1;
@@ -1197,22 +1222,27 @@ fn patch_existing_row(
     Ok(out)
 }
 
-fn render_new_row(row_num: u32, writes: &[&PlannedCellWrite]) -> String {
+fn render_new_row(prefix: &str, row_num: u32, writes: &[&PlannedCellWrite]) -> String {
     let mut sorted: Vec<&PlannedCellWrite> = writes.to_vec();
     sorted.sort_by_key(|w| w.coord.col);
     let mut cells_xml = String::new();
     for w in sorted {
-        if let Some(c) = render_cell_xml(w, None) {
+        if let Some(c) = render_cell_xml(prefix, w, None, false) {
             cells_xml.push_str(&c);
         }
     }
     if cells_xml.is_empty() {
         return String::new();
     }
-    format!("<row r=\"{row_num}\">{cells_xml}</row>")
+    format!("<{prefix}row r=\"{row_num}\">{cells_xml}</{prefix}row>")
 }
 
-fn render_cell_xml(write: &PlannedCellWrite, preserved_style: Option<&str>) -> Option<String> {
+fn render_cell_xml(
+    prefix: &str,
+    write: &PlannedCellWrite,
+    preserved_style: Option<&str>,
+    keep_empty_stub: bool,
+) -> Option<String> {
     let a1 = write.coord.to_a1();
     let style_attr = preserved_style
         .map(|s| format!(" s=\"{}\"", escape_attr(s)))
@@ -1221,27 +1251,31 @@ fn render_cell_xml(write: &PlannedCellWrite, preserved_style: Option<&str>) -> O
     if let Some(formula) = &write.new_formula {
         let expr = escape_text(strip_formula_prefix(formula));
         if !write.explicit_cached_value || write.new_value.is_empty() {
-            return Some(format!("<c r=\"{a1}\"{style_attr}><f>{expr}</f></c>"));
+            return Some(format!(
+                "<{prefix}c r=\"{a1}\"{style_attr}><{prefix}f>{expr}</{prefix}f></{prefix}c>"
+            ));
         }
         return match &write.new_value {
-            CellValue::Empty => Some(format!("<c r=\"{a1}\"{style_attr}><f>{expr}</f></c>")),
+            CellValue::Empty => Some(format!(
+                "<{prefix}c r=\"{a1}\"{style_attr}><{prefix}f>{expr}</{prefix}f></{prefix}c>"
+            )),
             CellValue::Number(n) => Some(format!(
-                "<c r=\"{a1}\"{style_attr}><f>{expr}</f><v>{n}</v></c>"
+                "<{prefix}c r=\"{a1}\"{style_attr}><{prefix}f>{expr}</{prefix}f><{prefix}v>{n}</{prefix}v></{prefix}c>"
             )),
             CellValue::Bool(b) => Some(format!(
-                "<c r=\"{a1}\"{style_attr} t=\"b\"><f>{expr}</f><v>{}</v></c>",
+                "<{prefix}c r=\"{a1}\"{style_attr} t=\"b\"><{prefix}f>{expr}</{prefix}f><{prefix}v>{}</{prefix}v></{prefix}c>",
                 if *b { "1" } else { "0" }
             )),
             CellValue::Error(e) => Some(format!(
-                "<c r=\"{a1}\"{style_attr} t=\"e\"><f>{expr}</f><v>{}</v></c>",
+                "<{prefix}c r=\"{a1}\"{style_attr} t=\"e\"><{prefix}f>{expr}</{prefix}f><{prefix}v>{}</{prefix}v></{prefix}c>",
                 escape_text(e)
             )),
             CellValue::Text(s) => Some(format!(
-                "<c r=\"{a1}\"{style_attr} t=\"str\"><f>{expr}</f><v>{}</v></c>",
+                "<{prefix}c r=\"{a1}\"{style_attr} t=\"str\"><{prefix}f>{expr}</{prefix}f><{prefix}v>{}</{prefix}v></{prefix}c>",
                 escape_text(s)
             )),
             CellValue::DateTime(dt) => Some(format!(
-                "<c r=\"{a1}\"{style_attr} t=\"d\"><f>{expr}</f><v>{}</v></c>",
+                "<{prefix}c r=\"{a1}\"{style_attr} t=\"d\"><{prefix}f>{expr}</{prefix}f><{prefix}v>{}</{prefix}v></{prefix}c>",
                 escape_text(dt)
             )),
         };
@@ -1249,8 +1283,9 @@ fn render_cell_xml(write: &PlannedCellWrite, preserved_style: Option<&str>) -> O
 
     match &write.new_value {
         CellValue::Empty => {
-            // Preserve style-only cell stub if styled; otherwise omit empty unstyled cell.
-            preserved_style.map(|_| format!("<c r=\"{a1}\"{style_attr}/>"))
+            // Preserve style-only cell stub or implicit-coordinate anchor; otherwise omit.
+            (preserved_style.is_some() || keep_empty_stub)
+                .then(|| format!("<{prefix}c r=\"{a1}\"{style_attr}/>"))
         }
         CellValue::Text(s) => {
             let needs_space = s.starts_with(char::is_whitespace)
@@ -1262,22 +1297,188 @@ fn render_cell_xml(write: &PlannedCellWrite, preserved_style: Option<&str>) -> O
                 ""
             };
             Some(format!(
-                "<c r=\"{a1}\"{style_attr} t=\"inlineStr\"><is><t{space_attr}>{}</t></is></c>",
+                "<{prefix}c r=\"{a1}\"{style_attr} t=\"inlineStr\"><{prefix}is><{prefix}t{space_attr}>{}</{prefix}t></{prefix}is></{prefix}c>",
                 escape_text(s)
             ))
         }
-        CellValue::Number(n) => Some(format!("<c r=\"{a1}\"{style_attr}><v>{n}</v></c>")),
+        CellValue::Number(n) => Some(format!(
+            "<{prefix}c r=\"{a1}\"{style_attr}><{prefix}v>{n}</{prefix}v></{prefix}c>"
+        )),
         CellValue::Bool(b) => Some(format!(
-            "<c r=\"{a1}\"{style_attr} t=\"b\"><v>{}</v></c>",
+            "<{prefix}c r=\"{a1}\"{style_attr} t=\"b\"><{prefix}v>{}</{prefix}v></{prefix}c>",
             if *b { "1" } else { "0" }
         )),
         CellValue::Error(e) => Some(format!(
-            "<c r=\"{a1}\"{style_attr} t=\"e\"><v>{}</v></c>",
+            "<{prefix}c r=\"{a1}\"{style_attr} t=\"e\"><{prefix}v>{}</{prefix}v></{prefix}c>",
             escape_text(e)
         )),
         CellValue::DateTime(dt) => Some(format!(
-            "<c r=\"{a1}\"{style_attr} t=\"d\"><v>{}</v></c>",
+            "<{prefix}c r=\"{a1}\"{style_attr} t=\"d\"><{prefix}v>{}</{prefix}v></{prefix}c>",
             escape_text(dt)
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::office::backend::DocumentBackend;
+    use crate::office::model::{DocumentContent, ReadOptions};
+    use crate::office::xlsx::XlsxBackend;
+
+    fn minimal_xlsx(sheet1_xml: &str) -> Vec<u8> {
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let workbook = r#"<?xml version="1.0" encoding="UTF-8"?>
+<x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <x:sheets><x:sheet name="Data" sheetId="1" r:id="rId1"/></x:sheets>
+</x:workbook>"#;
+        let wb_rels = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        ZipArchive::build_from_parts([
+            ("[Content_Types].xml", content_types.as_bytes(), false),
+            ("_rels/.rels", root_rels.as_bytes(), false),
+            ("xl/workbook.xml", workbook.as_bytes(), false),
+            ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes(), false),
+            ("xl/worksheets/sheet1.xml", sheet1_xml.as_bytes(), false),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn namespace_prefixed_worksheet_preserves_prefix_and_verifies_roundtrip() {
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <x:sheetData>
+    <x:row r="1"><x:c r="A1"><x:v>10</x:v></x:c></x:row>
+  </x:sheetData>
+</x:worksheet>"#;
+        let orig = minimal_xlsx(sheet);
+        let backend = XlsxBackend;
+        let batch = EditBatch::new(vec![
+            EditOperation::SetCell {
+                sheet: "Data".into(),
+                coord: CellCoord::parse_a1("A1").unwrap(),
+                value: Some(CellValue::Text("Updated".into())),
+                formula: None,
+            },
+            EditOperation::SetCell {
+                sheet: "Data".into(),
+                coord: CellCoord::parse_a1("B2").unwrap(),
+                value: Some(CellValue::Number(42.0)),
+                formula: Some("=21*2".into()),
+            },
+        ]);
+        let proposal = backend
+            .propose_edit_bytes(&orig, Path::new("ns.xlsx"), &batch)
+            .unwrap();
+        let updated = proposal.proposed_bytes().unwrap();
+
+        let limits = backend.capabilities().limits;
+        let zip = ZipArchive::parse(updated, &limits).unwrap();
+        let xml = String::from_utf8(zip.read_entry("xl/worksheets/sheet1.xml", &limits).unwrap())
+            .unwrap();
+        assert!(xml.contains("<x:c r=\"A1\" t=\"inlineStr\"><x:is><x:t>Updated</x:t></x:is></x:c>"), "{xml}");
+        assert!(xml.contains("<x:row r=\"2\"><x:c r=\"B2\"><x:f>21*2</x:f><x:v>42</x:v></x:c></x:row>"), "{xml}");
+        assert!(!xml.contains("<row "), "must not emit unprefixed <row>: {xml}");
+        assert!(!xml.contains("<c "), "must not emit unprefixed <c>: {xml}");
+
+        let rt = backend.verify_round_trip(&orig, updated, &proposal).unwrap();
+        assert!(rt.passed, "round-trip failed: {rt:?}");
+    }
+
+    #[test]
+    fn self_closing_prefixed_sheet_data_expands_with_prefix() {
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData/></x:worksheet>"#;
+        let orig = minimal_xlsx(sheet);
+        let backend = XlsxBackend;
+        let proposal = backend
+            .propose_edit_bytes(
+                &orig,
+                Path::new("empty.xlsx"),
+                &EditBatch::single(EditOperation::SetCell {
+                    sheet: "Data".into(),
+                    coord: CellCoord::parse_a1("A1").unwrap(),
+                    value: Some(CellValue::Number(7.0)),
+                    formula: None,
+                }),
+            )
+            .unwrap();
+        let updated = proposal.proposed_bytes().unwrap();
+        let limits = backend.capabilities().limits;
+        let zip = ZipArchive::parse(updated, &limits).unwrap();
+        let xml = String::from_utf8(zip.read_entry("xl/worksheets/sheet1.xml", &limits).unwrap())
+            .unwrap();
+        assert!(
+            xml.contains("<x:sheetData><x:row r=\"1\"><x:c r=\"A1\"><x:v>7</x:v></x:c></x:row></x:sheetData>"),
+            "{xml}"
+        );
+        let rt = backend.verify_round_trip(&orig, updated, &proposal).unwrap();
+        assert!(rt.passed, "round-trip failed: {rt:?}");
+    }
+
+    #[test]
+    fn clearing_implicit_coordinate_cell_emits_placeholder_and_preserves_siblings() {
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <x:sheetData>
+    <x:row r="1"><x:c><x:v>10</x:v></x:c><x:c><x:v>20</x:v></x:c><x:c><x:v>30</x:v></x:c></x:row>
+  </x:sheetData>
+</x:worksheet>"#;
+        let orig = minimal_xlsx(sheet);
+        let backend = XlsxBackend;
+        let proposal = backend
+            .propose_edit_bytes(
+                &orig,
+                Path::new("implicit.xlsx"),
+                &EditBatch::single(EditOperation::SetCell {
+                    sheet: "Data".into(),
+                    coord: CellCoord::parse_a1("A1").unwrap(),
+                    value: Some(CellValue::Empty),
+                    formula: None,
+                }),
+            )
+            .unwrap();
+        let updated = proposal.proposed_bytes().unwrap();
+
+        let limits = backend.capabilities().limits;
+        let zip = ZipArchive::parse(updated, &limits).unwrap();
+        let xml = String::from_utf8(zip.read_entry("xl/worksheets/sheet1.xml", &limits).unwrap())
+            .unwrap();
+        assert!(
+            xml.contains("<x:c r=\"A1\"/><x:c><x:v>20</x:v></x:c><x:c><x:v>30</x:v></x:c>"),
+            "{xml}"
+        );
+
+        let rt = backend.verify_round_trip(&orig, updated, &proposal).unwrap();
+        assert!(rt.passed, "round-trip failed: {rt:?}");
+
+        let doc = backend
+            .read_bytes(updated, Some(Path::new("implicit.xlsx")), &ReadOptions::default())
+            .unwrap();
+        let DocumentContent::Workbook { sheets, .. } = doc.content else {
+            panic!("expected workbook");
+        };
+        assert!(sheets[0].cell_a1("A1").unwrap().is_none());
+        assert_eq!(
+            sheets[0].cell_a1("B1").unwrap().unwrap().value,
+            CellValue::Number(20.0)
+        );
+        assert_eq!(
+            sheets[0].cell_a1("C1").unwrap().unwrap().value,
+            CellValue::Number(30.0)
+        );
     }
 }

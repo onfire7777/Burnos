@@ -1,6 +1,7 @@
 //! A resident, CPU-only decoder. No local server and no automatic network fallback.
 //! An agent can propose actions. Only the owner of the active turn can authorize them.
 mod choice;
+pub mod context_window;
 mod dispatch;
 pub(crate) mod evidence;
 mod hosted;

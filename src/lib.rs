@@ -51,6 +51,7 @@ pub mod orchestration;
 pub mod phonemes;
 pub mod platform;
 mod privacy;
+pub mod scheduler;
 pub mod store;
 pub mod tools;
 pub mod ui;

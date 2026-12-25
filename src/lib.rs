@@ -52,6 +52,7 @@ pub mod phonemes;
 pub mod platform;
 mod privacy;
 pub mod store;
+pub mod teams;
 pub mod tools;
 pub mod ui;
 pub mod usage;

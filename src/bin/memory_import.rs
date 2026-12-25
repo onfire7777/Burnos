@@ -331,6 +331,7 @@ mod tests {
 
         let lock = fs::OpenOptions::new()
             .create(true)
+            .truncate(true)
             .write(true)
             .open(v2.join("active.lock"))?;
         lock.lock()?;

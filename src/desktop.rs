@@ -24,6 +24,7 @@ pub enum Command {
     Zoom(bool),
     Type(String),
     Press(String),
+    KeyChord(deep_use::KeyChord),
     Click(String),
     FocusField(String),
     Point(Point),
@@ -137,6 +138,7 @@ impl Proposal {
             }
             Command::Shortcut(s) => s.review().to_owned(),
             Command::Press(t) => format!("Press {t}"),
+            Command::KeyChord(chord) => format!("Press {}", chord.display_label()),
             Command::Point(p) => format!(
                 "{} the center of square {} at {}, {}",
                 p.button.verb(),

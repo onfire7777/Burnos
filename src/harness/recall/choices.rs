@@ -37,7 +37,7 @@ impl Harness {
                     return Ok(None);
                 }
                 let words = spoken_tail(raw, request);
-                if Choice::parse(&words).is_none() {
+                let Some(choice) = Choice::parse(&words) else {
                     if request.starts_with("always call me ") {
                         return Ok(Some(Reply::new(
                             Card::Memory,
@@ -45,6 +45,9 @@ impl Harness {
                         )));
                     }
                     return Ok(None);
+                };
+                if let Choice::Address { name, .. } = &choice {
+                    self.preferred_user_name = Some(name.clone());
                 }
                 Op::Remember(words)
             }

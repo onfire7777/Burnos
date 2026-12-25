@@ -170,7 +170,9 @@ pub(super) fn direct_agent(goal: &str) -> Option<Tool> {
                 capture_after,
             }
         } else {
-            match Command::parse(op, goal)? {
+            let parsed = Command::parse(op, goal)
+                .or_else(|| capabilities::parse_deep_key_chord(op))?;
+            match parsed {
                 Command::Press(keys) => Computer::Key {
                     keys,
                     capture_after,
@@ -191,7 +193,8 @@ pub(super) fn direct_agent(goal: &str) -> Option<Tool> {
                 | Command::Click(_)
                 | Command::Zoom(_)
                 | Command::SwitchTab(_)
-                | Command::Shortcut(_) => {
+                | Command::Shortcut(_)
+                | Command::KeyChord(_) => {
                     return Some(Tool::Desktop {
                         action: plain.to_string(),
                     });
@@ -215,7 +218,9 @@ impl Harness {
     pub(super) fn propose_native_command(&mut self, action: &str) -> Result<(Action, String)> {
         let line = normal(action);
         let (plain, after) = controls::split(&line);
-        let command = Command::parse(plain, action).ok_or("Unsupported desktop action.")?;
+        let command = Command::parse(plain, action)
+            .or_else(|| capabilities::parse_deep_key_chord(plain))
+            .ok_or("Unsupported desktop action.")?;
         if let Command::Type(text) = &command {
             self.check_agent_text(text)?;
         }
@@ -322,8 +327,19 @@ impl Harness {
                 keys,
                 capture_after,
             } => {
-                let name = format!("press {}", normal(&keys));
-                let Some(cmd @ Command::Press(_)) = Command::parse(&name, &name) else {
+                let norm_keys = normal(&keys);
+                let name = format!("press {norm_keys}");
+                let cmd = Command::parse(&name, &name)
+                    .or_else(|| capabilities::parse_deep_key_chord(&name))
+                    .or_else(|| capabilities::parse_deep_key_chord(&norm_keys));
+                let Some(
+                    cmd @ (Command::Press(_)
+                    | Command::Shortcut(_)
+                    | Command::SwitchTab(_)
+                    | Command::Zoom(_)
+                    | Command::KeyChord(_)),
+                ) = cmd
+                else {
                     return Err("Unsupported key for this window.".into());
                 };
                 (cmd, capture_after)

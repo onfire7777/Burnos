@@ -9,15 +9,13 @@ use crate::adapters::{
         AdapterError, CancelToken, HttpMethod, HttpRequest, HttpResponse, HttpTransport,
         ProgressSink, TimeoutBudget,
     },
-    video::{
-        self, LiveVideoHttpClient, VideoAdapter, VideoAnalyzeOptions, VideoVoiceCommand,
-    },
+    video::{self, VideoAdapter, VideoAnalyzeOptions, VideoVoiceCommand},
     x_search::{
-        self, EnvXCredentialStore, LiveXHttpClient, XCommandOutput, XHttpClient, XHttpResponse,
-        XSearchAdapter, XSearchQuery, XSortOrder, XVoiceCommand,
+        self, EnvXCredentialStore, XCommandOutput, XHttpClient, XHttpResponse, XSearchAdapter,
+        XSearchQuery, XSortOrder, XVoiceCommand,
     },
 };
-use crate::board::{self, BoardCommand, BoardRoom, SessionStatus};
+use crate::board::{self, BoardCommand, BoardRoom};
 use crate::desktop::deep_use;
 use crate::gateways::{
     self, GatewayCommand, GatewayHub, Platform as GatewayPlatform,
@@ -32,7 +30,7 @@ use crate::paperclip::{
 };
 use crate::platform::clipboard as os_clipboard;
 use crate::scheduler::{
-    self, RunOutcome, Scheduler, VoiceCommand as ScheduleVoiceCommand,
+    self, RunOutcome, Scheduler, SchedulerConfig, VoiceCommand as ScheduleVoiceCommand,
 };
 use crate::teams::{self, FloorGrant, TeamCommand, TeamManager};
 use crate::updater::{
@@ -313,9 +311,42 @@ pub(super) fn has_explicit_schedule_cue(line: &str) -> bool {
 }
 
 pub(super) fn parse_deep_key_chord(plain: &str) -> Option<crate::desktop::Command> {
-    let explicit_key_intent = plain.starts_with("press ")
-        || plain.starts_with("hit ")
-        || plain.starts_with("tap ")
+    let semantic_shortcut = matches!(
+        plain,
+        "select all"
+            | "close tab"
+            | "close this tab"
+            | "close the tab"
+            | "reopen tab"
+            | "reopen closed tab"
+            | "reopen the tab"
+            | "reopen last tab"
+            | "redo"
+            | "save"
+            | "save file"
+            | "save document"
+            | "save as"
+            | "command palette"
+            | "open command palette"
+            | "show command palette"
+            | "focus address bar"
+            | "focus the address bar"
+            | "address bar"
+            | "jump to address bar"
+            | "reset zoom"
+            | "actual size"
+            | "paste"
+            | "paste that"
+            | "paste it"
+            | "cut"
+            | "cut that"
+            | "cut it"
+            | "copy"
+    );
+    let has_press_verb =
+        plain.starts_with("press ") || plain.starts_with("hit ") || plain.starts_with("tap ");
+    let explicit_key_intent = semantic_shortcut
+        || has_press_verb
         || plain.split_whitespace().any(|w| {
             matches!(
                 w,
@@ -337,17 +368,17 @@ pub(super) fn parse_deep_key_chord(plain: &str) -> Option<crate::desktop::Comman
     let has_alt = chord.modifiers.contains(&Modifier::Alt);
 
     if has_primary && chord.modifiers.len() == 1 {
-        return match chord.key {
-            Key::Char('z') => Some(Command::Shortcut(Shortcut::Undo)),
-            Key::Char('t') => Some(Command::Shortcut(Shortcut::NewTab)),
-            Key::Char('f') => Some(Command::Shortcut(Shortcut::Find)),
-            Key::Char('r') => Some(Command::Shortcut(Shortcut::Reload)),
-            Key::Char('=') => Some(Command::Zoom(true)),
-            Key::Char('-') => Some(Command::Zoom(false)),
-            Key::Char('[') => Some(Command::Shortcut(Shortcut::Back)),
-            Key::Char(']') => Some(Command::Shortcut(Shortcut::Forward)),
-            _ => None,
-        };
+        match chord.key {
+            Key::Char('z') => return Some(Command::Shortcut(Shortcut::Undo)),
+            Key::Char('t') => return Some(Command::Shortcut(Shortcut::NewTab)),
+            Key::Char('f') => return Some(Command::Shortcut(Shortcut::Find)),
+            Key::Char('r') => return Some(Command::Shortcut(Shortcut::Reload)),
+            Key::Char('=') => return Some(Command::Zoom(true)),
+            Key::Char('-') => return Some(Command::Zoom(false)),
+            Key::Char('[') => return Some(Command::Shortcut(Shortcut::Back)),
+            Key::Char(']') => return Some(Command::Shortcut(Shortcut::Forward)),
+            _ => return Some(Command::KeyChord(chord)),
+        }
     }
     if has_ctrl
         && chord.key == Key::Tab
@@ -356,28 +387,36 @@ pub(super) fn parse_deep_key_chord(plain: &str) -> Option<crate::desktop::Comman
         return Some(Command::SwitchTab(!has_shift));
     }
     if has_alt && chord.modifiers.len() == 1 {
-        return match chord.key {
-            Key::Left => Some(Command::Shortcut(Shortcut::Back)),
-            Key::Right => Some(Command::Shortcut(Shortcut::Forward)),
-            _ => None,
-        };
+        match chord.key {
+            Key::Left => return Some(Command::Shortcut(Shortcut::Back)),
+            Key::Right => return Some(Command::Shortcut(Shortcut::Forward)),
+            _ => return Some(Command::KeyChord(chord)),
+        }
     }
-    if chord.modifiers.is_empty() {
-        let name = match chord.key {
-            Key::Enter => "enter",
-            Key::Tab => "tab",
-            Key::Escape => "escape",
-            Key::Space => "space",
-            Key::Backspace => "backspace",
-            Key::Up => "up",
-            Key::Down => "down",
-            Key::Left => "left",
-            Key::Right => "right",
-            _ => return None,
-        };
-        return Some(Command::Press(name.to_owned()));
+    if !chord.modifiers.is_empty() {
+        return Some(Command::KeyChord(chord));
     }
-    None
+    if !has_press_verb {
+        return None;
+    }
+    let name = match chord.key {
+        Key::Enter => "enter",
+        Key::Tab => "tab",
+        Key::Escape => "escape",
+        Key::Space => "space",
+        Key::Backspace => "backspace",
+        Key::Delete => "delete",
+        Key::Home => "home",
+        Key::End => "end",
+        Key::PageUp => "page up",
+        Key::PageDown => "page down",
+        Key::Up => "up",
+        Key::Down => "down",
+        Key::Left => "left",
+        Key::Right => "right",
+        _ => return Some(Command::KeyChord(chord)),
+    };
+    Some(Command::Press(name.to_owned()))
 }
 
 fn contains_secret_or_key(harness: &Harness, text: &str) -> bool {
@@ -408,7 +447,11 @@ impl Harness {
             self.gateway_hub = GatewayHub::live(&self.store.dir).ok();
         }
         if self.store.dir.join("schedules.json").exists() {
-            self.scheduler = Scheduler::open(&self.store.dir).ok();
+            let cfg = SchedulerConfig {
+                utc_offset_secs: scheduler::local_utc_offset_secs(),
+                ..SchedulerConfig::default()
+            };
+            self.scheduler = Scheduler::open_with_config(&self.store.dir, cfg).ok();
         }
         let models_path = self.store.dir.join("local_models.json");
         if models_path.exists() {
@@ -427,9 +470,20 @@ impl Harness {
             };
             self.board_room = Some(opened);
         }
-        self.board_room
+        let user_chair = self
+            .preferred_user_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let room = self
+            .board_room
             .as_mut()
-            .ok_or_else(|| "Board room is unavailable.".into())
+            .ok_or("Board room is unavailable.")?;
+        if let Some(chair) = user_chair {
+            let _ = room.set_chair_name(chair);
+        }
+        Ok(room)
     }
 
     fn team_manager_mut(&mut self) -> Result<&mut TeamManager> {
@@ -484,11 +538,15 @@ impl Harness {
 
     fn scheduler_mut(&mut self) -> Result<&mut Scheduler> {
         if self.scheduler.is_none() {
-            let opened = match Scheduler::open(&self.store.dir) {
+            let cfg = SchedulerConfig {
+                utc_offset_secs: scheduler::local_utc_offset_secs(),
+                ..SchedulerConfig::default()
+            };
+            let opened = match Scheduler::open_with_config(&self.store.dir, cfg) {
                 Ok(sched) => sched,
                 Err(_) => {
                     quarantine_corrupt_file(&self.store.dir.join("schedules.json"));
-                    Scheduler::open(&self.store.dir)
+                    Scheduler::open_with_config(&self.store.dir, cfg)
                         .map_err(|e| format!("Scheduler unavailable: {e}"))?
                 }
             };
@@ -592,7 +650,6 @@ impl Harness {
         if let Some(mgr) = self.team_manager.as_mut() {
             if cancel_queue {
                 let _ = mgr.on_user_cancel(true);
-                self.pending_team_grants.clear();
             } else {
                 let _ = mgr.on_user_speech_start();
             }
@@ -600,10 +657,8 @@ impl Harness {
     }
 
     pub(super) fn on_user_speech_end_capabilities(&mut self) {
-        if let Some(mgr) = self.team_manager.as_mut()
-            && let Some(grant) = mgr.on_user_speech_end()
-        {
-            self.pending_team_grants.push_back(grant);
+        if let Some(mgr) = self.team_manager.as_mut() {
+            mgr.clear_user_speech();
         }
     }
 
@@ -617,20 +672,8 @@ impl Harness {
     }
 
     fn take_team_floor_grant(&mut self) -> Option<FloorGrant> {
-        if let Some(grant) = self.pending_team_grants.pop_front() {
-            if let Some(mgr) = self.team_manager.as_mut()
-                && let Some(chained) = mgr.finish_speaking(grant.request_id)
-            {
-                self.pending_team_grants.push_back(chained);
-            }
-            return Some(grant);
-        }
         let mgr = self.team_manager.as_mut()?;
-        let grant = mgr.poll_floor()?;
-        if let Some(chained) = mgr.finish_speaking(grant.request_id) {
-            self.pending_team_grants.push_back(chained);
-        }
-        Some(grant)
+        mgr.poll_floor_for_delivery(now_epoch_secs())
     }
 
     pub(super) fn poll_capabilities(&mut self, occupied: bool) -> Option<Reply> {
@@ -650,7 +693,7 @@ impl Harness {
         if let Some(grant) = self.take_team_floor_grant() {
             return Some(Reply::new(Card::Task, clip(&grant.attributed_text, 330)));
         }
-        if !self.busy()
+        if !self.has_active_work()
             && let Some(run) = self.pending_due_runs.pop_front()
         {
             let now = now_epoch_secs();
@@ -717,10 +760,9 @@ impl Harness {
     // --- Direct Voice Command Routers ---
 
     fn board_session_active(&self) -> bool {
-        self.board_room.as_ref().is_some_and(|room| {
-            room.active_session()
-                .is_some_and(|s| s.status == SessionStatus::Active)
-        })
+        self.board_room
+            .as_ref()
+            .is_some_and(BoardRoom::is_session_active)
     }
 
     pub(super) fn board_voice_command(&mut self, raw: &str) -> Result<Option<Reply>> {
@@ -767,8 +809,25 @@ impl Harness {
         self.perform_voice_team(cmd).map(Some)
     }
 
+    fn paperclip_known_agents(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(coord) = self.paperclip.as_ref() {
+            for agent in coord.agents() {
+                if !agent.name.is_empty() {
+                    names.push(agent.name.clone());
+                }
+                if !agent.id.is_empty() && agent.id != agent.name {
+                    names.push(agent.id.clone());
+                }
+            }
+        }
+        names
+    }
+
     pub(super) fn paperclip_priority_voice_command(&mut self, raw: &str) -> Result<Option<Reply>> {
-        let Some(cmd) = paperclip::parse_voice_command(raw) else {
+        let known = self.paperclip_known_agents();
+        let refs: Vec<&str> = known.iter().map(String::as_str).collect();
+        let Some(cmd) = paperclip::parse_voice_command_with_agents(raw, &refs) else {
             return Ok(None);
         };
         // Yield "team status" / "how is the team doing" to Voice Agent Teams when teams exist.
@@ -808,7 +867,9 @@ impl Harness {
     }
 
     pub(super) fn paperclip_voice_command(&mut self, raw: &str) -> Result<Option<Reply>> {
-        let Some(cmd) = paperclip::parse_voice_command(raw) else {
+        let known = self.paperclip_known_agents();
+        let refs: Vec<&str> = known.iter().map(String::as_str).collect();
+        let Some(cmd) = paperclip::parse_voice_command_with_agents(raw, &refs) else {
             return Ok(None);
         };
         if is_paperclip_high_risk(&cmd) {
@@ -846,7 +907,8 @@ impl Harness {
 
     pub(super) fn scheduler_voice_command(&mut self, raw: &str) -> Result<Option<Reply>> {
         let now = now_epoch_secs();
-        let Some(cmd) = scheduler::parse_voice_command(raw, now) else {
+        let offset = scheduler::local_utc_offset_secs();
+        let Some(cmd) = scheduler::parse_voice_command_with_offset(raw, now, offset) else {
             return Ok(None);
         };
         if is_schedule_high_risk(&cmd) {
@@ -1086,11 +1148,8 @@ impl Harness {
     pub(super) fn perform_voice_team(&mut self, cmd: TeamCommand) -> Result<Reply> {
         let mgr = self.team_manager_mut()?;
         let reply = mgr.execute(cmd)?;
-        // Release any coordinator reply grant immediately so it never blocks subsequent queued team updates.
-        if let Some(grant) = reply.floor_grant
-            && let Some(chained) = mgr.finish_speaking(grant.request_id)
-        {
-            self.pending_team_grants.push_back(chained);
+        if reply.preempted {
+            self.bump_speech();
         }
         Ok(Reply::new(Card::Task, reply.spoken))
     }
@@ -1180,13 +1239,16 @@ impl Harness {
                         }
                     }
                     UpdateVoiceCommand::InstallUpdate => {
-                        if let Some(staged) = updater.staged().cloned() {
-                            format!(
-                                "Staged update {} is verified and ready to swap.",
-                                staged.version
-                            )
-                        } else {
+                        if updater.staged().is_none() {
                             "No update is staged yet. Check for or stage an update first.".into()
+                        } else {
+                            match updater.install_staged_update() {
+                                Ok(receipt) => format!(
+                                    "Installed BurnOS {} ({}). Restart BurnOS to launch the updated binary.",
+                                    receipt.version, receipt.build_id
+                                ),
+                                Err(err) => format!("Update installation could not complete: {err}"),
+                            }
                         }
                     }
                     UpdateVoiceCommand::RollbackUpdate => match updater.load_plan() {
@@ -1239,11 +1301,11 @@ impl Harness {
     }
 
     pub(super) fn perform_x_search(&mut self, cmd: XVoiceCommand) -> Result<Reply> {
-        let http: Arc<dyn XHttpClient> = match self.adapter_http.as_ref() {
-            Some(transport) => Arc::new(LiveXHttpClient::new(Arc::clone(transport))),
-            None => Arc::new(OfflineXHttpClient),
+        let creds = Arc::new(EnvXCredentialStore::system());
+        let adapter = match self.adapter_http.as_ref() {
+            Some(transport) => XSearchAdapter::with_transport(Arc::clone(transport), creds),
+            None => XSearchAdapter::new(Arc::new(OfflineXHttpClient), creds),
         };
-        let adapter = XSearchAdapter::new(http, Arc::new(EnvXCredentialStore::system()));
         let cancel = CancelToken::standalone();
         match adapter.execute_voice_command(cmd, &cancel, None) {
             Ok(result) => Ok(Reply::new(Card::Voice, format_x_output(&result.data))),
@@ -1253,9 +1315,7 @@ impl Harness {
 
     fn video_adapter(&self) -> VideoAdapter {
         match self.adapter_http.as_ref() {
-            Some(transport) => {
-                VideoAdapter::new(Arc::new(LiveVideoHttpClient::new(Arc::clone(transport))))
-            }
+            Some(transport) => VideoAdapter::with_transport(Arc::clone(transport)),
             None => VideoAdapter::offline(),
         }
     }
@@ -1726,14 +1786,16 @@ impl Harness {
                 agent: goal_str.to_owned(),
             },
             _ => {
+                let known = self.paperclip_known_agents();
+                let refs: Vec<&str> = known.iter().map(String::as_str).collect();
                 let spaced_action = action.trim().replace('_', " ");
                 let combined = if goal_str.is_empty() {
                     spaced_action
                 } else {
                     format!("{spaced_action} {goal_str}")
                 };
-                paperclip::parse_voice_command(&combined)
-                    .or_else(|| paperclip::parse_voice_command(goal_str))
+                paperclip::parse_voice_command_with_agents(&combined, &refs)
+                    .or_else(|| paperclip::parse_voice_command_with_agents(goal_str, &refs))
                     .ok_or("Unsupported Paperclip coordination action.")?
             }
         };
@@ -1848,6 +1910,7 @@ impl Harness {
             return Err("Keep credentials out of scheduled jobs.".into());
         }
         let now = now_epoch_secs();
+        let offset = scheduler::local_utc_offset_secs();
         let norm_action = action.trim().to_ascii_lowercase();
         let norm_job_ref = |s: &str| {
             let trimmed = s.trim();
@@ -1865,39 +1928,55 @@ impl Harness {
                 if spec_str.is_empty() {
                     return Err("Specify the task and schedule expression.".into());
                 }
-                scheduler::parse_voice_command(&format!("schedule {spec_str}"), now)
-                    .or_else(|| scheduler::parse_voice_command(spec_str, now))
-                    .ok_or("Unsupported schedule expression.")?
+                scheduler::parse_voice_command_with_offset(
+                    &format!("schedule {spec_str}"),
+                    now,
+                    offset,
+                )
+                .or_else(|| scheduler::parse_voice_command_with_offset(spec_str, now, offset))
+                .ok_or("Unsupported schedule expression.")?
             }
             "pause" => {
                 let target = norm_job_ref(spec_str);
-                scheduler::parse_voice_command(&format!("pause {target}"), now)
+                scheduler::parse_voice_command_with_offset(&format!("pause {target}"), now, offset)
                     .ok_or("Specify which scheduled job to pause.")?
             }
             "resume" => {
                 let target = norm_job_ref(spec_str);
-                scheduler::parse_voice_command(&format!("resume {target}"), now)
+                scheduler::parse_voice_command_with_offset(&format!("resume {target}"), now, offset)
                     .ok_or("Specify which scheduled job to resume.")?
             }
             "delete" | "remove" | "cancel" => {
                 let target = norm_job_ref(spec_str);
-                scheduler::parse_voice_command(&format!("delete {target}"), now)
+                scheduler::parse_voice_command_with_offset(&format!("delete {target}"), now, offset)
                     .ok_or("Specify which scheduled job to delete.")?
             }
             "run" | "run_now" | "trigger" => {
                 let target = norm_job_ref(spec_str);
-                scheduler::parse_voice_command(&format!("trigger {target} now"), now)
-                    .ok_or("Specify which scheduled job to run now.")?
+                scheduler::parse_voice_command_with_offset(
+                    &format!("trigger {target} now"),
+                    now,
+                    offset,
+                )
+                .ok_or("Specify which scheduled job to run now.")?
             }
             "inspect" => {
                 let target = norm_job_ref(spec_str);
-                scheduler::parse_voice_command(&format!("show next runs for {target}"), now)
-                    .ok_or("Specify which scheduled job to inspect.")?
+                scheduler::parse_voice_command_with_offset(
+                    &format!("show next runs for {target}"),
+                    now,
+                    offset,
+                )
+                .ok_or("Specify which scheduled job to inspect.")?
             }
             "skip" | "skip_next" => {
                 let target = norm_job_ref(spec_str);
-                scheduler::parse_voice_command(&format!("skip next run for {target}"), now)
-                    .ok_or("Specify which scheduled job to skip.")?
+                scheduler::parse_voice_command_with_offset(
+                    &format!("skip next run for {target}"),
+                    now,
+                    offset,
+                )
+                .ok_or("Specify which scheduled job to skip.")?
             }
             _ => {
                 let spaced = action.trim().replace('_', " ");
@@ -1906,8 +1985,8 @@ impl Harness {
                 } else {
                     format!("{spaced} {spec_str}")
                 };
-                scheduler::parse_voice_command(&combined, now)
-                    .or_else(|| scheduler::parse_voice_command(spec_str, now))
+                scheduler::parse_voice_command_with_offset(&combined, now, offset)
+                    .or_else(|| scheduler::parse_voice_command_with_offset(spec_str, now, offset))
                     .ok_or("Unsupported scheduler action or schedule expression.")?
             }
         };

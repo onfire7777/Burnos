@@ -671,6 +671,10 @@ impl Session {
                 self.move_view(b, if *inside { 1 } else { -1 }, true, ticket)?
             }
             Command::SwitchTab(forward) => self.switch_tab(b, *forward, ticket)?,
+            Command::KeyChord(chord) => {
+                self.press_key_chord(ticket, chord)?;
+                format!("Sent {}.", chord.display_label())
+            }
         };
         if !matches!(proposal.command, Command::Type(_)) {
             self.clear();

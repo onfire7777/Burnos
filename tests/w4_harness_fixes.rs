@@ -9,16 +9,17 @@ use burnos::{
         AdapterError, CancelToken, HttpRequest, HttpResponse, HttpTransport, ProgressSink,
         TimeoutBudget,
     },
-    desktop::{Desktop, Detached},
+    desktop::{Backend, Command, Desktop, Detached, Proposal, Target, deep_use::KeyChord},
     harness::{Card, Harness, Reply},
     store::{ApprovalMode, Role},
+    teams::TeamManager,
 };
 use common::ProfileDir;
 use std::{
     collections::BTreeMap,
     fs,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -568,5 +569,258 @@ fn step_queue_lifecycle_compound_routing_non_app_idioms_and_approval_help() -> R
         h.hard_stop();
     }
 
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct RecordingDesktopBackend {
+    dispatched: Arc<Mutex<Vec<String>>>,
+}
+
+impl Backend for RecordingDesktopBackend {
+    fn focus(&mut self) -> Result<Target> {
+        Ok(Target {
+            pid: 42,
+            window: "Editor".into(),
+            focus: "Document".into(),
+            editable: true,
+            secure: false,
+        })
+    }
+
+    fn labels(&mut self, _: &Target) -> Result<Vec<String>> {
+        Ok(vec!["Save".into(), "Cancel".into()])
+    }
+
+    fn dispatch(&mut self, proposal: &Proposal) -> Result<String> {
+        match &proposal.command {
+            Command::KeyChord(chord) => {
+                self.press_key_chord(chord)
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                Ok(format!("Sent {}.", chord.display_label()))
+            }
+            Command::Press(key) => {
+                self.dispatched
+                    .lock()
+                    .unwrap()
+                    .push(format!("press:{key}"));
+                Ok(format!("Pressed {key}."))
+            }
+            other => {
+                self.dispatched
+                    .lock()
+                    .unwrap()
+                    .push(format!("other:{other:?}"));
+                Ok("Dispatched.".into())
+            }
+        }
+    }
+
+    fn press_key_chord(&mut self, chord: &KeyChord) -> std::result::Result<(), String> {
+        self.dispatched
+            .lock()
+            .unwrap()
+            .push(format!("chord:{}", chord.display_label()));
+        Ok(())
+    }
+}
+
+#[test]
+fn w4b_key_chord_dispatch_and_clipboard_precedence() -> Result<()> {
+    let dir = ProfileDir::fresh("w4b-key-chords")?;
+    let ws = dir.0.join("workspace");
+    fs::create_dir_all(&ws)?;
+    let backend = RecordingDesktopBackend::default();
+    let log = backend.dispatched.clone();
+    let mut h = Harness::open(
+        &dir.0,
+        dir.0.join("absent-model"),
+        Some(&ws),
+        Desktop::new(backend, false),
+    )?;
+
+    // In Confirm mode, "press command shift p" proposes KeyChord review with display label.
+    let review = h.hear("press command shift p");
+    assert_eq!(review.card, Card::Approval, "{review:?}");
+    assert!(
+        review.text.contains("Shift+P"),
+        "expected KeyChord review label: {review:?}"
+    );
+    h.hear("cancel");
+
+    // In Auto mode, KeyChords and extended single keys dispatch cleanly.
+    h.hear("turn off approval words");
+    let palette = h.hear("press command shift p");
+    assert_eq!(palette.card, Card::Desktop, "{palette:?}");
+    let select_all = h.hear("select all");
+    assert_eq!(select_all.card, Card::Desktop, "{select_all:?}");
+    let press_del = h.hear("press delete");
+    assert_eq!(press_del.card, Card::Desktop, "{press_del:?}");
+
+    let events = log.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|e| e.starts_with("chord:") && e.ends_with("+Shift+P")),
+        "expected Cmd/Ctrl+Shift+P chord dispatch: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e.starts_with("chord:") && e.ends_with("+A")),
+        "expected select-all chord dispatch: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e == "press:delete"),
+        "expected press:delete dispatch: {events:?}"
+    );
+
+    // "copy that" must stay on explicit_clipboard_command (NOT hijacked by KeyChord!).
+    let before_len = log.lock().unwrap().len();
+    let copy_that = h.hear("copy that");
+    assert_eq!(copy_that.card, Card::Voice, "{copy_that:?}");
+    assert_eq!(
+        log.lock().unwrap().len(),
+        before_len,
+        "'copy that' must not dispatch a desktop key chord"
+    );
+    Ok(())
+}
+
+#[test]
+fn w4b_teams_multi_item_delivery_non_ascii_and_board_non_hijack() -> Result<()> {
+    let dir = ProfileDir::fresh("w4b-teams-board")?;
+    let ws = dir.0.join("workspace");
+    fs::create_dir_all(&ws)?;
+
+    // 1. Verify TeamManager multi-item delivery via poll_floor_for_delivery after user speech.
+    {
+        let mut mgr = TeamManager::open(&dir.0)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let t1 = mgr.create_team_at("alpha", "task one", Vec::new(), now)?;
+        let t2 = mgr.create_team_at("beta", "task two", Vec::new(), now)?;
+        let t3 = mgr.create_team_at("gamma", "task three", Vec::new(), now)?;
+        let _ = mgr.on_user_speech_start_at(now);
+        let _ = mgr.report_completion_at(t1.id, t1.generation, "Update one.", Vec::new(), now);
+        let _ = mgr.report_completion_at(t2.id, t2.generation, "Update two.", Vec::new(), now + 1);
+        let _ = mgr.report_completion_at(t3.id, t3.generation, "Update three.", Vec::new(), now + 2);
+        // While user is speaking, floor holds cleanly.
+        assert!(mgr.poll_floor_for_delivery(now + 2).is_none());
+        // Releasing user speech via clear_user_speech lets all 3 deliver 1 -> 2 -> 3 without drops or wedging.
+        mgr.clear_user_speech();
+        let g1 = mgr.poll_floor_for_delivery(now + 3).expect("delivery 1");
+        let g2 = mgr.poll_floor_for_delivery(now + 4).expect("delivery 2");
+        let g3 = mgr.poll_floor_for_delivery(now + 5).expect("delivery 3");
+        assert!(g1.attributed_text.contains("Update one."), "{g1:?}");
+        assert!(g2.attributed_text.contains("Update two."), "{g2:?}");
+        assert!(g3.attributed_text.contains("Update three."), "{g3:?}");
+        assert!(mgr.poll_floor_for_delivery(now + 6).is_none());
+    }
+
+    // 2. Non-ASCII UTF-8 team creation via Harness::hear must never panic.
+    let mut h = open_simulated(&dir)?;
+    let _ = h.hear("create a research team to compare runtimes");
+    let cafe = h.hear("create a café team to roast beans");
+    assert_eq!(cafe.card, Card::Task, "{cafe:?}");
+    assert!(cafe.text.to_lowercase().contains("café"), "{cafe:?}");
+
+    // 3. Inactive Board must NOT hijack team directives or "next speaker".
+    let team_dir = h.hear("ask the research team to fix tests");
+    assert!(
+        !team_dir.text.to_lowercase().contains("director")
+            && !team_dir.text.to_lowercase().contains("board"),
+        "inactive Board must not hijack team directive: {team_dir:?}"
+    );
+    let next_sp = h.hear("next speaker");
+    assert_eq!(next_sp.card, Card::Task, "expected Teams to own 'next speaker' when Board inactive: {next_sp:?}");
+
+    // 4. Active Board vote tally is concise (<= 300B) with clean punctuation.
+    let convened = h.hear("convene the board on shipping 2.0");
+    assert_eq!(convened.card, Card::Voice, "{convened:?}");
+    let vote = h.hear("call a vote");
+    assert_eq!(vote.card, Card::Voice, "{vote:?}");
+    assert!(
+        vote.text.len() <= 300 && !vote.text.contains(".."),
+        "expected concise, clean vote tally (<= 300B): {vote:?}"
+    );
+    h.hear("adjourn the board");
+    Ok(())
+}
+
+#[test]
+fn w4b_paperclip_budgets_scheduler_dual_due_and_updater_policy_persistence() -> Result<()> {
+    let dir = ProfileDir::fresh("w4b-pc-sched-upd")?;
+    let ws = dir.0.join("workspace");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("alpha.txt"), "a")?;
+
+    let mut h = open_simulated(&dir)?;
+    h.hear("turn off approval words");
+
+    // 1. Paperclip per-agent spoken budgets & non-hijack on unregistered "give Bob $5".
+    let c1 = h.hear("create a persistent researcher agent with a 5 dollar budget");
+    assert_eq!(c1.card, Card::Task, "{c1:?}");
+    let budgets = h.hear("show agent budgets");
+    assert_eq!(budgets.card, Card::Task, "{budgets:?}");
+    assert!(
+        budgets.text.to_lowercase().contains("researcher"),
+        "expected per-agent budget summary in spoken text: {budgets:?}"
+    );
+    let bob = h.hear("give Bob $5");
+    assert!(
+        !bob.text.to_lowercase().contains("paperclip")
+            && !bob.text.to_lowercase().contains("budget")
+            && bob.card != Card::Task,
+        "unregistered 'give Bob $5' must not be hijacked by Paperclip: {bob:?}"
+    );
+    h.hard_stop();
+
+    // 2. Scheduler: 2 simultaneous due jobs BOTH execute cleanly across consecutive idle poll() ticks.
+    assert_eq!(h.hear("schedule list files every hour").card, Card::Task);
+    assert_eq!(h.hear("schedule pwd every hour").card, Card::Task);
+    assert_eq!(h.hear("run scheduled job 1 now").card, Card::Task);
+    assert_eq!(h.hear("run scheduled job 2 now").card, Card::Task);
+    let run1 = poll_for_reply(&mut h, Duration::from_secs(2))
+        .expect("expected due job 1 to execute on poll 1");
+    let run2 = poll_for_reply(&mut h, Duration::from_secs(2))
+        .expect("expected due job 2 to execute on poll 2");
+    assert!(
+        run1.text.contains("alpha.txt") || run1.text.contains("Workspace root"),
+        "{run1:?}"
+    );
+    assert!(
+        run2.text.contains("alpha.txt") || run2.text.contains("Workspace root"),
+        "{run2:?}"
+    );
+    assert_ne!(run1.text, run2.text, "both distinct scheduled jobs must execute");
+
+    // 3. Updater: natural local server model add + undo + redo + policy persistence across reopen.
+    let added = h.hear("add a local model called llama3 at http://127.0.0.1:11434/v1");
+    assert_eq!(added.card, Card::Models, "{added:?}");
+    let switched = h.hear("use local model llama3");
+    assert_eq!(switched.card, Card::Models, "{switched:?}");
+    let undone = h.hear("undo");
+    assert_eq!(undone.card, Card::Models, "{undone:?}");
+    let redone = h.hear("redo");
+    assert_eq!(redone.card, Card::Models, "{redone:?}");
+    assert!(redone.text.to_lowercase().contains("llama3"), "{redone:?}");
+
+    let auto_on = h.hear("turn on automatic updates");
+    assert_eq!(auto_on.card, Card::Voice, "{auto_on:?}");
+    let no_staged = h.hear("install the update");
+    assert_eq!(no_staged.card, Card::Voice, "{no_staged:?}");
+    assert!(
+        no_staged.text.to_lowercase().contains("no update is staged"),
+        "{no_staged:?}"
+    );
+    drop(h);
+
+    // Reopen Harness on the same profile directory and verify UpdatePolicy persisted.
+    let mut h2 = open_simulated(&dir)?;
+    let status = h2.hear("show update status");
+    assert_eq!(status.card, Card::Voice, "{status:?}");
+    assert!(
+        status.text.to_lowercase().contains("automatic checks enabled"),
+        "expected persisted UpdatePolicy across reopen: {status:?}"
+    );
     Ok(())
 }

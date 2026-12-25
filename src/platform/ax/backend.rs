@@ -299,6 +299,11 @@ impl<P: AxProvider, C: AxClock> Backend for Native<P, C> {
                     .map_err(|s| E::read("scroll", s))?;
                 Ok("Sent scroll.".into())
             }
+            Command::KeyChord(chord) => {
+                self.press_key_chord(chord)
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+                Ok(format!("Sent {}.", chord.display_label()))
+            }
             action => {
                 let (code, flags) = match action {
                     Command::Press(k) => (

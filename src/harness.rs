@@ -186,6 +186,7 @@ enum Action {
     Updater(crate::updater::VoiceCommand),
     XSearch(crate::adapters::x_search::XVoiceCommand),
     Video(crate::adapters::video::VideoVoiceCommand),
+    #[cfg_attr(windows, allow(dead_code))]
     Capture(crate::desktop::Target),
     #[cfg(any(windows, test))]
     WindowsCapture,
@@ -295,10 +296,10 @@ pub struct Harness {
     local_models: Option<crate::updater::LocalModelRegistry>,
     last_local_model_change_at: Option<Instant>,
     adapter_http: Option<Arc<dyn crate::adapters::core::HttpTransport>>,
-    pending_team_grants: std::collections::VecDeque<crate::teams::FloorGrant>,
     pending_due_runs: std::collections::VecDeque<crate::scheduler::DueRun>,
     last_video_analysis: Option<crate::adapters::video::VideoAnalysis>,
     last_spoken_answer: Option<String>,
+    preferred_user_name: Option<String>,
     step_queue: decision::ai_dispatch::StepQueue,
     compound_prefix: Vec<String>,
     in_compound_step: bool,
@@ -1091,10 +1092,10 @@ impl Harness {
             local_models: None,
             last_local_model_change_at: None,
             adapter_http: live_adapter_http,
-            pending_team_grants: std::collections::VecDeque::new(),
             pending_due_runs: std::collections::VecDeque::new(),
             last_video_analysis: None,
             last_spoken_answer: None,
+            preferred_user_name: None,
             step_queue: Default::default(),
             compound_prefix: Vec::new(),
             in_compound_step: false,
@@ -1906,6 +1907,9 @@ impl Harness {
                 });
                 let reply = match job.role {
                     Role::Talk => {
+                        if let Some(addr) = style.address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            self.preferred_user_name = Some(addr.to_owned());
+                        }
                         let mut r = Reply::new(
                             if success { Card::Caption } else { Card::Error },
                             brain::address(&answer, style.address.as_deref()),

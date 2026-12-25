@@ -3200,6 +3200,20 @@ impl Harness {
             }
             "always on top" | "keep on top" => self.data().topmost = true,
             "disable always on top" => self.data().topmost = false,
+            "switch to dark mode"
+            | "switch to light mode"
+            | "turn on dark mode"
+            | "turn on light mode"
+            | "enable dark mode"
+            | "enable light mode"
+            | "use dark mode"
+            | "use light mode"
+            | "dark mode"
+            | "light mode" => {
+                return Ok(settings(
+                    "BurnOS follows your system appearance. Change it in System Settings.".into(),
+                ));
+            }
             request if commands::require_name(request) => {
                 self.data().require_name = true;
                 self.store.save()?;
@@ -5103,8 +5117,14 @@ impl Harness {
             && let Some(plan) = decision::ai_dispatch::split_compound_clauses(question)
             && let Some(first) = self.step_queue.enqueue_plan(plan)
         {
-            let reply = self.run_compound_clause(&first)?;
-            return self.drain_step_queue(reply);
+            return match self.run_compound_clause(&first) {
+                Ok(reply) => self.drain_step_queue(reply),
+                Err(err) => {
+                    self.step_queue.clear();
+                    self.compound_prefix.clear();
+                    Err(err)
+                }
+            };
         }
         self.stop_chat()?;
         if self.in_compound_step

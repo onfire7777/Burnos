@@ -203,6 +203,8 @@ pub(crate) fn looks_actionable(goal: &str) -> bool {
     ACTION_LEAD_PREFIXES
         .iter()
         .any(|p| plain.starts_with(p))
+        || (plain.starts_with("shut ")
+            && (plain.ends_with(" down") || plain.ends_with(" off")))
         || [
             " in this folder",
             " in this project",
@@ -213,8 +215,6 @@ pub(crate) fn looks_actionable(goal: &str) -> bool {
             " on screen",
             " confirmation word",
             " approval word",
-            " dark mode",
-            " light mode",
             " volume",
             " faster",
             " slower",
@@ -378,7 +378,7 @@ const ACTION_LEAD_PREFIXES: &[&str] = &[
     "kill ",
     "terminate ",
     "force quit ",
-    "shut ",
+    "shut down ",
     "pull up ",
     "bring up ",
     "switch to ",

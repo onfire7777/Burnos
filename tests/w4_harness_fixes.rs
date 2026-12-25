@@ -824,3 +824,58 @@ fn w4b_paperclip_budgets_scheduler_dual_due_and_updater_policy_persistence() -> 
     );
     Ok(())
 }
+
+#[test]
+fn w5b_hotfixes_step1_error_clears_queue_appearance_and_search_engine_switch() -> Result<()> {
+    let dir = ProfileDir::fresh("w5b-hotfixes")?;
+    let ws = dir.0.join("workspace");
+    fs::create_dir_all(&ws)?;
+
+    // A07: Preview-only harness where Step 1 ("Open Notes") returns Err("Preview only. Nothing opened.")
+    // MUST clear Step 2 ("write a grocery list") so poll() never fires Step 2!
+    let mut preview_h = Harness::open(
+        &dir.0,
+        dir.0.join("absent-model"),
+        Some(&ws),
+        Desktop::new(Detached, true),
+    )?;
+    let err_reply = preview_h.hear("Open Notes and write a grocery list");
+    assert_eq!(err_reply.card, Card::Error, "{err_reply:?}");
+    assert!(
+        err_reply.text.contains("Preview only"),
+        "expected preview-only error on Step 1: {err_reply:?}"
+    );
+    assert!(
+        poll_for_reply(&mut preview_h, Duration::from_millis(80)).is_none(),
+        "Step 2 must NOT fire on poll() after Step 1 returned Err!"
+    );
+    assert!(
+        preview_h.profile().jobs.is_empty(),
+        "no Agent job may be spawned after Step 1 failed"
+    );
+
+    // A09/A10: "switch to dark mode" / "switch to light mode" return deterministic honest system appearance guidance.
+    for phrase in [
+        "switch to dark mode",
+        "switch to light mode",
+        "turn on dark mode",
+        "enable light mode",
+    ] {
+        let r = preview_h.hear(phrase);
+        assert_eq!(r.card, Card::Settings, "{phrase} -> {r:?}");
+        assert!(
+            r.text.contains("system appearance") && r.text.contains("System Settings"),
+            "expected honest appearance reply for '{phrase}': {r:?}"
+        );
+    }
+
+    // H06: "switch to Google" / "switch to Bing" switches default search engine cleanly.
+    let to_google = preview_h.hear("switch to Google");
+    assert_eq!(to_google.card, Card::Settings, "{to_google:?}");
+    assert!(to_google.text.contains("Google"), "{to_google:?}");
+    let to_bing = preview_h.hear("switch to Bing");
+    assert_eq!(to_bing.card, Card::Settings, "{to_bing:?}");
+    assert!(to_bing.text.contains("Bing"), "{to_bing:?}");
+
+    Ok(())
+}

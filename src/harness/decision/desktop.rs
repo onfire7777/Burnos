@@ -130,10 +130,17 @@ impl Harness {
                 }
             }
             I::Observe | I::Controls | I::Grid | I::ReadSelection => {
+                let plain = commands::polite(line);
                 if matches!(
-                    commands::polite(line),
+                    plain,
                     "pause" | "resume" | "stop" | "next" | "continue" | "hold" | "wait"
-                ) {
+                ) || (raw.trim_end().ends_with('?')
+                    && !plain.starts_with("can you ")
+                    && !plain.starts_with("could you ")
+                    && !plain.starts_with("would you ")
+                    && !plain.starts_with("what is on ")
+                    && !plain.starts_with("whats on "))
+                {
                     return Ok(None);
                 }
                 if let Some(r) = self.control_command(line, raw)? {
@@ -151,10 +158,17 @@ impl Harness {
                 }
             }
             I::Click | I::Fill | I::ScrollUp | I::ScrollDown => {
+                let plain = commands::polite(line);
                 if matches!(
-                    commands::polite(line),
+                    plain,
                     "pause" | "resume" | "stop" | "next" | "continue" | "hold" | "wait"
-                ) {
+                ) || (raw.trim_end().ends_with('?')
+                    && !plain.starts_with("can you ")
+                    && !plain.starts_with("could you ")
+                    && !plain.starts_with("would you ")
+                    && !plain.starts_with("what is on ")
+                    && !plain.starts_with("whats on "))
+                {
                     return Ok(None);
                 }
                 if let Some(r) = self.page_control_command(line, raw)? {

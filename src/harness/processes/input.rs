@@ -57,6 +57,13 @@ impl Harness {
         raw: &str,
     ) -> Result<Option<Reply>> {
         use crate::intent::Intent as I;
+        if !line.contains("terminal")
+            && !line.contains("console")
+            && !line.contains("pty")
+            && capabilities::parse_deep_key_chord(line).is_some()
+        {
+            return Ok(None);
+        }
         let addressed = line.split_whitespace().any(|s| {
             matches!(
                 s,

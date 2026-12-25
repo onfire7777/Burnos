@@ -448,7 +448,10 @@ impl Harness {
                 // Strong non-conversational action intents that missed decide()'s
                 // margin threshold (e.g. Count vs Files, Launch vs SearchWeb)
                 // engage AI tool planning instead of falling into tool-blind Talk.
-                _ if p.score >= 0.30 && p.conversation + 0.12 < p.score => {
+                _ if p.score >= 0.30
+                    && p.conversation + 0.12 < p.score
+                    && plain.split_whitespace().count() >= 2 =>
+                {
                     return self.pursue(raw);
                 }
                 _ => {}
@@ -610,6 +613,64 @@ mod tests {
             .expect("search rescued");
         assert_eq!(r.card, Card::Approval, "{r:?}");
         assert!(r.text.contains("sourdough bread"), "{r:?}");
+
+        drop(h);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn wave5b_hotfixes_console_key_chord_single_word_pause_and_tag_question() -> Result<()> {
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, true),
+        )?;
+        h.model = brain::Dispatcher::dormant();
+
+        // W10: "press command shift p" must NOT be hijacked by console_goal ("command").
+        let console_pred = Prediction {
+            intent: I::ConsoleKey,
+            score: 0.60,
+            conversation: 0.05,
+            runner_up: I::Talk,
+            margin: 0.40,
+            target: None,
+            value: Some("p".into()),
+            console: None,
+            workers: Vec::new(),
+        };
+        assert!(
+            h.console_goal(
+                &console_pred,
+                "press command shift p",
+                "press command shift p"
+            )?
+            .is_none(),
+            "console_goal must yield key chords to desktop KeyChord handler"
+        );
+
+        // I09: single-word "pause" must NOT escalate to Role::Agent via open_request catch-all.
+        let pause_pred = prediction(I::Observe, 0.48, 0.05, I::Controls, 0.02, None);
+        let r = h.open_request(Some(&pause_pred), "pause")?;
+        assert_eq!(r.card, Card::Caption, "{r:?}");
+        assert_eq!(h.profile().jobs.last().unwrap().role, Role::Talk);
+        h.hard_stop();
+
+        // I07: tag-question "close call right?" must NOT trigger desktop controls.
+        let tag_pred = prediction(I::Click, 0.55, 0.05, I::Observe, 0.25, Some("call"));
+        assert!(
+            h.decide(&tag_pred, "close call right", "close call right?")?
+                .is_none(),
+            "tag question 'close call right?' must not trigger desktop controls"
+        );
+
+        // I08: "shut the front door" must NOT qualify as actionable for Talk->Agent escalation.
+        assert!(!ai_dispatch::looks_actionable("shut the front door"));
+        assert!(ai_dispatch::looks_actionable("shut Calculator down"));
+        assert!(ai_dispatch::looks_actionable("shut down Safari"));
 
         drop(h);
         std::fs::remove_dir_all(dir)?;

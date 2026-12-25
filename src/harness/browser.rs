@@ -234,6 +234,16 @@ impl Harness {
                 format!("Web searches use {}.", engine.name()),
             )));
         }
+        if let Some(s) = suffix(line, &["switch to ", "switch over to "])
+            && let Some(engine) = Engine::named(s).filter(|e| e.general())
+        {
+            self.data().web.engine = engine;
+            self.store.save()?;
+            return Ok(Some(Reply::new(
+                Card::Settings,
+                format!("Web searches use {}.", engine.name()),
+            )));
+        }
         if let Some(s) = suffix(
             line,
             &[

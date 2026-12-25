@@ -4,6 +4,7 @@ use super::*;
 use crate::platform::applications::{App, Outcome, Request as AppRequest, Running};
 
 const LIMIT: usize = 4;
+const MAX_COMPOUND: usize = 4;
 const CHANGED: &str = "Please ask for an app by name.";
 
 #[derive(Default)]
@@ -14,6 +15,9 @@ pub(super) struct Menu {
     focus: Option<(Instant, u64, Running)>,
     pending: Option<PendingApp>,
     page: Option<Page>,
+    queue: std::collections::VecDeque<AppRequest>,
+    queue_at: Option<Instant>,
+    completed: Vec<String>,
 }
 
 struct PendingApp {
@@ -45,6 +49,31 @@ impl Menu {
         self.dismiss_page();
         self.asking = None;
         self.focus = None;
+        self.clear_sequence();
+    }
+    fn clear_for_step(&mut self) {
+        self.dismiss_page();
+        self.asking = None;
+        self.focus = None;
+        if self
+            .queue_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(90))
+        {
+            self.clear_sequence();
+        }
+    }
+    fn clear_sequence(&mut self) {
+        self.queue.clear();
+        self.queue_at = None;
+        self.completed.clear();
+    }
+    #[allow(dead_code)]
+    fn has_recent(&self, current_turn: u64) -> bool {
+        self.focus.as_ref().is_some_and(|(start, turn, _)| {
+            start.elapsed() < Duration::from_secs(90)
+                && current_turn >= *turn
+                && current_turn - *turn <= 1
+        })
     }
     pub fn dismiss_page(&mut self) {
         self.cancel();
@@ -103,7 +132,7 @@ impl Menu {
     }
 }
 
-pub(super) fn valid_name(name: &str) -> Result<()> {
+pub(crate) fn valid_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 110
         || name.chars().any(char::is_control)
@@ -123,8 +152,88 @@ pub(super) fn valid_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn open_request(line: &str) -> Option<&str> {
-    let line = commands::polite(line);
+/// Strip conversational politeness and trailing fillers before matching app
+/// open/close requests. Never strips negation words (`dont`, `never`, `not`).
+fn clean_polite(line: &str) -> &str {
+    let mut s = line.trim();
+    for _ in 0..4 {
+        let before = s;
+        for tail in [
+            " right now",
+            " for me please",
+            " please for me",
+            " for me",
+            " please",
+            " now",
+            " in the background",
+            " from the background",
+        ] {
+            if let Some(rest) = s.strip_suffix(tail) {
+                s = rest.trim_end();
+            }
+        }
+        for head in [
+            "hey ",
+            "okay ",
+            "ok ",
+            "please ",
+            "would you mind ",
+            "mind ",
+            "could you ",
+            "can you ",
+            "will you ",
+            "would you ",
+            "go ahead and ",
+            "i want you to ",
+            "i need you to ",
+            "id like you to ",
+            "i would like you to ",
+            "i want to ",
+            "i need to ",
+            "id like to ",
+            "i would like to ",
+            "lets ",
+        ] {
+            if let Some(rest) = s.strip_prefix(head) {
+                s = rest.trim_start();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    commands::polite(s)
+}
+
+fn clean_app_label(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for _ in 0..3 {
+        let before = s;
+        for tail in [" right now", " for me", " please", " now", " in the background", " from the background"] {
+            if let Some(rest) = s.strip_suffix(tail) {
+                s = rest.trim_end();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    let s = s.strip_prefix("the ").unwrap_or(s);
+    let s = s
+        .strip_prefix("application ")
+        .or_else(|| s.strip_prefix("app "))
+        .unwrap_or(s);
+    if s == "settings app" || s == "settings application" {
+        return "system settings";
+    }
+    s.strip_suffix(" application")
+        .or_else(|| s.strip_suffix(" app"))
+        .unwrap_or(s)
+        .trim()
+}
+
+pub(crate) fn open_request(line: &str) -> Option<&str> {
+    let line = clean_polite(line);
     if line.starts_with("open source ") || line.starts_with("open ended ") {
         return None;
     }
@@ -132,25 +241,367 @@ pub(super) fn open_request(line: &str) -> Option<&str> {
         line,
         &[
             "open up ",
+            "opening up ",
             "open ",
+            "opening ",
             "launch ",
+            "launching ",
+            "switch over to ",
             "switch to ",
             "bring up ",
+            "bringing up ",
+            "pull up ",
+            "pulling up ",
+            "fire up ",
+            "load up ",
             "start the app ",
             "start app ",
+            "start up ",
         ],
     )
-    .or_else(|| line.strip_prefix("bring ")?.strip_suffix(" to the front"))?;
-    let name = name.strip_suffix(" for me").unwrap_or(name);
-    let name = name.strip_prefix("the ").unwrap_or(name);
-    let name = name
-        .strip_prefix("application ")
-        .or_else(|| name.strip_prefix("app "))
-        .unwrap_or(name);
-    if name == "settings app" {
-        return Some("system settings");
+    .or_else(|| line.strip_prefix("bring ")?.strip_suffix(" to the front"))
+    .or_else(|| line.strip_prefix("bring ")?.strip_suffix(" up"))
+    .or_else(|| line.strip_prefix("bring ")?.strip_suffix(" back"))
+    .or_else(|| line.strip_prefix("pull ")?.strip_suffix(" up"))
+    .or_else(|| line.strip_prefix("open ")?.strip_suffix(" up"))
+    .or_else(|| line.strip_prefix("start ")?.strip_suffix(" up"))?;
+    let cleaned = clean_app_label(name);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn known_open_request(line: &str) -> Option<&str> {
+    if let Some(app) = open_request(line) {
+        return Some(app);
     }
-    Some(name.strip_suffix(" app").unwrap_or(name))
+    let plain = clean_polite(line);
+    let raw = suffix(plain, &["start ", "activate ", "focus on ", "focus "])?;
+    if raw.ends_with(" field") || raw.ends_with(" fields") {
+        return None;
+    }
+    let cleaned = clean_app_label(raw);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn is_close_excluded(query: &str) -> bool {
+    matches!(
+        query,
+        "terminal"
+            | "a terminal"
+            | "this terminal"
+            | "my terminal"
+            | "reader"
+            | "web reader"
+            | "live page"
+            | "live browser"
+            | "this page"
+            | "page"
+            | "webpage"
+            | "web page"
+            | "project"
+            | "my project"
+            | "this project"
+            | "workspace"
+            | "my workspace"
+            | "this workspace"
+            | "input"
+            | "terminal input"
+            | "browser tab"
+            | "tab"
+            | "this tab"
+            | "current tab"
+            | "window"
+            | "this window"
+            | "current window"
+            | "microphone"
+            | "mic"
+            | "settings"
+            | "burnos"
+            | "burn os"
+            | "computer"
+            | "my computer"
+            | "this computer"
+            | "mac"
+            | "my mac"
+            | "pc"
+            | "my pc"
+            | "laptop"
+            | "my laptop"
+            | "system"
+            | "screen"
+            | "chat"
+            | "conversation"
+            | "dictation"
+            | "transcription"
+            | "typing"
+            | "grid"
+            | "menu"
+            | "panel"
+            | "card"
+            | "notifications"
+    ) || query.starts_with("terminal ")
+        // This runs before inference. Leave stdin requests with the
+        // terminal expert even when a speaker says "close the input".
+        || ["input", "standard input", "stdin", "console input"]
+            .iter()
+            .any(|prefix| commands::name_prefix(query, prefix).is_some())
+}
+
+fn strip_close_target(raw: &str) -> Option<&str> {
+    let mut query = raw.trim();
+    for _ in 0..3 {
+        let before = query;
+        for tail in [
+            " right now",
+            " for me",
+            " please",
+            " now",
+            " in the background",
+            " from the background",
+        ] {
+            if let Some(rest) = query.strip_suffix(tail) {
+                query = rest.trim_end();
+            }
+        }
+        if query == before {
+            break;
+        }
+    }
+    let query = query.strip_prefix("the ").unwrap_or(query);
+    if is_close_excluded(query) {
+        return None;
+    }
+    let query = query
+        .strip_prefix("app ")
+        .or_else(|| query.strip_prefix("application "))
+        .unwrap_or(query);
+    let query = query
+        .strip_suffix(" application")
+        .or_else(|| query.strip_suffix(" app"))
+        .or_else(|| query.strip_suffix(" windows"))
+        .or_else(|| query.strip_suffix(" window"))
+        .or_else(|| query.strip_suffix(" program"))
+        .unwrap_or(query)
+        .trim();
+    if query.is_empty() || is_close_excluded(query) {
+        return None;
+    }
+    Some(query)
+}
+
+fn parse_close_clause<'a>(plain: &'a str, known: &impl Fn(&str) -> bool) -> Option<&'a str> {
+    let plain = clean_polite(plain);
+    let direct = suffix(
+        plain,
+        &[
+            "close down ",
+            "close out of ",
+            "close out ",
+            "close ",
+            "closing down ",
+            "closing out of ",
+            "closing ",
+            "quit out of ",
+            "quit ",
+            "quitting ",
+            "exit out of ",
+            "exit ",
+            "exiting ",
+            "shut down ",
+            "shutting down ",
+            "kill ",
+            "killing ",
+            "force close ",
+            "force quit ",
+            "terminate ",
+        ],
+    )
+    .or_else(|| plain.strip_prefix("shut ")?.strip_suffix(" down"))
+    .or_else(|| plain.strip_prefix("close ")?.strip_suffix(" down"))
+    .or_else(|| plain.strip_prefix("shut ")?.strip_suffix(" off"))
+    .or_else(|| plain.strip_prefix("shut "));
+    if let Some(raw) = direct {
+        return strip_close_target(raw);
+    }
+    // Only treat ambiguous verbs ("stop", "turn off") as app close when
+    // the named target is a known installed app on this machine.
+    let raw = suffix(plain, &["stop ", "turn off "])?;
+    let target = strip_close_target(raw)?;
+    known(target).then_some(target)
+}
+
+#[allow(dead_code)]
+pub(crate) fn close_request(line: &str) -> Option<String> {
+    let normalized = normal(line);
+    let target = parse_close_clause(&normalized, &|_| false)?;
+    if matches!(target, "it" | "this" | "that" | "that one" | "this one")
+        || valid_name(target).is_err()
+    {
+        return None;
+    }
+    Some(target.to_owned())
+}
+
+fn is_multistep_non_app(name: &str) -> bool {
+    if !(name.contains(" and ") || name.contains(" then ")) {
+        return false;
+    }
+    !name.chars().any(char::is_control)
+        && !name.contains(['/', '\\', ':', ';', '&', '|', '<', '>', '"', '\u{60}', '$'])
+        && !name
+            .split_whitespace()
+            .any(|s| s.starts_with('-') || matches!(s, "http" | "https" | "sudo"))
+}
+
+fn looks_like_non_app_action(clause: &str) -> bool {
+    matches!(
+        clause.split_whitespace().next(),
+        Some(
+            "write"
+                | "send"
+                | "run"
+                | "execute"
+                | "calculate"
+                | "compute"
+                | "type"
+                | "enter"
+                | "click"
+                | "search"
+                | "look"
+                | "find"
+                | "read"
+                | "show"
+                | "list"
+                | "tell"
+                | "check"
+                | "make"
+                | "create"
+                | "add"
+                | "save"
+                | "go"
+                | "visit"
+                | "turn"
+                | "set"
+                | "put"
+                | "move"
+                | "press"
+                | "scroll"
+                | "play"
+                | "pause"
+                | "ask"
+                | "get"
+                | "take"
+                | "start"
+                | "stop"
+                | "delete"
+                | "remove"
+                | "clear"
+                | "copy"
+                | "paste"
+                | "focus"
+                | "fill"
+        )
+    )
+}
+
+fn split_compound_clauses(plain: &str) -> Vec<&str> {
+    let mut parts = vec![plain];
+    for sep in [" and then ", " then ", " and "] {
+        let mut next = Vec::with_capacity(parts.len() + 1);
+        for part in parts {
+            for piece in part.split(sep) {
+                let piece = piece.trim();
+                if !piece.is_empty() {
+                    next.push(piece);
+                }
+            }
+        }
+        parts = next;
+    }
+    parts
+}
+
+fn parse_compound_apps(
+    plain: &str,
+    known: &impl Fn(&str) -> bool,
+) -> Option<Vec<AppRequest>> {
+    if controls::split(plain).1.is_some() {
+        return None;
+    }
+    let clauses = split_compound_clauses(plain);
+    if !(2..=MAX_COMPOUND).contains(&clauses.len()) {
+        return None;
+    }
+    let mut steps = Vec::with_capacity(clauses.len());
+    let mut last_was_close = false;
+    for (idx, raw_clause) in clauses.into_iter().enumerate() {
+        let clause = clean_polite(raw_clause);
+        if let Some(target) = parse_close_clause(clause, known) {
+            if matches!(target, "it" | "this" | "that" | "that one" | "this one")
+                || valid_name(target).is_err()
+            {
+                return None;
+            }
+            steps.push(AppRequest::PrepareClose {
+                wanted: target.to_owned(),
+                reference: None,
+            });
+            last_was_close = true;
+            continue;
+        }
+        if let Some(app) = known_open_request(clause) {
+            if matches!(
+                app,
+                "terminal" | "settings" | "a terminal" | "another terminal" | "new terminal"
+            ) || valid_name(app).is_err()
+            {
+                return None;
+            }
+            steps.push(AppRequest::Open(app.to_owned()));
+            last_was_close = false;
+            continue;
+        }
+        // Implied repeated verb on subsequent clauses (e.g. "close Safari and Slack",
+        // or "open Notes and Calculator" when Calculator is known).
+        if idx == 0 || looks_like_non_app_action(clause) || clause.split_whitespace().count() > 4 {
+            return None;
+        }
+        if last_was_close {
+            let target = strip_close_target(clause)?;
+            if matches!(target, "it" | "this" | "that" | "that one" | "this one")
+                || valid_name(target).is_err()
+            {
+                return None;
+            }
+            steps.push(AppRequest::PrepareClose {
+                wanted: target.to_owned(),
+                reference: None,
+            });
+        } else {
+            let app = clean_app_label(clause);
+            if !known(app) || valid_name(app).is_err() {
+                return None;
+            }
+            steps.push(AppRequest::Open(app.to_owned()));
+        }
+    }
+    Some(steps)
+}
+
+fn display_wanted(wanted: &str) -> String {
+    let trimmed = wanted.trim();
+    if trimmed.is_empty() {
+        return "That app".into();
+    }
+    if trimmed
+        .chars()
+        .all(|c| !c.is_ascii_uppercase())
+    {
+        let mut chars = trimmed.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_uppercase(), chars.as_str());
+        }
+    }
+    trimmed.to_owned()
 }
 
 fn is_app_list_request(plain: &str) -> bool {
@@ -267,6 +718,20 @@ impl Harness {
         )
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn has_recent_app(&self) -> bool {
+        self.applications.has_recent(self.memory.turn)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn close_for_task(&mut self, app: String) -> Result<Reply> {
+        valid_name(&app)?;
+        self.launch(AppRequest::CloseNamed {
+            wanted: app,
+            reference: None,
+        })
+    }
+
     fn remember_app(&mut self, front: Running) {
         if front.born != 0 && !front.image.is_empty() {
             self.applications.focus = Some((Instant::now(), self.memory.turn, front));
@@ -274,7 +739,7 @@ impl Harness {
     }
 
     pub(super) fn app_scope(&mut self, line: &str) -> Result<Option<Reply>> {
-        let plain = commands::polite(line);
+        let plain = clean_polite(line);
         if let Some(rx) = self.applications.scan.as_ref() {
             let received = if self.applications.asking.is_some() && self.applications.names.is_empty()
             {
@@ -315,7 +780,10 @@ impl Harness {
         {
             return self.launch(AppRequest::Open(plain.to_owned())).map(Some);
         }
-        if let Some(app) = open_request(plain)
+        if let Some(steps) = parse_compound_apps(plain, &known) {
+            return self.launch_sequence(steps).map(Some);
+        }
+        if let Some(app) = known_open_request(plain)
             && (known(app) || app == "system settings")
             && !matches!(
                 app,
@@ -328,43 +796,9 @@ impl Harness {
         if foreground_query(plain) {
             return self.launch(AppRequest::Foreground).map(Some);
         }
-        let Some(query) = suffix(plain, &["close ", "quit ", "exit ", "shut down "]) else {
+        let Some(query) = parse_close_clause(plain, &known) else {
             return Ok(None);
         };
-        let query = query.strip_suffix(" for me").unwrap_or(query);
-        let query = query.strip_prefix("the ").unwrap_or(query);
-        if matches!(
-            query,
-            "terminal"
-                | "reader"
-                | "web reader"
-                | "live page"
-                | "live browser"
-                | "this page"
-                | "page"
-                | "project"
-                | "input"
-                | "terminal input"
-                | "browser tab"
-                | "tab"
-                | "window"
-                | "microphone"
-                | "settings"
-                | "burnos"
-                | "burn os"
-        ) || query.starts_with("terminal ")
-            // This runs before inference. Leave stdin requests with the
-            // terminal expert even when a speaker says "close the input".
-            || ["input", "standard input", "stdin", "console input"]
-                .iter().any(|prefix| commands::name_prefix(query, prefix).is_some())
-        {
-            return Ok(None);
-        }
-        let query = query
-            .strip_prefix("app ")
-            .or_else(|| query.strip_prefix("application "))
-            .unwrap_or(query);
-        let query = query.strip_suffix(" app").unwrap_or(query);
         let (wanted, reference) =
             if matches!(query, "it" | "this" | "that" | "that one" | "this one") {
                 let Some((_, _, prior)) =
@@ -379,6 +813,9 @@ impl Harness {
                 };
                 (prior.label.clone(), Some(prior))
             } else {
+                if is_multistep_non_app(query) {
+                    return Ok(None);
+                }
                 valid_name(query)?;
                 (query.to_owned(), None)
             };
@@ -387,7 +824,7 @@ impl Harness {
     }
 
     pub(super) fn application_command(&mut self, line: &str) -> Result<Option<Reply>> {
-        let plain = commands::polite(line);
+        let plain = clean_polite(line);
         let (plain, inspect) = controls::split(plain);
         let request = if is_app_list_request(plain) {
             return Ok(Some(self.ask_app_name()));
@@ -407,6 +844,9 @@ impl Harness {
         ) {
             AppRequest::Find(q.to_owned())
         } else if let Some(name) = open_request(plain) {
+            if is_multistep_non_app(name) {
+                return Ok(None);
+            }
             valid_name(name)?;
             if let Some(n) = number(name.trim_start_matches("number "))
                 && (plain.contains("app ") || plain.contains("application "))
@@ -428,6 +868,20 @@ impl Harness {
         self.launch_with(request, inspect).map(Some)
     }
 
+    fn launch_sequence(&mut self, mut steps: Vec<AppRequest>) -> Result<Reply> {
+        let mut iter = steps.drain(..);
+        let Some(first) = iter.next() else {
+            return Err("Say the name of an app.".into());
+        };
+        let rest: std::collections::VecDeque<AppRequest> = iter.collect();
+        let reply = self.launch(first)?;
+        if !rest.is_empty() {
+            self.applications.queue = rest;
+            self.applications.queue_at = Some(Instant::now());
+        }
+        Ok(reply)
+    }
+
     pub(super) fn launch_with(
         &mut self,
         request: AppRequest,
@@ -441,17 +895,26 @@ impl Harness {
     }
 
     pub(super) fn launch(&mut self, request: AppRequest) -> Result<Reply> {
+        let keep_sequence = matches!(request, AppRequest::Close(_));
+        self.launch_inner(request, keep_sequence)
+    }
+
+    fn launch_inner(&mut self, request: AppRequest, keep_sequence: bool) -> Result<Reply> {
         let message = match &request {
             AppRequest::Visit(_) => "Opening in your browser…",
             AppRequest::Foreground => "Checking the active app…",
-            AppRequest::PrepareClose { .. } | AppRequest::Close(_) => {
-                "Checking the app before closing…"
-            }
+            AppRequest::PrepareClose { .. }
+            | AppRequest::CloseNamed { .. }
+            | AppRequest::Close(_) => "Checking the app before closing…",
             _ => "Checking installed apps…",
         };
         self.stop_chat()?;
         self.desktop.clear();
-        self.applications.clear();
+        if keep_sequence {
+            self.applications.clear_for_step();
+        } else {
+            self.applications.clear();
+        }
         let launcher = self
             .desktop
             .launcher
@@ -475,6 +938,23 @@ impl Harness {
         Ok(Reply::silent(Card::Desktop, message))
     }
 
+    fn finish_or_advance(&mut self, summary: String) -> Result<Option<Reply>> {
+        if let Some(next) = self.applications.queue.pop_front() {
+            self.applications.completed.push(summary);
+            self.launch_inner(next, true)?;
+            return Ok(None);
+        }
+        let message = if self.applications.completed.is_empty() {
+            summary
+        } else {
+            self.applications.completed.push(summary);
+            let combined = self.applications.completed.join(" ");
+            self.applications.clear_sequence();
+            combined
+        };
+        Ok(Some(Reply::new(Card::Desktop, message)))
+    }
+
     pub(super) fn poll_applications(&mut self) -> Result<Option<Reply>> {
         let Some(pending) = self.applications.pending.as_ref() else {
             return Ok(None);
@@ -491,35 +971,69 @@ impl Harness {
             _ => Err("No confirmation from the desktop. Check the app window.".into()),
         };
         let inspect = pending.inspect.clone();
-        self.applications.clear();
-        match result? {
+        self.applications.clear_for_step();
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.applications.clear_sequence();
+                return Err(err);
+            }
+        };
+        match outcome {
             Outcome::Front(front) => {
                 let message = format!("{} is in front.", front.label);
                 self.remember_app(front);
+                self.applications.clear_sequence();
                 Ok(Some(Reply::new(Card::Desktop, message)))
             }
-            Outcome::ReviewClose(front) => {
-                let message = front.review();
-                Ok(Some(self.review(Action::CloseApp(front), message)))
+            Outcome::ReviewClose(target) => {
+                let message = target.review();
+                let reply = self.review(Action::CloseApp(target), message);
+                // If approval mode executed CloseApp immediately inside review(),
+                // stay busy until the close worker finishes and advances any queue.
+                if self.applications.busy() {
+                    return Ok(None);
+                }
+                Ok(Some(reply))
             }
             Outcome::Closed(name) => {
                 let suffix = if cfg!(windows) { " window" } else { "" };
-                Ok(Some(Reply::new(
-                    Card::Desktop,
-                    format!("Closed {name}{suffix}."),
-                )))
+                let message = format!("Closed {name}{suffix}.");
+                self.verify_computer(message.clone());
+                self.finish_or_advance(message)
+            }
+            Outcome::NotRunning(wanted) => {
+                let message = format!("{} isn't running.", display_wanted(&wanted));
+                self.verify_computer(message.clone());
+                self.finish_or_advance(message)
+            }
+            Outcome::CloseChoices(items) => {
+                self.applications.clear_sequence();
+                let labels: Vec<String> = items
+                    .into_iter()
+                    .take(LIMIT)
+                    .map(|app| app.label)
+                    .collect();
+                let message = if labels.is_empty() {
+                    "Which app do you want me to close?".into()
+                } else {
+                    format!(
+                        "Several running apps match: {}. Say which one to close.",
+                        labels.join(", ")
+                    )
+                };
+                Ok(Some(Reply::new(Card::Desktop, message)))
             }
             Outcome::Unconfirmed(label, pid) => {
                 if let (Some(pid), Some(check)) = (pid, inspect) {
+                    self.applications.clear_sequence();
                     return Ok(Some(self.inspect_later(pid, check, true)));
                 }
                 // No receipt. poll_computer records uncertainty for a delegated launch.
-                Ok(Some(Reply::new(
-                    Card::Desktop,
-                    format!(
-                        "I asked the desktop to open {label}, but I couldn't confirm it was in front."
-                    ),
-                )))
+                let message = format!(
+                    "I asked the desktop to open {label}, but I couldn't confirm it was in front."
+                );
+                self.finish_or_advance(message)
             }
             Outcome::Opened(label, activated) => {
                 let had_activated = activated.is_some();
@@ -531,6 +1045,7 @@ impl Harness {
                     self.remember_app(front);
                 }
                 if let Some(check) = inspect {
+                    self.applications.clear_sequence();
                     if let Some(pid) = pid {
                         return Ok(Some(self.inspect_later(pid, check, true)));
                     }
@@ -550,9 +1065,10 @@ impl Harness {
                     }
                     format!("Opening {label}.")
                 };
-                Ok(Some(Reply::new(Card::Desktop, result)))
+                self.finish_or_advance(result)
             }
             Outcome::Choices(items) => {
+                self.applications.clear_sequence();
                 if items.len() > LIMIT {
                     return Ok(Some(self.ask_app_name()));
                 }
@@ -856,7 +1372,6 @@ mod tests {
         assert_eq!(hear(&mut h, "More apps").card, Card::Error);
         assert_eq!(hear(&mut h, "Open app six").card, Card::Error);
         for unsupported in [
-            "Open Discord and send a message",
             "Open ../Discord",
             "Launch https://example.com",
             "Open Discord --test",
@@ -864,6 +1379,7 @@ mod tests {
         ] {
             assert_eq!(hear(&mut h, unsupported).card, Card::Error);
         }
+        assert!(valid_name("discord and send a message").is_err());
         assert_eq!(hear(&mut h, "Open a terminal").card, Card::Terminal);
         assert_eq!(hear(&mut h, "Open settings").card, Card::Settings);
         assert!(h.profile().history.is_empty() && h.profile().jobs.is_empty());
@@ -896,6 +1412,288 @@ mod tests {
             r2.spoken, "Opening Grok Bot.",
             "Post-'Show apps' follow-up phonetic 'Groc Bot' should open app: {r2:?}"
         );
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn natural_close_and_open_verbs_strip_fillers_and_hand_off_multistep() -> Result<()> {
+        fn multi(request: AppRequest, _: &AtomicBool) -> Result<Outcome> {
+            let apps = [
+                Running {
+                    label: "Safari".into(),
+                    pid: 801,
+                    born: 101,
+                    image: "/System/Cryptexes/App/System/Applications/Safari.app".into(),
+                    #[cfg(windows)]
+                    window: 1,
+                },
+                Running {
+                    label: "TextEdit".into(),
+                    pid: 802,
+                    born: 102,
+                    image: "/System/Applications/TextEdit.app".into(),
+                    #[cfg(windows)]
+                    window: 2,
+                },
+                Running {
+                    label: "Calculator".into(),
+                    pid: 803,
+                    born: 103,
+                    image: "/System/Applications/Calculator.app".into(),
+                    #[cfg(windows)]
+                    window: 3,
+                },
+                Running {
+                    label: "Notes".into(),
+                    pid: 804,
+                    born: 104,
+                    image: "/System/Applications/Notes.app".into(),
+                    #[cfg(windows)]
+                    window: 4,
+                },
+                Running {
+                    label: "Slack".into(),
+                    pid: 805,
+                    born: 105,
+                    image: "/Applications/Slack.app".into(),
+                    #[cfg(windows)]
+                    window: 5,
+                },
+            ];
+            match request {
+                AppRequest::Open(ref wanted) => {
+                    let target = apps
+                        .iter()
+                        .find(|a| a.matches(wanted))
+                        .cloned()
+                        .ok_or("I couldn't find that installed app. Try another name.")?;
+                    Ok(Outcome::Opened(target.label.clone(), Some(target)))
+                }
+                AppRequest::PrepareClose { ref wanted, .. } => {
+                    let target = apps
+                        .iter()
+                        .find(|a| a.matches(wanted))
+                        .cloned()
+                        .ok_or("not running")?;
+                    Ok(Outcome::ReviewClose(target))
+                }
+                AppRequest::Close(target) => Ok(Outcome::Closed(target.label)),
+                _ => Err("unexpected".into()),
+            }
+        }
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false).with_launcher(multi),
+        )?;
+
+        // Natural close verbs, split phrasal verbs, and trailing fillers.
+        for (phrase, expected) in [
+            ("Kill TextEdit.", "TextEdit"),
+            ("Shut Calculator down.", "Calculator"),
+            ("Please quit Notes right now.", "Notes"),
+            ("Hey can you close Safari for me?", "Safari"),
+            ("Close out of Slack.", "Slack"),
+            ("Close the Safari window.", "Safari"),
+            ("Would you mind closing Notes?", "Notes"),
+        ] {
+            let review = hear(&mut h, phrase);
+            assert_eq!(review.card, Card::Approval, "{phrase} -> {review:?}");
+            assert!(
+                review.text.contains(expected),
+                "{phrase} expected {expected} in {review:?}"
+            );
+            h.hear("cancel");
+        }
+
+        // Natural open verbs.
+        for (phrase, expected) in [
+            ("Pull up Calculator.", "Calculator is in front."),
+            ("Fire up Notes right now.", "Notes is in front."),
+            ("Switch over to Safari for me.", "Safari is in front."),
+        ] {
+            let reply = hear(&mut h, phrase);
+            assert_eq!(reply.spoken, expected, "{phrase} -> {reply:?}");
+        }
+
+        // Multi-step non-app actions must return Ok(None) instead of hard-erroring.
+        for multistep in [
+            "open notes and write a grocery list",
+            "launch calculator and calculate 25 times 4",
+            "open discord and send a message",
+        ] {
+            assert!(
+                h.application_command(multistep)?.is_none(),
+                "expected Ok(None) for {multistep}"
+            );
+            assert!(
+                h.app_scope(multistep)?.is_none(),
+                "expected app_scope Ok(None) for {multistep}"
+            );
+        }
+
+        // Compound open + close sequence executes both steps cleanly.
+        let r = hear(&mut h, "Open Notes and close Calculator.");
+        assert_eq!(r.card, Card::Approval, "{r:?}");
+        assert!(r.text.contains("Calculator"), "{r:?}");
+        let words = h.pending.as_ref().unwrap().words.clone();
+        let done = hear(&mut h, &words);
+        assert!(
+            done.text.contains("Notes") && done.text.contains("Closed Calculator"),
+            "{done:?}"
+        );
+
+        // Compound close + open sequence executes close, then opens second app after approval.
+        let r2 = hear(&mut h, "Close Calculator and open Notes.");
+        assert_eq!(r2.card, Card::Approval, "{r2:?}");
+        assert!(r2.text.contains("Calculator"), "{r2:?}");
+        let words2 = h.pending.as_ref().unwrap().words.clone();
+        let done2 = hear(&mut h, &words2);
+        assert!(
+            done2.text.contains("Closed Calculator") && done2.text.contains("Notes"),
+            "{done2:?}"
+        );
+
+        // Implied repeated close verb ("Close Safari and Slack").
+        let r3 = hear(&mut h, "Close Safari and Slack.");
+        assert_eq!(r3.card, Card::Approval, "{r3:?}");
+        assert!(r3.text.contains("Safari"), "{r3:?}");
+        let w3 = h.pending.as_ref().unwrap().words.clone();
+        let r4 = hear(&mut h, &w3);
+        assert_eq!(r4.card, Card::Approval, "{r4:?}");
+        assert!(r4.text.contains("Slack"), "{r4:?}");
+        let w4 = h.pending.as_ref().unwrap().words.clone();
+        let done3 = hear(&mut h, &w4);
+        assert!(
+            done3.text.contains("Closed Safari") && done3.text.contains("Closed Slack"),
+            "{done3:?}"
+        );
+
+        // Exclusions and negations must never route to app close.
+        for safe_phrase in [
+            "dont close safari",
+            "never quit notes",
+            "close my project",
+            "close current tab",
+            "close this window",
+            "shut down my computer",
+            "shut down my mac",
+            "turn off approval words",
+        ] {
+            assert!(
+                h.app_scope(safe_phrase)?.is_none(),
+                "must not close an app for {safe_phrase}"
+            );
+        }
+
+        drop(h);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn has_recent_app_close_for_task_not_running_and_ambiguous_close() -> Result<()> {
+        fn backend(request: AppRequest, _: &AtomicBool) -> Result<Outcome> {
+            let safari = Running {
+                label: "Safari".into(),
+                pid: 910,
+                born: 401,
+                image: "/System/Cryptexes/App/System/Applications/Safari.app".into(),
+                #[cfg(windows)]
+                window: 10,
+            };
+            let discord = Running {
+                label: "Discord".into(),
+                pid: 911,
+                born: 402,
+                image: "/Applications/Discord.app".into(),
+                #[cfg(windows)]
+                window: 11,
+            };
+            let discord_beta = Running {
+                label: "Discord Beta".into(),
+                pid: 912,
+                born: 403,
+                image: "/Applications/Discord Beta.app".into(),
+                #[cfg(windows)]
+                window: 12,
+            };
+            Ok(match request {
+                AppRequest::Open(ref name) if safari.matches(name) => {
+                    Outcome::Opened(safari.label.clone(), Some(safari))
+                }
+                AppRequest::PrepareClose { ref wanted, .. } if wanted == "disco" => {
+                    Outcome::CloseChoices(vec![discord, discord_beta])
+                }
+                AppRequest::PrepareClose { ref wanted, .. } if wanted == "photoshop" => {
+                    Outcome::NotRunning(wanted.clone())
+                }
+                AppRequest::CloseNamed { ref wanted, .. } if safari.matches(wanted) => {
+                    Outcome::Closed(safari.label)
+                }
+                _ => Outcome::NotRunning("unknown".into()),
+            })
+        }
+        let dir = crate::store::fixture();
+        let mut h = Harness::open(
+            &dir,
+            dir.join("absent"),
+            None,
+            Desktop::new(Detached, false).with_launcher(backend),
+        )?;
+
+        assert!(!h.has_recent_app());
+        let opened = hear(&mut h, "Open Safari.");
+        assert_eq!(opened.spoken, "Safari is in front.", "{opened:?}");
+        assert!(h.has_recent_app());
+
+        // NotRunning and CloseChoices return clean Card::Desktop messages.
+        let missing = hear(&mut h, "Close Photoshop.");
+        assert_eq!(missing.card, Card::Desktop, "{missing:?}");
+        assert!(missing.text.contains("Photoshop isn't running"), "{missing:?}");
+        assert!(!h.has_recent_app());
+
+        let ambig = hear(&mut h, "Close Disco.");
+        assert_eq!(ambig.card, Card::Desktop, "{ambig:?}");
+        assert!(
+            ambig.text.contains("Discord") && ambig.text.contains("Discord Beta"),
+            "{ambig:?}"
+        );
+
+        // close_for_task executes CloseNamed and settles desktop_task via verify_computer.
+        let mut job = Job::new(1, Role::Agent, "close Safari");
+        job.run = 1;
+        job.status = Status::Applying;
+        h.data().jobs.push(job);
+        let _ = h.close_for_task("Safari".into())?;
+        h.desktop_task = Some(computer::Flight {
+            key: (1, 1),
+            receipt: None,
+        });
+        let start = Instant::now();
+        let mut settled = None;
+        while h.busy() {
+            if let Some(reply) = h.poll() {
+                settled = Some(reply);
+            }
+            assert!(start.elapsed() < Duration::from_secs(4));
+            std::thread::yield_now();
+        }
+        let reply = settled.expect("close reply");
+        assert!(reply.text.starts_with("Closed Safari"), "{reply:?}");
+        assert_eq!(h.profile().jobs[0].status, Status::Finished);
+        assert!(
+            h.profile().jobs[0].result.starts_with("Closed Safari"),
+            "{:?}",
+            h.profile().jobs[0]
+        );
+        assert_eq!(close_request("kill TextEdit").as_deref(), Some("textedit"));
+        assert_eq!(close_request("close it"), None);
+
         drop(h);
         fs::remove_dir_all(dir)?;
         Ok(())

@@ -22,6 +22,11 @@ pub(crate) enum Request {
         wanted: String,
         reference: Option<Running>,
     },
+    #[allow(dead_code)]
+    CloseNamed {
+        wanted: String,
+        reference: Option<Running>,
+    },
     Close(Running),
     Visit(crate::web::Site),
     Open(String),
@@ -32,6 +37,8 @@ pub(crate) enum Outcome {
     Front(Running),
     ReviewClose(Running),
     Closed(String),
+    NotRunning(String),
+    CloseChoices(Vec<Running>),
     Opened(String, Option<Running>),
     Unconfirmed(String, Option<i32>),
     Choices(Vec<App>),
@@ -113,7 +120,7 @@ pub(crate) fn phonetic(s: &str) -> String {
     out
 }
 
-fn edit_distance_at_most_one(a: &str, b: &str) -> bool {
+pub(super) fn edit_distance_at_most_one(a: &str, b: &str) -> bool {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     if a.len().abs_diff(b.len()) > 1 {
         return false;
@@ -145,25 +152,38 @@ pub(crate) fn canonical_alias(key: &str) -> Option<&'static str> {
     alias(key)
 }
 
+pub(crate) fn canonical(key: &str) -> &str {
+    alias(key).unwrap_or(key)
+}
+
 fn alias(key: &str) -> Option<&'static str> {
     Some(match key {
         "chrome" => "googlechrome",
-        "edge" => "microsoftedge",
-        "vscode" | "visualcode" => "visualstudiocode",
-        "word" => "microsoftword",
+        "edge" | "msedge" => "microsoftedge",
+        "vscode" | "visualcode" | "code" => "visualstudiocode",
+        "word" | "winword" => "microsoftword",
         "excel" => "microsoftexcel",
-        "powerpoint" => "microsoftpowerpoint",
-        "teams" => "microsoftteams",
-        "zoom" => "zoomus",
-        "outlook" => "microsoftoutlook",
+        "powerpoint" | "powerpnt" => "microsoftpowerpoint",
+        "teams" | "msteams" => "microsoftteams",
+        "zoom" | "zoomworkplace" => "zoomus",
+        "outlook" | "olk" => "microsoftoutlook",
         "settingsapp" | "systempreferences" => "systemsettings",
         "applemusic" => "music",
         "texteditor" => "textedit",
-        "calc" => "calculator",
+        "calc" | "calculatorapp" => "calculator",
         "firefoxbrowser" => "firefox",
         "telegramdesktop" => "telegram",
         "slackdesktop" => "slack",
         "chatgptdesktop" => "chatgpt",
+        "brave" => "bravebrowser",
+        "iterm" => "iterm2",
+        "obs" | "obs64" | "obs32" => "obsstudio",
+        "taskmgr" => "taskmanager",
+        "mspaint" => "paint",
+        "wt" => "windowsterminal",
+        "devenv" => "visualstudio",
+        "idea64" => "intellijidea",
+        "acrobat" | "acrord32" => "adobeacrobat",
         _ => return None,
     })
 }
@@ -227,6 +247,18 @@ pub(crate) fn resolve<T>(
             && let Some(known) = alias(&requested)
         {
             exact = lookup(known)?;
+        }
+        if exact.is_none() && !matches!(request, Request::Select(_)) {
+            let wanted_canon = canonical(&requested);
+            let mut canon_matches = list
+                .iter()
+                .enumerate()
+                .filter(|(_, (app, _))| canonical(&name(&app.label)) == wanted_canon);
+            if let Some((first, _)) = canon_matches.next()
+                && canon_matches.next().is_none()
+            {
+                exact = Some(first);
+            }
         }
         if exact.is_none() && !matches!(request, Request::Select(_)) && requested.len() >= 4 {
             let wanted_sound = phonetic(&requested);
